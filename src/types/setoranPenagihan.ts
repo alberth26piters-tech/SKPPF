@@ -4,6 +4,8 @@ export interface SetoranPenagihanItem {
   deliveryId: string;
   divisi: string;
   tglSetor: string;
+  /** Optional invoice date (ISO YYYY-MM-DD) for display under No Faktur */
+  tglFaktur?: string;
   pic: string;
   kas: string;
   noRekap: string;
@@ -22,6 +24,8 @@ export interface SetoranPenagihanItem {
   jumlahDisetor: number;
   /** Remaining balance after this entry: sisaSebelumSetor - jumlahDisetor */
   saldoAkhir: number;
+  /** Additional notes / BKM number */
+  keterangan?: string;
 }
 
 export interface CreditInvoiceCandidate {
@@ -29,6 +33,7 @@ export interface CreditInvoiceCandidate {
   divisi: string;
   noRekap: string;
   noFaktur: string;
+  tglFaktur?: string;
   namaToko: string;
   tglKredit: string;
   picPengantaran: string;
@@ -40,6 +45,15 @@ export interface CreditInvoiceCandidate {
 export type PenagihanSettlementField = 'retur' | 'tunai' | 'transfer' | 'cek' | 'aje';
 
 export const SETORAN_PENAGIHAN_STORAGE_KEY = 'skppf_setoran_penagihan';
+
+export function getPenagihanTagihanNominal(
+  row: Pick<SetoranPenagihanItem, 'sisaSebelumSetor' | 'kreditAwal'>
+): number {
+  const sisa = Number(row.sisaSebelumSetor);
+  if (Number.isFinite(sisa) && sisa > 0) return sisa;
+  const awal = Number(row.kreditAwal);
+  return Number.isFinite(awal) && awal > 0 ? awal : 0;
+}
 
 export function computePelunasanTotal(
   row: Pick<SetoranPenagihanItem, 'retur' | 'tunai' | 'transfer' | 'cek' | 'aje'>

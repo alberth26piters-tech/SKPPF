@@ -24,6 +24,7 @@ interface StagedPenagihanRow {
   divisi: string;
   noRekap: string;
   noFaktur: string;
+  tglFaktur?: string;
   namaToko: string;
   kreditAwal: number;
   sisaKredit: number;
@@ -32,6 +33,7 @@ interface StagedPenagihanRow {
   transfer: number;
   cek: number;
   aje: number;
+  keterangan: string;
 }
 
 interface InlineFeedback {
@@ -56,10 +58,11 @@ export function AddSetoranPenagihanDrawer({
   const [masterKas, setMasterKas] = useState<string[]>([]);
   const [creditCandidates, setCreditCandidates] = useState<CreditInvoiceCandidate[]>([]);
 
-  // 3 Header Setoran fields
+  // Header Setoran fields
   const [tglSetor, setTglSetor] = useState<string>(getTodayISO());
   const [pic, setPic] = useState<string>('');
   const [kas, setKas] = useState<string>('');
+  const [defaultKeterangan, setDefaultKeterangan] = useState<string>('');
 
   // Credit-only No Faktur autocomplete
   const [searchText, setSearchText] = useState<string>('');
@@ -84,6 +87,7 @@ export function AddSetoranPenagihanDrawer({
     setTglSetor(getTodayISO());
     setPic('');
     setKas(kasList[0] ?? '');
+    setDefaultKeterangan('');
     setSearchText('');
     setSelectedCandidate(null);
     setDropdownOpen(false);
@@ -174,6 +178,7 @@ export function AddSetoranPenagihanDrawer({
       divisi: candidate.divisi,
       noRekap: candidate.noRekap,
       noFaktur: candidate.noFaktur,
+      tglFaktur: candidate.tglFaktur || '',
       namaToko: candidate.namaToko,
       kreditAwal: candidate.nominalKredit,
       sisaKredit: candidate.sisaKredit,
@@ -182,6 +187,7 @@ export function AddSetoranPenagihanDrawer({
       transfer: 0,
       cek: 0,
       aje: 0,
+      keterangan: defaultKeterangan.trim(),
     };
 
     setStagedRows((prev) => [...prev, newRow]);
@@ -399,6 +405,12 @@ export function AddSetoranPenagihanDrawer({
     });
   };
 
+  const handleKeteranganChange = (tempId: string, value: string) => {
+    setStagedRows((prev) =>
+      prev.map((row) => (row.tempId === tempId ? { ...row, keterangan: value } : row))
+    );
+  };
+
   const handleRemoveRow = (tempId: string) => {
     setStagedRows((prev) => prev.filter((row) => row.tempId !== tempId));
     setSmartTunaiIds((prev) => {
@@ -477,6 +489,7 @@ export function AddSetoranPenagihanDrawer({
         deliveryId: row.deliveryId,
         divisi: row.divisi,
         tglSetor,
+        tglFaktur: row.tglFaktur || '',
         pic: pic.trim(),
         kas: kas.trim(),
         noRekap: row.noRekap,
@@ -491,6 +504,7 @@ export function AddSetoranPenagihanDrawer({
         aje: row.aje,
         jumlahDisetor,
         saldoAkhir: row.sisaKredit - jumlahDisetor,
+        keterangan: (row.keterangan || defaultKeterangan).trim(),
       };
     });
 
@@ -502,14 +516,16 @@ export function AddSetoranPenagihanDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-slate-900/45"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/50"
       role="dialog"
       aria-modal="true"
       aria-labelledby="drawer-penagihan-title"
+      onClick={onClose}
     >
-      <div className="flex-1" onClick={onClose} aria-hidden="true" />
-
-      <div className="w-[92vw] sm:w-[90vw] max-w-6xl bg-white h-full border-l border-slate-300 shadow-2xl flex flex-col overflow-hidden">
+      <div
+        className="w-full max-w-6xl max-h-[92vh] bg-white border border-slate-300 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Drawer Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50 shrink-0">
           <div>
@@ -544,9 +560,9 @@ export function AddSetoranPenagihanDrawer({
               </div>
             )}
 
-            {/* Input Header Setoran (Tgl Setor, PIC, Kas) — Grid Ringkas */}
+            {/* Input Header Setoran (Tgl Setor, PIC, Kas, Keterangan/BKM) — Grid Ringkas */}
             <div className="border border-slate-200 rounded-md p-4 bg-slate-50/40">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-x-5 gap-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-3">
                 {/* 1. Tgl Setor */}
                 <div>
                   <label
@@ -610,6 +626,24 @@ export function AddSetoranPenagihanDrawer({
                       </option>
                     ))}
                   </select>
+                </div>
+
+                {/* 4. Keterangan / BKM Default */}
+                <div>
+                  <label
+                    htmlFor="pg-ket-default"
+                    className="block text-xs font-semibold text-slate-800 mb-1"
+                  >
+                    Keterangan / BKM (Opsional)
+                  </label>
+                  <input
+                    id="pg-ket-default"
+                    type="text"
+                    value={defaultKeterangan}
+                    onChange={(e) => setDefaultKeterangan(e.target.value)}
+                    placeholder="Misal: BKM-2026-001"
+                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                  />
                 </div>
               </div>
             </div>
@@ -776,15 +810,15 @@ export function AddSetoranPenagihanDrawer({
                 </div>
               </div>
 
-              <div className="border border-slate-300 rounded-md overflow-auto max-h-[55vh] bg-white">
-                <table className="w-full text-xs border-collapse min-w-[880px]">
+              <div className="border border-slate-300 rounded-md overflow-auto max-h-[48vh] bg-white">
+                <table className="w-full text-xs border-collapse min-w-[1040px]">
                   <thead className="sticky top-0 z-10 border-b border-slate-300">
                     <tr className="font-semibold">
                       <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap">
                         Faktur &amp; Toko
                       </th>
                       <th className="px-2.5 py-2.5 text-right bg-slate-100 text-slate-700 border-r border-slate-300 whitespace-nowrap w-28">
-                        Sisa Kredit
+                        Jumlah Faktur
                       </th>
                       {SETTLEMENT_FIELDS.map((col) => (
                         <th
@@ -797,6 +831,9 @@ export function AddSetoranPenagihanDrawer({
                       <th className="px-2.5 py-2.5 text-right bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
                         Saldo
                       </th>
+                      <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-40">
+                        Keterangan / BKM
+                      </th>
                       <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 whitespace-nowrap w-12">
                         Hapus
                       </th>
@@ -806,7 +843,7 @@ export function AddSetoranPenagihanDrawer({
                   <tbody className="divide-y divide-slate-200">
                     {stagedRows.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
+                        <td colSpan={10} className="px-4 py-10 text-center text-slate-500">
                           <p className="font-medium text-slate-700 mb-0.5">
                             Belum ada faktur kredit yang ditambahkan
                           </p>
@@ -908,6 +945,19 @@ export function AddSetoranPenagihanDrawer({
                               {formatNominal(saldo)}
                             </td>
 
+                            <td className="px-1.5 py-1.5 border-r border-slate-200">
+                              <input
+                                type="text"
+                                value={row.keterangan}
+                                onChange={(e) =>
+                                  handleKeteranganChange(row.tempId, e.target.value)
+                                }
+                                placeholder="Catatan / BKM..."
+                                aria-label={`Keterangan untuk ${row.noFaktur}`}
+                                className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                              />
+                            </td>
+
                             <td className="px-2 py-2 text-center">
                               <button
                                 type="button"
@@ -959,6 +1009,7 @@ export function AddSetoranPenagihanDrawer({
                       >
                         {formatNominal(totals.saldo)}
                       </td>
+                      <td className="border-r border-slate-200" />
                       <td />
                     </tr>
                   </tfoot>

@@ -9,7 +9,11 @@ import {
   PenjualanItem,
 } from '../types/penjualan';
 import { computeSetoranSaldo, SetoranPengantaranItem } from '../types/setoranPengantaran';
-import { computePelunasanTotal, SetoranPenagihanItem } from '../types/setoranPenagihan';
+import {
+  computePelunasanTotal,
+  getPenagihanTagihanNominal,
+  SetoranPenagihanItem,
+} from '../types/setoranPenagihan';
 import { formatDateDDMMYYYY, getTodayISO } from './format';
 import { LaporanLKRow } from './laporanLK';
 import { LaporanSetoranKasResult } from './laporanSetoranKas';
@@ -274,9 +278,10 @@ export function exportSetoranPenagihanToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
+      const jumlahTagihan = getPenagihanTagihanNominal(r);
       const disetor = computePelunasanTotal(r);
-      const saldo = r.sisaSebelumSetor - disetor;
-      acc.disetor += disetor;
+      const saldo = jumlahTagihan - disetor;
+      acc.jumlahTagihan += jumlahTagihan;
       acc.retur += Number(r.retur) || 0;
       acc.tunai += Number(r.tunai) || 0;
       acc.transfer += Number(r.transfer) || 0;
@@ -285,7 +290,7 @@ export function exportSetoranPenagihanToExcel(
       acc.saldo += saldo;
       return acc;
     },
-    { disetor: 0, retur: 0, tunai: 0, transfer: 0, cek: 0, aje: 0, saldo: 0 }
+    { jumlahTagihan: 0, retur: 0, tunai: 0, transfer: 0, cek: 0, aje: 0, saldo: 0 }
   );
 
   const filterInfo = [
@@ -299,12 +304,12 @@ export function exportSetoranPenagihanToExcel(
     [filterInfo],
     [],
     [
-      'DIVISI',
-      'TGL Setor',
+      'Divisi',
+      'Tgl Setor',
       'PIC',
-      'NO FAKTUR',
-      'NAMA TOKO',
-      'JUMLAH FAKTUR',
+      'No Faktur',
+      'Nama Toko',
+      'Jumlah Faktur',
       'Retur',
       'Tunai',
       'Transfer',
@@ -312,17 +317,19 @@ export function exportSetoranPenagihanToExcel(
       'Aje',
       'Saldo',
       'Kas',
+      'Keterangan',
     ],
     ...rows.map((r) => {
+      const jumlahTagihan = getPenagihanTagihanNominal(r);
       const disetor = computePelunasanTotal(r);
-      const saldo = r.sisaSebelumSetor - disetor;
+      const saldo = jumlahTagihan - disetor;
       return [
         r.divisi,
         formatDateDDMMYYYY(r.tglSetor),
         r.pic,
         r.noFaktur,
         r.namaToko,
-        disetor,
+        jumlahTagihan,
         Number(r.retur) || 0,
         Number(r.tunai) || 0,
         Number(r.transfer) || 0,
@@ -330,6 +337,7 @@ export function exportSetoranPenagihanToExcel(
         Number(r.aje) || 0,
         saldo,
         r.kas || '',
+        r.keterangan || '',
       ];
     }),
     [
@@ -338,13 +346,14 @@ export function exportSetoranPenagihanToExcel(
       '',
       '',
       `Total (${rows.length} Faktur)`,
-      totals.disetor,
+      totals.jumlahTagihan,
       totals.retur,
       totals.tunai,
       totals.transfer,
       totals.cek,
       totals.aje,
       totals.saldo,
+      '',
       '',
     ],
   ];
@@ -363,7 +372,8 @@ export function exportSetoranPenagihanToExcel(
     { wch: 14 },
     { wch: 14 },
     { wch: 14 },
-    { wch: 12 },
+    { wch: 14 },
+    { wch: 24 },
   ];
 
   const wb = XLSX.utils.book_new();

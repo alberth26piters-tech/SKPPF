@@ -4,7 +4,9 @@ import {
   SETORAN_PENAGIHAN_STORAGE_KEY,
   SetoranPenagihanItem,
 } from '../types/setoranPenagihan';
+import { loadDeliveryFromStorage } from './deliveryStorage';
 import { loadOpeningKreditItems } from './openingBalanceStorage';
+import { loadPenjualanFromStorage } from './penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from './setoranPengantaranStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
@@ -38,6 +40,22 @@ export function getCreditInvoiceCandidates(
   const setoranPengantaran = loadSetoranPengantaranFromStorage();
   const openingKreditList = loadOpeningKreditItems();
   const penagihanList = existingPenagihan ?? loadSetoranPenagihanFromStorage();
+  const deliveryList = loadDeliveryFromStorage();
+  const penjualanList = loadPenjualanFromStorage();
+
+  const tglFakturByFaktur = new Map<string, string>();
+  penjualanList.forEach((p) => {
+    const key = p.noFaktur?.trim().toLowerCase();
+    if (key && p.tglFaktur?.trim()) {
+      tglFakturByFaktur.set(key, p.tglFaktur.trim());
+    }
+  });
+  deliveryList.forEach((d) => {
+    const key = d.noFaktur?.trim().toLowerCase();
+    if (key && d.tglFaktur?.trim() && !tglFakturByFaktur.has(key)) {
+      tglFakturByFaktur.set(key, d.tglFaktur.trim());
+    }
+  });
 
   // Aggregate total pelunasan already saved per deliveryId and fallback noFaktur
   const paidByDeliveryId = new Map<string, number>();
@@ -73,6 +91,7 @@ export function getCreditInvoiceCandidates(
         divisi: sp.divisi,
         noRekap: sp.noRekap,
         noFaktur: sp.noFaktur,
+        tglFaktur: tglFakturByFaktur.get(normFaktur) || '',
         namaToko: sp.namaToko,
         tglKredit: sp.tglSetor,
         picPengantaran: sp.pic,
@@ -100,6 +119,7 @@ export function getCreditInvoiceCandidates(
       divisi: rec.divisi || '-',
       noRekap: rec.noRekap || '-',
       noFaktur: rec.noFaktur,
+      tglFaktur: tglFakturByFaktur.get(normFaktur) || rec.tglKredit || '',
       namaToko: rec.namaToko,
       tglKredit: rec.tglKredit || rec.tglSetor,
       picPengantaran: rec.pic || 'Saldo Awal',
