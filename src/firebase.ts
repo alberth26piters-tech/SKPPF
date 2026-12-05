@@ -64,7 +64,18 @@ export function loadAndSyncFirebaseConfig(): FirebaseProjectConfig {
         parsed.projectId.trim() === DEFAULT_FIREBASE_CONFIG.projectId &&
         parsed.appId.trim() === DEFAULT_FIREBASE_CONFIG.appId
       ) {
-        return parsed;
+        const cleanConfig: FirebaseProjectConfig = {
+          apiKey: parsed.apiKey.trim(),
+          authDomain: parsed.authDomain.trim(),
+          projectId: parsed.projectId.trim(),
+          storageBucket: parsed.storageBucket.trim(),
+          messagingSenderId: parsed.messagingSenderId.trim(),
+          appId: parsed.appId.trim(),
+        };
+        if ('firestoreDatabaseId' in (parsed as unknown as Record<string, unknown>)) {
+          localStorage.setItem(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(cleanConfig));
+        }
+        return cleanConfig;
       }
     }
     localStorage.setItem(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(DEFAULT_FIREBASE_CONFIG));
@@ -89,21 +100,22 @@ export const activeFirebaseConfig: FirebaseProjectConfig = loadAndSyncFirebaseCo
 const app: FirebaseApp =
   getApps().length > 0 ? getApp() : initializeApp(activeFirebaseConfig);
 
-function initOfflineFirestore(firebaseApp: FirebaseApp): Firestore {
+function initDefaultOfflineFirestore(firebaseApp: FirebaseApp): Firestore {
   try {
-    return initializeFirestore(firebaseApp, {
+    // Configure persistentLocalCache on the (default) database (no custom databaseId)
+    initializeFirestore(firebaseApp, {
       localCache: persistentLocalCache({
         tabManager: persistentMultipleTabManager(),
       }),
     });
   } catch {
-    // Falls back if Firestore was already initialized or IndexedDB is restricted
-    return getFirestore(firebaseApp);
+    // Already initialized or IndexedDB unavailable; fall through to standard getFirestore(app)
   }
+  return getFirestore(firebaseApp);
 }
 
 export const firebaseApp: FirebaseApp = app;
-export const db: Firestore = initOfflineFirestore(app);
+export const db: Firestore = initDefaultOfflineFirestore(app);
 export const auth: Auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 

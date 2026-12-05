@@ -14,6 +14,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  auth,
   db,
   handleFirestoreError,
   isOfflineNetworkError,
@@ -123,6 +124,7 @@ export const SESSION_ID =
 export type ChunkOrderMode = 'head-first' | 'tail-first';
 
 export type CloudSyncStatus =
+  | 'auth-required'
   | 'connecting'
   | 'connected'
   | 'offline'
@@ -164,6 +166,7 @@ interface ChunkPacket {
 
 let isApplyingRemoteSnapshot = false;
 const debounceTimers = new Map<string, number>();
+const pendingUnauthDirtyKeys = new Set<string>();
 
 // In-memory cache of chunks per storage key so delta updates merge cleanly without re-reading unchanged chunks
 const memoryChunkMap = new Map<string, Map<number, unknown[]>>();
@@ -479,6 +482,10 @@ async function writeKeyToFirestore(
   options?: { forceFullPush?: boolean }
 ): Promise<{ ok: boolean; writesPerformed: number }> {
   if (!SYNCED_KEY_SET.has(key)) return { ok: false, writesPerformed: 0 };
+  if (!auth.currentUser) {
+    pendingUnauthDirtyKeys.add(key);
+    return { ok: false, writesPerformed: 0 };
+  }
 
   const force = Boolean(options?.forceFullPush);
   const { exists, parsed } = readLocalKeyValue(key);
@@ -660,6 +667,11 @@ export function notifySkppfStorageChange(key: string): void {
   if (isApplyingRemoteSnapshot) return;
   if (!SYNCED_KEY_SET.has(key)) return;
 
+  if (!auth.currentUser) {
+    pendingUnauthDirtyKeys.add(key);
+    return;
+  }
+
   const existingTimer = debounceTimers.get(key);
   if (existingTimer !== undefined) {
     window.clearTimeout(existingTimer);
@@ -671,6 +683,35 @@ export function notifySkppfStorageChange(key: string): void {
   }, PUSH_DEBOUNCE_MS);
 
   debounceTimers.set(key, timerId);
+}
+
+/**
+ * Hydrate local cache metrics without querying Firestore (used when user is not signed in yet).
+ */
+export function hydrateLocalCacheOnly(onStateChange: (state: CloudSyncState) => void): void {
+  hydrateLocalCacheAtStartup();
+  const nextState: CloudSyncState = {
+    status: 'auth-required',
+    fromCache: true,
+    lastSyncedAt: loadLastSyncAt(),
+    syncedDocCount: 0,
+    errorMessage: null,
+    quota: { ...sessionMetrics },
+  };
+  latestSyncState = nextState;
+  onStateChange(nextState);
+}
+
+/**
+ * Flush any local edits made prior to sign-in once Firebase Auth is active.
+ */
+export async function flushPendingUnauthDirtyKeys(): Promise<void> {
+  if (!auth.currentUser || pendingUnauthDirtyKeys.size === 0) return;
+  const keys = Array.from(pendingUnauthDirtyKeys);
+  pendingUnauthDirtyKeys.clear();
+  for (const key of keys) {
+    await writeKeyToFirestore(key);
+  }
 }
 
 /**
@@ -891,6 +932,11 @@ function applyIncomingDocsToLocal(
 export function startFirestoreRealtimeSync(
   onStateChange: (state: CloudSyncState) => void
 ): Unsubscribe {
+  if (!auth.currentUser) {
+    hydrateLocalCacheOnly(onStateChange);
+    return () => {};
+  }
+
   stateListeners.add(onStateChange);
   hydrateLocalCacheAtStartup();
 

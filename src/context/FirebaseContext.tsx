@@ -17,6 +17,8 @@ import {
 } from '../firebase';
 import {
   CloudSyncState,
+  flushPendingUnauthDirtyKeys,
+  hydrateLocalCacheOnly,
   loadLastSyncAt,
   pullDeltaCloudDataToLocal,
   pushAllLocalDataToCloud,
@@ -55,7 +57,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [isSyncingManual, setIsSyncingManual] = useState(false);
   const [syncRestartToken, setSyncRestartToken] = useState(0);
   const [syncState, setSyncState] = useState<CloudSyncState>({
-    status: typeof navigator !== 'undefined' && navigator.onLine ? 'connecting' : 'offline',
+    status: 'auth-required',
     fromCache: true,
     lastSyncedAt: loadLastSyncAt(),
     syncedDocCount: 0,
@@ -98,13 +100,18 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     return () => unsubscribe();
   }, []);
 
-  // Attach real-time Delta Sync listener to skppf_data (0 historical server reads on refresh)
+  // Attach real-time Delta Sync listener ONLY when auth is ready AND user is signed in
   const userUid = user?.uid ?? null;
   useEffect(() => {
     if (!authReady) return;
+    if (!userUid) {
+      hydrateLocalCacheOnly((nextState) => setSyncState(nextState));
+      return;
+    }
     const unsubscribe = startFirestoreRealtimeSync((nextState) => {
       setSyncState(nextState);
     });
+    void flushPendingUnauthDirtyKeys();
     return () => unsubscribe();
   }, [authReady, userUid, syncRestartToken]);
 
