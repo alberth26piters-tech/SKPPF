@@ -332,7 +332,7 @@ export function ListKreditModule() {
   const canExportOrPrint = hasSearched && reportRows.length > 0;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-full">
       {/* 1. Judul Halaman + Tombol Export Excel & Print */}
       <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
         <div>
@@ -417,7 +417,7 @@ export function ListKreditModule() {
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-4 overflow-hidden print:p-0 print:overflow-visible">
+      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-4 print:p-0 print:overflow-visible">
         {/* 3. Form Filter Pencarian (4 baris berurutan + tombol Search) */}
         <div className="border border-slate-200 rounded-md bg-slate-50/50 p-4 shrink-0 no-print">
           <div className="max-w-2xl space-y-2.5">
@@ -578,7 +578,7 @@ export function ListKreditModule() {
             </div>
           </div>
         ) : (
-          <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white print:border-slate-400 print:overflow-visible">
+          <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white print:border-slate-400 print:overflow-visible">
             <table className="w-full text-sm border-collapse min-w-[820px] print:min-w-0">
               <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
                 <tr className="text-xs font-semibold">

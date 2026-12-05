@@ -421,7 +421,7 @@ export function SetoranPengantaranModule({
   const isDetailOpen = Boolean(selectedMuatan);
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-full">
       {/* Page Header */}
       <div className="px-5 sm:px-6 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-white">
         <div>
@@ -466,7 +466,7 @@ export function SetoranPengantaranModule({
       </div>
 
       {/* 2-Panel Master-Detail Workspace */}
-      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+      <div className="flex-1 flex min-h-0 relative">
         {/* BAGIAN KIRI: Panel Monitoring & List Preview Muatan Delivery */}
         <section
           aria-label="Panel Monitoring Muatan Delivery"
@@ -478,10 +478,10 @@ export function SetoranPengantaranModule({
                 : 'w-full'
           }`}
         >
-          <div className="flex-1 flex flex-col min-h-0 p-4 space-y-3 overflow-hidden">
-            {/* Form Filter (Bagian Kiri Atas — 6 Baris Berurutan dari Atas ke Bawah) */}
+          <div className="flex-1 flex flex-col min-h-0 p-3.5 sm:p-4 space-y-2.5 overflow-y-auto">
+            {/* Form Filter (Ringkas — Grid 2/3 Kolom agar tabel di bawah tetap lega) */}
             <div className="relative z-20 border border-slate-200 rounded-md bg-slate-50/60 shrink-0">
-              <div className="px-3.5 py-2 border-b border-slate-200 bg-slate-100/70 rounded-t-md flex items-center justify-between gap-2">
+              <div className="px-3 py-1.5 border-b border-slate-200 bg-slate-100/70 rounded-t-md flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
                   <Filter className="w-3.5 h-3.5 text-slate-600" />
                   Filter Muatan Delivery
@@ -506,17 +506,26 @@ export function SetoranPengantaranModule({
               </div>
 
               {showFilters && (
-                <form onSubmit={handleApplyFilter} className="p-3 space-y-2">
-                  <div className="max-w-xl space-y-2">
+                <form onSubmit={handleApplyFilter} className="p-2.5 space-y-2">
+                  {/* Baris 1: Tgl Muat + Status */}
+                  <div
+                    className={`grid gap-2 ${
+                      isDetailOpen ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1 md:grid-cols-3'
+                    }`}
+                  >
                     {/* 1. Tgl Muat (Tanggal Awal S/d Tanggal Akhir) */}
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                    <div
+                      className={`flex flex-col gap-1 ${
+                        isDetailOpen ? 'sm:col-span-2' : 'md:col-span-2'
+                      }`}
+                    >
                       <label
                         htmlFor="sp-filter-start-date"
-                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                        className="text-[11px] font-semibold text-slate-700"
                       >
                         Tgl Muat
                       </label>
-                      <div className="flex-1 flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <input
                           id="sp-filter-start-date"
                           type="date"
@@ -525,9 +534,9 @@ export function SetoranPengantaranModule({
                             setDraftFilters((prev) => ({ ...prev, startDate: e.target.value }))
                           }
                           aria-label="Tanggal Awal Tgl Muat"
-                          className="flex-1 min-w-[130px] px-2.5 py-1 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                          className="flex-1 min-w-[125px] px-2 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                         />
-                        <span className="text-xs font-medium text-slate-500 shrink-0">S/d</span>
+                        <span className="text-[11px] font-medium text-slate-500 shrink-0">S/d</span>
                         <input
                           id="sp-filter-end-date"
                           type="date"
@@ -536,16 +545,50 @@ export function SetoranPengantaranModule({
                             setDraftFilters((prev) => ({ ...prev, endDate: e.target.value }))
                           }
                           aria-label="Tanggal Akhir Tgl Muat"
-                          className="flex-1 min-w-[130px] px-2.5 py-1 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                          className="flex-1 min-w-[125px] px-2 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                         />
                       </div>
                     </div>
 
-                    {/* 2. PIC */}
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                    {/* 2. Status */}
+                    <div className="flex flex-col gap-1">
+                      <label
+                        htmlFor="sp-filter-status"
+                        className="text-[11px] font-semibold text-slate-700"
+                      >
+                        Status
+                      </label>
+                      <select
+                        id="sp-filter-status"
+                        value={draftFilters.status}
+                        onChange={(e) =>
+                          setDraftFilters((prev) => ({
+                            ...prev,
+                            status: e.target.value as '' | SetoranMuatanStatus,
+                          }))
+                        }
+                        className="w-full px-2 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      >
+                        <option value="">Semua Status</option>
+                        <option value="Belum Selesai">Belum Selesai</option>
+                        <option value="Selesai">Selesai</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Baris 2: PIC, D Team, Rit, Divisi (Grid 2-4 Kolom Ringkas) */}
+                  <div
+                    className={`grid gap-2 ${
+                      isDetailOpen
+                        ? 'grid-cols-1 sm:grid-cols-2'
+                        : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4'
+                    }`}
+                  >
+                    {/* 3. PIC */}
+                    <div className="flex flex-col gap-1 min-w-0">
                       <label
                         htmlFor="sp-filter-pic"
-                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                        className="text-[11px] font-semibold text-slate-700"
                       >
                         PIC
                       </label>
@@ -559,16 +602,16 @@ export function SetoranPengantaranModule({
                         allLabel="Semua PIC"
                         ariaLabel="Filter PIC"
                         compact
-                        className="flex-1"
+                        className="w-full"
                         emptyMessage="Tidak ada PIC pada rentang Tgl Muat ini"
                       />
                     </div>
 
-                    {/* 3. D Team */}
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                    {/* 4. D Team */}
+                    <div className="flex flex-col gap-1 min-w-0">
                       <label
                         htmlFor="sp-filter-dteam"
-                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                        className="text-[11px] font-semibold text-slate-700"
                       >
                         D Team
                       </label>
@@ -582,16 +625,16 @@ export function SetoranPengantaranModule({
                         allLabel="Semua D Team"
                         ariaLabel="Filter D Team"
                         compact
-                        className="flex-1"
+                        className="w-full"
                         emptyMessage="Tidak ada D Team pada filter ini"
                       />
                     </div>
 
-                    {/* 4. Rit */}
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                    {/* 5. Rit */}
+                    <div className="flex flex-col gap-1 min-w-0">
                       <label
                         htmlFor="sp-filter-rit"
-                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                        className="text-[11px] font-semibold text-slate-700"
                       >
                         Rit
                       </label>
@@ -605,16 +648,16 @@ export function SetoranPengantaranModule({
                         allLabel="Semua Rit"
                         ariaLabel="Filter Rit"
                         compact
-                        className="flex-1"
+                        className="w-full"
                         emptyMessage="Tidak ada Rit pada filter ini"
                       />
                     </div>
 
-                    {/* 5. Divisi */}
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                    {/* 6. Divisi */}
+                    <div className="flex flex-col gap-1 min-w-0">
                       <label
                         htmlFor="sp-filter-divisi"
-                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                        className="text-[11px] font-semibold text-slate-700"
                       >
                         Divisi
                       </label>
@@ -628,43 +671,18 @@ export function SetoranPengantaranModule({
                         allLabel="Semua Divisi"
                         ariaLabel="Filter Divisi"
                         compact
-                        className="flex-1"
+                        className="w-full"
                         emptyMessage="Tidak ada Divisi pada filter ini"
                       />
-                    </div>
-
-                    {/* 6. Status */}
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
-                      <label
-                        htmlFor="sp-filter-status"
-                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
-                      >
-                        Status
-                      </label>
-                      <select
-                        id="sp-filter-status"
-                        value={draftFilters.status}
-                        onChange={(e) =>
-                          setDraftFilters((prev) => ({
-                            ...prev,
-                            status: e.target.value as '' | SetoranMuatanStatus,
-                          }))
-                        }
-                        className="flex-1 px-2.5 py-1 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                      >
-                        <option value="">Semua Status</option>
-                        <option value="Belum Selesai">Belum Selesai</option>
-                        <option value="Selesai">Selesai</option>
-                      </select>
                     </div>
                   </div>
 
                   {/* Action Buttons Below Filter: Search + Reset + Export */}
-                  <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="pt-1.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="submit"
-                        className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors cursor-pointer"
                       >
                         <Search className="w-3.5 h-3.5" />
                         Search
@@ -674,7 +692,7 @@ export function SetoranPengantaranModule({
                         <button
                           type="button"
                           onClick={handleResetFilter}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer"
                         >
                           <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
                           Reset
@@ -690,7 +708,7 @@ export function SetoranPengantaranModule({
                       type="button"
                       onClick={handleExportPreview}
                       disabled={filteredMuatan.length === 0}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 disabled:border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 disabled:border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <FileSpreadsheet className="w-3.5 h-3.5" />
                       Export
@@ -701,7 +719,7 @@ export function SetoranPengantaranModule({
             </div>
 
             {/* Tabel List Preview Muatan (16 Kolom) */}
-            <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+            <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
               <table className="w-full text-xs border-collapse min-w-[1540px]">
                 <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 border-b border-slate-300">
                   <tr className="font-semibold">
@@ -1060,7 +1078,7 @@ export function SetoranPengantaranModule({
 
             <aside
               aria-label="Panel Pelunasan Faktur Pengantaran"
-              className={`fixed inset-y-0 right-0 z-50 w-full max-w-[95vw] h-full bg-white shadow-2xl border-l border-slate-300 flex flex-col min-h-0 min-w-0 xl:static xl:inset-auto xl:z-auto xl:max-w-none xl:shadow-none xl:border-l-0 ${
+              className={`fixed inset-y-0 right-0 z-50 w-full max-w-[95vw] h-full bg-white shadow-2xl border-l border-slate-300 flex flex-col min-h-0 min-w-0 xl:static xl:inset-auto xl:z-auto xl:h-auto xl:min-h-full xl:max-w-none xl:shadow-none xl:border-l-0 ${
                 isRightExpanded ? 'xl:w-full' : 'xl:w-[60%]'
               }`}
             >

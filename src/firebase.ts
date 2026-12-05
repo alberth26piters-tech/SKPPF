@@ -1,5 +1,4 @@
 import { FirebaseApp, getApp, getApps, initializeApp } from 'firebase/app';
-import { Auth, getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
   Firestore,
@@ -52,7 +51,7 @@ function isValidFirebaseConfig(raw: unknown): raw is FirebaseProjectConfig {
 
 /**
  * Load Firebase configuration from localStorage, automatically migrating any missing
- * or outdated project configuration permanently to skppf-18448.
+ * or outdated project configuration permanently to skppf-18448 (without custom databaseId).
  */
 export function loadAndSyncFirebaseConfig(): FirebaseProjectConfig {
   try {
@@ -116,8 +115,6 @@ function initDefaultOfflineFirestore(firebaseApp: FirebaseApp): Firestore {
 
 export const firebaseApp: FirebaseApp = app;
 export const db: Firestore = initDefaultOfflineFirestore(app);
-export const auth: Auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
 
 export enum OperationType {
   CREATE = 'create',
@@ -132,19 +129,6 @@ export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
-  authInfo: {
-    userId: string | undefined;
-    email: string | null | undefined;
-    emailVerified: boolean | undefined;
-    isAnonymous: boolean | undefined;
-    tenantId: string | null | undefined;
-    providerInfo: Array<{
-      providerId: string;
-      displayName: string | null;
-      email: string | null;
-      photoUrl: string | null;
-    }>;
-  };
 }
 
 export function buildFirestoreErrorInfo(
@@ -154,20 +138,6 @@ export function buildFirestoreErrorInfo(
 ): FirestoreErrorInfo {
   return {
     error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData.map((provider) => ({
-          providerId: provider.providerId,
-          displayName: provider.displayName,
-          email: provider.email,
-          photoUrl: provider.photoURL,
-        })) || [],
-    },
     operationType,
     path,
   };
@@ -205,9 +175,6 @@ export function isOfflineNetworkError(error: unknown): boolean {
   );
 }
 
-/**
- * Startup connectivity check against Firestore (non-blocking for offline mode).
- */
 export async function testFirestoreConnection(): Promise<{
   reachable: boolean;
   permissionDenied: boolean;
@@ -218,7 +185,6 @@ export async function testFirestoreConnection(): Promise<{
     return { reachable: true, permissionDenied: false, offline: false };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
-      // Server responded (reachable), but rules denied reading test/connection
       return { reachable: true, permissionDenied: true, offline: false };
     }
     if (isOfflineNetworkError(error)) {

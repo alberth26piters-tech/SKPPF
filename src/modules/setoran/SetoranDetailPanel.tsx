@@ -843,7 +843,7 @@ export function SetoranDetailPanel({
   };
 
   return (
-    <div className="flex flex-col h-full bg-white min-w-0">
+    <div className="flex flex-col flex-1 min-h-full bg-white min-w-0">
       {/* Top Bar Panel Kanan */}
       <div className="px-4 sm:px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="min-w-0">
@@ -923,7 +923,7 @@ export function SetoranDetailPanel({
       </div>
 
       {/* Body Panel Kanan */}
-      <div className="flex-1 flex flex-col min-h-0 p-4 space-y-3.5 overflow-hidden">
+      <div className="flex-1 flex flex-col min-h-0 p-3.5 sm:p-4 space-y-3 overflow-y-auto">
         {/* 4 Kotak Informasi Otomatis di Panel Kanan */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
           {/* 1. Tgl Setor (Editable) */}
@@ -1239,7 +1239,7 @@ export function SetoranDetailPanel({
             </div>
           </div>
         ) : (
-          <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+          <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
             <table className="w-full text-xs border-collapse min-w-[1580px]">
               <thead className="sticky top-0 z-10 border-b border-slate-300">
                 <tr className="font-semibold">

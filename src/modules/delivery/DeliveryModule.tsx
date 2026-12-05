@@ -337,7 +337,7 @@ export function DeliveryModule() {
   };
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-full">
       {/* 1. Judul Halaman */}
       <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div>
@@ -548,7 +548,7 @@ export function DeliveryModule() {
         </div>
 
         {/* 3. Tabel Utama Daftar Delivery */}
-        <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+        <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
           <datalist id="inline-dlv-rit">
             {RIT_SUGGESTIONS.map((item) => (
               <option key={item} value={item} />

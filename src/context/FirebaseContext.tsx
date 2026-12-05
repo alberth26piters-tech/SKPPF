@@ -7,18 +7,13 @@ import {
   useMemo,
   useState,
 } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   activeFirebaseConfig,
-  auth,
-  googleProvider,
   resetStoredFirebaseConfig,
   SKPPF_FIRESTORE_COLLECTION,
 } from '../firebase';
 import {
   CloudSyncState,
-  flushPendingUnauthDirtyKeys,
-  hydrateLocalCacheOnly,
   loadLastSyncAt,
   pullDeltaCloudDataToLocal,
   pushAllLocalDataToCloud,
@@ -31,13 +26,9 @@ interface FirebaseContextValue {
   authDomain: string;
   storageBucket: string;
   collectionName: string;
-  user: User | null;
-  authReady: boolean;
   isOnline: boolean;
   syncState: CloudSyncState;
   isSyncingManual: boolean;
-  signInWithGoogle: () => Promise<void>;
-  signOutUser: () => Promise<void>;
   pushAllToCloud: (options?: {
     forceAll?: boolean;
   }) => Promise<{ uploadedCount: number; writesPerformed: number; failedKeys: string[] }>;
@@ -49,15 +40,13 @@ interface FirebaseContextValue {
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
 
 export function FirebaseProvider({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [isSyncingManual, setIsSyncingManual] = useState(false);
   const [syncRestartToken, setSyncRestartToken] = useState(0);
   const [syncState, setSyncState] = useState<CloudSyncState>({
-    status: 'auth-required',
+    status: typeof navigator !== 'undefined' && navigator.onLine ? 'connecting' : 'offline',
     fromCache: true,
     lastSyncedAt: loadLastSyncAt(),
     syncedDocCount: 0,
@@ -72,7 +61,6 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     },
   });
 
-  // Track browser online/offline transitions
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => {
@@ -91,37 +79,13 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Observe Firebase Auth state
+  // Automatically start real-time Delta Sync with skppf-18448 (default) without login gate
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-    });
-    return () => unsubscribe();
-  }, []);
-
-  // Attach real-time Delta Sync listener ONLY when auth is ready AND user is signed in
-  const userUid = user?.uid ?? null;
-  useEffect(() => {
-    if (!authReady) return;
-    if (!userUid) {
-      hydrateLocalCacheOnly((nextState) => setSyncState(nextState));
-      return;
-    }
     const unsubscribe = startFirestoreRealtimeSync((nextState) => {
       setSyncState(nextState);
     });
-    void flushPendingUnauthDirtyKeys();
     return () => unsubscribe();
-  }, [authReady, userUid, syncRestartToken]);
-
-  const signInWithGoogle = useCallback(async () => {
-    await signInWithPopup(auth, googleProvider);
-  }, []);
-
-  const signOutUser = useCallback(async () => {
-    await signOut(auth);
-  }, []);
+  }, [syncRestartToken]);
 
   const pushAllToCloud = useCallback(async (options?: { forceAll?: boolean }) => {
     setIsSyncingManual(true);
@@ -145,7 +109,6 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     setIsSyncingManual(true);
     try {
       const result = await resetCacheAndFullPull();
-      // Re-attach Delta Sync listener with the freshly established watermark
       setSyncRestartToken((t) => t + 1);
       return result;
     } finally {
@@ -163,26 +126,18 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
       authDomain: activeFirebaseConfig.authDomain,
       storageBucket: activeFirebaseConfig.storageBucket,
       collectionName: SKPPF_FIRESTORE_COLLECTION,
-      user,
-      authReady,
       isOnline,
       syncState,
       isSyncingManual,
-      signInWithGoogle,
-      signOutUser,
       pushAllToCloud,
       pullDeltaFromCloud,
       resetCacheAndFullPullFromCloud,
       resetFirebaseConfig,
     }),
     [
-      user,
-      authReady,
       isOnline,
       syncState,
       isSyncingManual,
-      signInWithGoogle,
-      signOutUser,
       pushAllToCloud,
       pullDeltaFromCloud,
       resetCacheAndFullPullFromCloud,

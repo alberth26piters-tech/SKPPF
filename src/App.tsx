@@ -192,10 +192,10 @@ export default function App() {
         />
 
         {/* Panel Kanan (Area Preview / Konten Utama) */}
-        <main className="flex-1 min-w-0 min-h-0 p-3 sm:p-4 overflow-hidden">
+        <main className="flex-1 min-w-0 min-h-0 p-3 sm:p-4 overflow-y-auto flex flex-col">
           <div
             key={activeMenu === 'setup' ? 'setup' : `v-${cloudSyncVersion}`}
-            className="h-full w-full bg-white border border-slate-300 rounded-lg overflow-hidden flex flex-col"
+            className="flex-1 min-h-full w-full bg-white border border-slate-300 rounded-lg flex flex-col"
           >
             {renderActiveModule()}
           </div>

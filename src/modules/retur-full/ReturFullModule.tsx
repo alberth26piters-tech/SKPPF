@@ -249,7 +249,7 @@ export function ReturFullModule() {
   };
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-full">
       <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div>
           <h2 className="text-lg font-bold text-slate-900 tracking-tight">Retur Full</h2>
@@ -288,9 +288,9 @@ export function ReturFullModule() {
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
         {/* Left: Table */}
-        <div className="flex-1 min-w-0 flex flex-col p-4 sm:p-5 space-y-3 overflow-hidden border-b lg:border-b-0 lg:border-r border-slate-200">
+        <div className="flex-1 min-w-0 flex flex-col p-4 sm:p-5 space-y-3 border-b lg:border-b-0 lg:border-r border-slate-200">
           <div className="relative w-full sm:w-80 shrink-0">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -312,7 +312,7 @@ export function ReturFullModule() {
             )}
           </div>
 
-          <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+          <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
             <table className="w-full text-xs border-collapse min-w-[780px]">
               <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
                 <tr className="font-semibold">

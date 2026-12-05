@@ -8,12 +8,8 @@ import {
   Copy,
   Gauge,
   HardDrive,
-  LogIn,
-  LogOut,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
-  UserCheck,
 } from 'lucide-react';
 import { useFirebase } from '../../context/FirebaseContext';
 import { FIREBASE_CONFIG_STORAGE_KEY } from '../../firebase';
@@ -43,11 +39,8 @@ export function FirebaseSyncPanel({ onNotify, onDatabaseChanged }: FirebaseSyncP
     authDomain,
     storageBucket,
     collectionName,
-    user,
     syncState,
     isSyncingManual,
-    signInWithGoogle,
-    signOutUser,
     pushAllToCloud,
     pullDeltaFromCloud,
     resetCacheAndFullPullFromCloud,
@@ -55,18 +48,16 @@ export function FirebaseSyncPanel({ onNotify, onDatabaseChanged }: FirebaseSyncP
   } = useFirebase();
 
   const [actionError, setActionError] = useState<string | null>(null);
-  const [authBusy, setAuthBusy] = useState(false);
   const [confirmFullReset, setConfirmFullReset] = useState(false);
   const [copiedRules, setCopiedRules] = useState(false);
 
   const { quota } = syncState;
-  const isAuthenticated = Boolean(user);
 
   const recommendedRulesSnippet = `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     match /${collectionName}/{docId} {
-      allow read, write: if request.auth != null && request.auth.token.email_verified == true;
+      allow read, write: if true;
     }
   }
 }`;
@@ -77,7 +68,7 @@ service cloud.firestore {
       setCopiedRules(true);
       window.setTimeout(() => setCopiedRules(false), 2500);
     } catch {
-      // Ignore clipboard permission errors
+      // Ignore clipboard errors cleanly
     }
   };
 
@@ -87,7 +78,7 @@ service cloud.firestore {
       const result = await pushAllToCloud({ forceAll: false });
       if (result.failedKeys.length > 0) {
         setActionError(
-          `Sebagian data gagal diunggah (${result.failedKeys.length} modul). Pastikan Firestore Rules untuk koleksi "${collectionName}" di proyek ${projectId} mengizinkan tulis atau masuk dengan akun Google.`
+          `Sebagian data gagal diunggah (${result.failedKeys.length} modul). Pastikan Firestore Rules untuk koleksi "${collectionName}" pada database (default) proyek ${projectId} mengizinkan baca & tulis.`
         );
       } else if (result.writesPerformed === 0) {
         onNotify(
@@ -150,36 +141,6 @@ service cloud.firestore {
     onNotify(`Konfigurasi Firebase di localStorage disinkronkan ke proyek ${projectId}.`);
   };
 
-  const handleSignIn = async () => {
-    setActionError(null);
-    setAuthBusy(true);
-    try {
-      await signInWithGoogle();
-      onNotify('Berhasil masuk dengan akun Google untuk sinkronisasi Firebase.');
-    } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.'
-      );
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleSignOut = async () => {
-    setActionError(null);
-    setAuthBusy(true);
-    try {
-      await signOutUser();
-      onNotify('Berhasil keluar dari akun Google.');
-    } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : 'Gagal keluar dari akun Google.'
-      );
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       {/* 1. Widget Pemantau Penghematan Kuota Sesi Ini */}
@@ -208,7 +169,8 @@ service cloud.firestore {
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 tabular-nums">
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
               <span>
-                {quota.localCacheModulesLoaded} modul ({quota.localCacheRecordsLoaded.toLocaleString('id-ID')} baris) dari Cache Lokal
+                {quota.localCacheModulesLoaded} modul (
+                {quota.localCacheRecordsLoaded.toLocaleString('id-ID')} baris) dari Cache Lokal
               </span>
             </div>
           </div>
@@ -280,7 +242,7 @@ service cloud.firestore {
             ) : (
               <button
                 type="button"
-                disabled={isSyncingManual || !isAuthenticated}
+                disabled={isSyncingManual}
                 onClick={() => setConfirmFullReset(true)}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed border border-amber-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -297,9 +259,7 @@ service cloud.firestore {
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-slate-50 border-b border-slate-200">
           <div className="flex items-center gap-2.5">
             <Cloud className="w-4 h-4 text-blue-700 shrink-0" />
-            <h3 className="text-sm font-bold text-slate-900">
-              Konfigurasi Cloud Firestore
-            </h3>
+            <h3 className="text-sm font-bold text-slate-900">Konfigurasi Cloud Firestore</h3>
           </div>
 
           <button
@@ -320,6 +280,13 @@ service cloud.firestore {
             </div>
 
             <div className="p-3 rounded-md bg-slate-50 border border-slate-200">
+              <div className="text-xs font-medium text-slate-500">Database &amp; Koleksi</div>
+              <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">
+                (default) / {collectionName}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-md bg-slate-50 border border-slate-200">
               <div className="text-xs font-medium text-slate-500">Auth Domain</div>
               <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
                 {authDomain}
@@ -330,13 +297,6 @@ service cloud.firestore {
               <div className="text-xs font-medium text-slate-500">Storage Bucket</div>
               <div className="text-sm font-semibold font-mono text-slate-800 mt-0.5 truncate">
                 {storageBucket}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-md bg-slate-50 border border-slate-200">
-              <div className="text-xs font-medium text-slate-500">Koleksi Firestore</div>
-              <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">
-                {collectionName}
               </div>
             </div>
 
@@ -355,29 +315,6 @@ service cloud.firestore {
             </div>
           </div>
 
-          {!isAuthenticated && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-md bg-blue-50 border border-blue-200 text-blue-950">
-              <div className="text-xs leading-relaxed">
-                <p className="font-semibold">Masuk dengan Google untuk Mengaktifkan Sinkronisasi Cloud</p>
-                <p className="mt-0.5 text-blue-900">
-                  Saat ini aplikasi berjalan lancar menggunakan cache lokal. Klik tombol masuk agar
-                  Delta Sync real-time ke koleksi <span className="font-mono font-semibold">{collectionName}</span>{' '}
-                  di proyek <span className="font-mono font-semibold">{projectId}</span> aktif tanpa
-                  error izin akses.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={handleSignIn}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <LogIn className="w-3.5 h-3.5" />
-                {authBusy ? 'Membuka Login...' : 'Masuk dengan Google'}
-              </button>
-            </div>
-          )}
-
           {(syncState.errorMessage || actionError) && (
             <div className="p-3.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 space-y-2.5">
               <div className="flex items-start gap-2.5">
@@ -392,7 +329,8 @@ service cloud.firestore {
                 <div className="pl-6 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-amber-950">
-                      Contoh Firestore Rules untuk proyek {projectId} (Firebase Console &rarr; Firestore &rarr; Rules):
+                      Aturan akses koleksi {collectionName} (Firebase Console &rarr; Firestore
+                      Database &rarr; Rules):
                     </span>
                     <button
                       type="button"
@@ -436,7 +374,7 @@ service cloud.firestore {
 
             <button
               type="button"
-              disabled={isSyncingManual || !isAuthenticated}
+              disabled={isSyncingManual}
               onClick={handlePushAll}
               className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
             >
@@ -459,72 +397,13 @@ service cloud.firestore {
 
             <button
               type="button"
-              disabled={isSyncingManual || !isAuthenticated}
+              disabled={isSyncingManual}
               onClick={handlePullDelta}
               className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors cursor-pointer"
             >
               <CloudDownload className="w-4 h-4 text-blue-700" />
               {isSyncingManual ? 'Memproses...' : 'Tarik Perubahan Baru dari Cloud'}
             </button>
-          </div>
-        </div>
-      </section>
-
-      {/* 4. Akun Firebase Authentication (Opsional jika Rules membutuhkan login) */}
-      <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
-        <div className="flex items-center gap-2.5 px-4 py-3 bg-slate-50 border-b border-slate-200">
-          <ShieldCheck className="w-4 h-4 text-slate-600 shrink-0" />
-          <h3 className="text-sm font-bold text-slate-900">
-            Autentikasi Akun Google (Opsional)
-          </h3>
-        </div>
-
-        <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="min-w-0">
-            {user ? (
-              <div className="flex items-center gap-2.5">
-                <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-slate-900 truncate">
-                    {user.displayName || user.email || 'Pengguna Terautentikasi'}
-                  </p>
-                  {user.email && (
-                    <p className="text-xs text-slate-500 truncate">{user.email}</p>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Jika Firestore Security Rules proyek{' '}
-                <span className="font-mono font-semibold text-slate-800">{projectId}</span>{' '}
-                mensyaratkan pengguna login (<span className="font-mono">request.auth != null</span>
-                ), masuk menggunakan akun Google di sini.
-              </p>
-            )}
-          </div>
-
-          <div className="shrink-0">
-            {user ? (
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={handleSignOut}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors cursor-pointer"
-              >
-                <LogOut className="w-4 h-4 text-slate-500" />
-                Keluar Akun
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={authBusy}
-                onClick={handleSignIn}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors cursor-pointer"
-              >
-                <LogIn className="w-4 h-4" />
-                {authBusy ? 'Membuka Login...' : 'Masuk dengan Google'}
-              </button>
-            )}
           </div>
         </div>
       </section>

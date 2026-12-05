@@ -375,7 +375,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   const canExportOrPrint = filteredRows.length > 0;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col flex-1 min-h-full">
       {/* 1. Judul Halaman + Export Excel & Print */}
       <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
         <div>
@@ -449,7 +449,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5 overflow-hidden print:p-0 print:overflow-visible">
+      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5 print:p-0 print:overflow-visible">
         {/* 3. Filter Bagian Atas (Divisi & Status) */}
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-3.5 border-b border-slate-200 shrink-0 no-print">
           <div className="flex flex-wrap items-center gap-4">
@@ -549,7 +549,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
         </div>
 
         {/* 4. Tabel List Faktur Pending (9 Kolom) */}
-        <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white print:border-slate-400 print:overflow-visible">
+        <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white print:border-slate-400 print:overflow-visible">
           <table className="w-full text-xs border-collapse min-w-[1280px] print:min-w-0">
             <thead className="sticky top-0 z-10 border-b border-slate-300">
               <tr className="font-semibold">
