@@ -1,0 +1,1174 @@
+import { FormEvent, useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  FileSpreadsheet,
+  Filter,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { SearchableCombobox } from '../../components/SearchableCombobox';
+import {
+  PageSizeOption,
+  paginateItems,
+  TablePagination,
+} from '../../components/TablePagination';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
+import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import {
+  deleteSetoranPengantaranByMuatanGroup,
+  loadSetoranPengantaranFromStorage,
+} from '../../data/setoranPengantaranStorage';
+import { DeliveryItem } from '../../types/delivery';
+import { PenjualanItem } from '../../types/penjualan';
+import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { exportSetoranMuatanPreviewToExcel } from '../../utils/excelExports';
+import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import {
+  buildSetoranMuatanSummaries,
+  createPenjualanDivisiLookup,
+  SetoranMuatanStatus,
+  SetoranMuatanSummary,
+} from '../../utils/setoranMuatan';
+import { SetoranDetailPanel } from './SetoranDetailPanel';
+
+interface LeftFilterState {
+  startDate: string;
+  endDate: string;
+  pic: string;
+  dTeam: string;
+  rit: string;
+  divisi: string;
+  status: '' | SetoranMuatanStatus;
+}
+
+const EMPTY_FILTERS: LeftFilterState = {
+  startDate: '',
+  endDate: '',
+  pic: '',
+  dTeam: '',
+  rit: '',
+  divisi: '',
+  status: '',
+};
+
+interface SetoranPengantaranModuleProps {
+  initialSelectedGroupKey?: string | null;
+}
+
+export function SetoranPengantaranModule({
+  initialSelectedGroupKey,
+}: SetoranPengantaranModuleProps = {}) {
+  // Live Delivery, Penjualan (for dynamic Kanvas linking) & saved Setoran data
+  const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>(() =>
+    loadDeliveryFromStorage()
+  );
+  const [penjualanList, setPenjualanList] = useState(() => loadPenjualanFromStorage());
+  const [savedSetoranMap, setSavedSetoranMap] = useState<Map<string, SetoranPengantaranItem>>(
+    () => {
+      const map = new Map<string, SetoranPengantaranItem>();
+      loadSetoranPengantaranFromStorage().forEach((item) => {
+        map.set(item.deliveryId, item);
+      });
+      return map;
+    }
+  );
+
+  const divisiLookup = useMemo(
+    () => createPenjualanDivisiLookup(penjualanList),
+    [penjualanList]
+  );
+
+  // Draft vs Applied filters (initial load displays ALL delivery muatan groups automatically)
+  const [draftFilters, setDraftFilters] = useState<LeftFilterState>(EMPTY_FILTERS);
+  const [appliedFilters, setAppliedFilters] = useState<LeftFilterState>(EMPTY_FILTERS);
+  const [showFilters, setShowFilters] = useState<boolean>(true);
+
+  // Pagination for left preview table (default 10 rows per page)
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<PageSizeOption>(10);
+
+  // Selected muatan group key for Right Panel (Master-Detail)
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(
+    () => initialSelectedGroupKey ?? null
+  );
+  const [isRightExpanded, setIsRightExpanded] = useState<boolean>(false);
+  const [detailSyncVersion, setDetailSyncVersion] = useState<number>(0);
+  const [confirmDeleteMuatan, setConfirmDeleteMuatan] = useState<SetoranMuatanSummary | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialSelectedGroupKey) {
+      setSelectedGroupKey(initialSelectedGroupKey);
+      setIsRightExpanded(false);
+    }
+  }, [initialSelectedGroupKey]);
+
+  const triggerNotice = (message: string) => {
+    setNotice(message);
+    window.setTimeout(() => {
+      setNotice((current) => (current === message ? null : current));
+    }, 3500);
+  };
+
+  // All grouped muatan summaries — recalculated in real time whenever savedSetoranMap or penjualanList changes
+  const allMuatanSummaries = useMemo(
+    () => buildSetoranMuatanSummaries(deliveryList, savedSetoranMap, divisiLookup, penjualanList),
+    [deliveryList, savedSetoranMap, divisiLookup, penjualanList]
+  );
+
+  // Cascading / Dependent Filter Options mengikuti rentang Tgl Muat & pilihan induk (PIC -> D Team -> Rit -> Divisi)
+  const filterOptions = useMemo(() => {
+    const dateMatched = allMuatanSummaries.filter((row) => {
+      if (draftFilters.startDate && row.tglMuat < draftFilters.startDate) return false;
+      if (draftFilters.endDate && row.tglMuat > draftFilters.endDate) return false;
+      return true;
+    });
+
+    const picSet = new Set<string>();
+    dateMatched.forEach((row) => {
+      if (row.pic?.trim()) picSet.add(row.pic.trim());
+    });
+    const pics = Array.from(picSet).sort((a, b) => a.localeCompare(b, 'id'));
+
+    const activePic =
+      draftFilters.pic &&
+      pics.some((p) => p.toLowerCase() === draftFilters.pic.trim().toLowerCase())
+        ? draftFilters.pic.trim().toLowerCase()
+        : '';
+
+    const picMatched = activePic
+      ? dateMatched.filter((row) => row.pic.trim().toLowerCase() === activePic)
+      : dateMatched;
+
+    const dTeamSet = new Set<string>();
+    picMatched.forEach((row) => {
+      if (row.dTeam?.trim()) dTeamSet.add(row.dTeam.trim());
+    });
+    const dTeams = Array.from(dTeamSet).sort((a, b) => a.localeCompare(b, 'id'));
+
+    const activeDTeam =
+      draftFilters.dTeam &&
+      dTeams.some((d) => d.toLowerCase() === draftFilters.dTeam.trim().toLowerCase())
+        ? draftFilters.dTeam.trim().toLowerCase()
+        : '';
+
+    const dTeamMatched = activeDTeam
+      ? picMatched.filter((row) => row.dTeam.trim().toLowerCase() === activeDTeam)
+      : picMatched;
+
+    const ritSet = new Set<string>();
+    dTeamMatched.forEach((row) => {
+      if (row.rit?.trim()) ritSet.add(row.rit.trim());
+    });
+    const rits = Array.from(ritSet).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+
+    const activeRit =
+      draftFilters.rit &&
+      rits.some((r) => r.toLowerCase() === draftFilters.rit.trim().toLowerCase())
+        ? draftFilters.rit.trim().toLowerCase()
+        : '';
+
+    const ritMatched = activeRit
+      ? dTeamMatched.filter((row) => row.rit.trim().toLowerCase() === activeRit)
+      : dTeamMatched;
+
+    const divisiSet = new Set<string>();
+    ritMatched.forEach((row) => {
+      if (row.divisi?.trim()) divisiSet.add(row.divisi.trim());
+    });
+    const divisis = Array.from(divisiSet).sort((a, b) => a.localeCompare(b, 'id'));
+
+    return { pics, dTeams, rits, divisis };
+  }, [
+    allMuatanSummaries,
+    draftFilters.startDate,
+    draftFilters.endDate,
+    draftFilters.pic,
+    draftFilters.dTeam,
+    draftFilters.rit,
+  ]);
+
+  // Auto-reset filter anak jika nilai terpilih tidak lagi tersedia pada rentang tanggal / pilihan induk baru
+  useEffect(() => {
+    setDraftFilters((prev) => {
+      let changed = false;
+      const next = { ...prev };
+
+      if (
+        next.pic &&
+        !filterOptions.pics.some((p) => p.toLowerCase() === next.pic.trim().toLowerCase())
+      ) {
+        next.pic = '';
+        changed = true;
+      }
+      if (
+        next.dTeam &&
+        !filterOptions.dTeams.some((d) => d.toLowerCase() === next.dTeam.trim().toLowerCase())
+      ) {
+        next.dTeam = '';
+        changed = true;
+      }
+      if (
+        next.rit &&
+        !filterOptions.rits.some((r) => r.toLowerCase() === next.rit.trim().toLowerCase())
+      ) {
+        next.rit = '';
+        changed = true;
+      }
+      if (
+        next.divisi &&
+        !filterOptions.divisis.some((v) => v.toLowerCase() === next.divisi.trim().toLowerCase())
+      ) {
+        next.divisi = '';
+        changed = true;
+      }
+
+      return changed ? next : prev;
+    });
+  }, [filterOptions]);
+
+  // Filtered muatan list based on appliedFilters
+  const filteredMuatan = useMemo(() => {
+    return allMuatanSummaries.filter((row) => {
+      if (appliedFilters.startDate && row.tglMuat < appliedFilters.startDate) {
+        return false;
+      }
+      if (appliedFilters.endDate && row.tglMuat > appliedFilters.endDate) {
+        return false;
+      }
+      if (
+        appliedFilters.pic &&
+        row.pic.trim().toLowerCase() !== appliedFilters.pic.trim().toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        appliedFilters.dTeam &&
+        row.dTeam.trim().toLowerCase() !== appliedFilters.dTeam.trim().toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        appliedFilters.rit &&
+        row.rit.trim().toLowerCase() !== appliedFilters.rit.trim().toLowerCase()
+      ) {
+        return false;
+      }
+      if (
+        appliedFilters.divisi &&
+        row.divisi.trim().toLowerCase() !== appliedFilters.divisi.trim().toLowerCase()
+      ) {
+        return false;
+      }
+      if (appliedFilters.status && row.status !== appliedFilters.status) {
+        return false;
+      }
+      return true;
+    });
+  }, [allMuatanSummaries, appliedFilters]);
+
+  const paginatedMuatan = useMemo(
+    () => paginateItems(filteredMuatan, currentPage, pageSize),
+    [filteredMuatan, currentPage, pageSize]
+  );
+
+  // Live totals across filtered muatan rows
+  const summaryTotals = useMemo(() => {
+    const acc = {
+      totalMuatan: 0,
+      pending: 0,
+      retur: 0,
+      kredit: 0,
+      tunai: 0,
+      transfer: 0,
+      cek: 0,
+      aje: 0,
+      saldo: 0,
+      selesaiCount: 0,
+      belumSelesaiCount: 0,
+    };
+
+    filteredMuatan.forEach((r) => {
+      acc.totalMuatan += r.totalMuatan;
+      acc.pending += r.pending;
+      acc.retur += r.retur;
+      acc.kredit += r.kredit;
+      acc.tunai += r.tunai;
+      acc.transfer += r.transfer;
+      acc.cek += r.cek;
+      acc.aje += r.aje;
+      acc.saldo += r.saldo;
+      if (r.status === 'Selesai') acc.selesaiCount += 1;
+      else acc.belumSelesaiCount += 1;
+    });
+
+    return acc;
+  }, [filteredMuatan]);
+
+  // Always derive the active selectedMuatan from live allMuatanSummaries so right-panel badge/totals stay in sync
+  const selectedMuatan: SetoranMuatanSummary | null = useMemo(() => {
+    if (!selectedGroupKey) return null;
+    return allMuatanSummaries.find((m) => m.groupKey === selectedGroupKey) ?? null;
+  }, [allMuatanSummaries, selectedGroupKey]);
+
+  const hasActiveFilter = Boolean(
+    appliedFilters.startDate ||
+      appliedFilters.endDate ||
+      appliedFilters.pic ||
+      appliedFilters.dTeam ||
+      appliedFilters.rit ||
+      appliedFilters.divisi ||
+      appliedFilters.status
+  );
+
+  const handleApplyFilter = (e: FormEvent) => {
+    e.preventDefault();
+    // Refresh delivery, penjualan (Kanvas) & setoran from localStorage on Search to ensure freshest data
+    setDeliveryList(loadDeliveryFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
+    const freshMap = new Map<string, SetoranPengantaranItem>();
+    loadSetoranPengantaranFromStorage().forEach((item) => {
+      freshMap.set(item.deliveryId, item);
+    });
+    setSavedSetoranMap(freshMap);
+    setAppliedFilters({ ...draftFilters });
+    setCurrentPage(1);
+  };
+
+  const handleResetFilter = () => {
+    setDraftFilters(EMPTY_FILTERS);
+    setAppliedFilters(EMPTY_FILTERS);
+    setCurrentPage(1);
+  };
+
+  const handleExportPreview = () => {
+    if (filteredMuatan.length === 0) return;
+    exportSetoranMuatanPreviewToExcel(filteredMuatan, appliedFilters);
+    triggerNotice(`${filteredMuatan.length} ringkasan muatan berhasil diexport ke Excel.`);
+  };
+
+  const handleSelectMuatan = (muatan: SetoranMuatanSummary) => {
+    setSelectedGroupKey(muatan.groupKey);
+  };
+
+  const handleDetailSaved = (allSavedRows: SetoranPengantaranItem[], savedCount: number) => {
+    const nextMap = new Map<string, SetoranPengantaranItem>();
+    allSavedRows.forEach((item) => {
+      nextMap.set(item.deliveryId, item);
+    });
+    setSavedSetoranMap(nextMap);
+    triggerNotice(
+      `Setoran ${savedCount} faktur berhasil disimpan — rekap muatan & status otomatis diperbarui.`
+    );
+  };
+
+  const handleDetailRowDeleted = (allSavedRows: SetoranPengantaranItem[], message: string) => {
+    const nextMap = new Map<string, SetoranPengantaranItem>();
+    allSavedRows.forEach((item) => {
+      nextMap.set(item.deliveryId, item);
+    });
+    setSavedSetoranMap(nextMap);
+    triggerNotice(message);
+  };
+
+  const handleDetailPenjualanUpdated = (allPenjualan: PenjualanItem[], message: string) => {
+    setPenjualanList(allPenjualan);
+    triggerNotice(message);
+  };
+
+  const handleDetailDeliveryLinked = (
+    updatedDeliveries: DeliveryItem[],
+    updatedPenjualan: PenjualanItem[],
+    message: string
+  ) => {
+    setDeliveryList(updatedDeliveries);
+    setPenjualanList(updatedPenjualan);
+    const freshMap = new Map<string, SetoranPengantaranItem>();
+    loadSetoranPengantaranFromStorage().forEach((item) => {
+      freshMap.set(item.deliveryId, item);
+    });
+    setSavedSetoranMap(freshMap);
+    setDetailSyncVersion((v) => v + 1);
+    triggerNotice(message);
+  };
+
+  const handleConfirmDeleteGroupSetoran = () => {
+    if (!confirmDeleteMuatan) return;
+    const { remaining, removedCount } = deleteSetoranPengantaranByMuatanGroup(
+      confirmDeleteMuatan.deliveryIds,
+      confirmDeleteMuatan
+    );
+    const nextMap = new Map<string, SetoranPengantaranItem>();
+    remaining.forEach((item) => {
+      nextMap.set(item.deliveryId, item);
+    });
+    setSavedSetoranMap(nextMap);
+
+    if (selectedGroupKey === confirmDeleteMuatan.groupKey) {
+      setDetailSyncVersion((v) => v + 1);
+    }
+
+    triggerNotice(
+      `Seluruh setoran (${removedCount} faktur) untuk ${confirmDeleteMuatan.pic} (${confirmDeleteMuatan.rit} · ${confirmDeleteMuatan.divisi}) berhasil dihapus.`
+    );
+    setConfirmDeleteMuatan(null);
+  };
+
+  const isDetailOpen = Boolean(selectedMuatan);
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Page Header */}
+      <div className="px-5 sm:px-6 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-white">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight">
+            Setoran - Setoran Pengantaran
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            {filteredMuatan.length} muatan Delivery
+            <span aria-hidden="true" className="mx-1.5">·</span>
+            <span className="text-emerald-700 font-medium">
+              {summaryTotals.selesaiCount} Selesai
+            </span>
+            <span aria-hidden="true" className="mx-1.5">·</span>
+            <span
+              className={
+                summaryTotals.belumSelesaiCount > 0
+                  ? 'text-amber-700 font-medium'
+                  : 'text-slate-500'
+              }
+            >
+              {summaryTotals.belumSelesaiCount} Belum Selesai
+            </span>
+            <span aria-hidden="true" className="mx-1.5">·</span>
+            <span
+              className={
+                summaryTotals.saldo <= 0
+                  ? 'text-emerald-700 font-semibold'
+                  : 'text-red-700 font-semibold'
+              }
+            >
+              Total Saldo Rp {formatNominal(summaryTotals.saldo)}
+            </span>
+          </p>
+        </div>
+
+        {notice && (
+          <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+        )}
+      </div>
+
+      {/* 2-Panel Master-Detail Workspace */}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        {/* BAGIAN KIRI: Panel Monitoring & List Preview Muatan Delivery */}
+        <section
+          aria-label="Panel Monitoring Muatan Delivery"
+          className={`flex flex-col min-h-0 min-w-0 bg-white transition-all ${
+            isDetailOpen && isRightExpanded
+              ? 'hidden'
+              : isDetailOpen
+                ? 'w-full xl:w-[40%] xl:border-r xl:border-slate-300'
+                : 'w-full'
+          }`}
+        >
+          <div className="flex-1 flex flex-col min-h-0 p-4 space-y-3 overflow-hidden">
+            {/* Form Filter (Bagian Kiri Atas — 6 Baris Berurutan dari Atas ke Bawah) */}
+            <div className="relative z-20 border border-slate-200 rounded-md bg-slate-50/60 shrink-0">
+              <div className="px-3.5 py-2 border-b border-slate-200 bg-slate-100/70 rounded-t-md flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                  <Filter className="w-3.5 h-3.5 text-slate-600" />
+                  Filter Muatan Delivery
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowFilters((prev) => !prev)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                >
+                  {showFilters ? (
+                    <>
+                      Sembunyikan
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      Tampilkan Filter
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {showFilters && (
+                <form onSubmit={handleApplyFilter} className="p-3 space-y-2">
+                  <div className="max-w-xl space-y-2">
+                    {/* 1. Tgl Muat (Tanggal Awal S/d Tanggal Akhir) */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                      <label
+                        htmlFor="sp-filter-start-date"
+                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                      >
+                        Tgl Muat
+                      </label>
+                      <div className="flex-1 flex flex-wrap items-center gap-2">
+                        <input
+                          id="sp-filter-start-date"
+                          type="date"
+                          value={draftFilters.startDate}
+                          onChange={(e) =>
+                            setDraftFilters((prev) => ({ ...prev, startDate: e.target.value }))
+                          }
+                          aria-label="Tanggal Awal Tgl Muat"
+                          className="flex-1 min-w-[130px] px-2.5 py-1 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                        />
+                        <span className="text-xs font-medium text-slate-500 shrink-0">S/d</span>
+                        <input
+                          id="sp-filter-end-date"
+                          type="date"
+                          value={draftFilters.endDate}
+                          onChange={(e) =>
+                            setDraftFilters((prev) => ({ ...prev, endDate: e.target.value }))
+                          }
+                          aria-label="Tanggal Akhir Tgl Muat"
+                          className="flex-1 min-w-[130px] px-2.5 py-1 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                        />
+                      </div>
+                    </div>
+
+                    {/* 2. PIC */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                      <label
+                        htmlFor="sp-filter-pic"
+                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                      >
+                        PIC
+                      </label>
+                      <SearchableCombobox
+                        id="sp-filter-pic"
+                        value={draftFilters.pic}
+                        options={filterOptions.pics}
+                        onChange={(val) =>
+                          setDraftFilters((prev) => ({ ...prev, pic: val }))
+                        }
+                        allLabel="Semua PIC"
+                        ariaLabel="Filter PIC"
+                        compact
+                        className="flex-1"
+                        emptyMessage="Tidak ada PIC pada rentang Tgl Muat ini"
+                      />
+                    </div>
+
+                    {/* 3. D Team */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                      <label
+                        htmlFor="sp-filter-dteam"
+                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                      >
+                        D Team
+                      </label>
+                      <SearchableCombobox
+                        id="sp-filter-dteam"
+                        value={draftFilters.dTeam}
+                        options={filterOptions.dTeams}
+                        onChange={(val) =>
+                          setDraftFilters((prev) => ({ ...prev, dTeam: val }))
+                        }
+                        allLabel="Semua D Team"
+                        ariaLabel="Filter D Team"
+                        compact
+                        className="flex-1"
+                        emptyMessage="Tidak ada D Team pada filter ini"
+                      />
+                    </div>
+
+                    {/* 4. Rit */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                      <label
+                        htmlFor="sp-filter-rit"
+                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                      >
+                        Rit
+                      </label>
+                      <SearchableCombobox
+                        id="sp-filter-rit"
+                        value={draftFilters.rit}
+                        options={filterOptions.rits}
+                        onChange={(val) =>
+                          setDraftFilters((prev) => ({ ...prev, rit: val }))
+                        }
+                        allLabel="Semua Rit"
+                        ariaLabel="Filter Rit"
+                        compact
+                        className="flex-1"
+                        emptyMessage="Tidak ada Rit pada filter ini"
+                      />
+                    </div>
+
+                    {/* 5. Divisi */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                      <label
+                        htmlFor="sp-filter-divisi"
+                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                      >
+                        Divisi
+                      </label>
+                      <SearchableCombobox
+                        id="sp-filter-divisi"
+                        value={draftFilters.divisi}
+                        options={filterOptions.divisis}
+                        onChange={(val) =>
+                          setDraftFilters((prev) => ({ ...prev, divisi: val }))
+                        }
+                        allLabel="Semua Divisi"
+                        ariaLabel="Filter Divisi"
+                        compact
+                        className="flex-1"
+                        emptyMessage="Tidak ada Divisi pada filter ini"
+                      />
+                    </div>
+
+                    {/* 6. Status */}
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3">
+                      <label
+                        htmlFor="sp-filter-status"
+                        className="text-xs font-semibold text-slate-800 sm:w-24 shrink-0"
+                      >
+                        Status
+                      </label>
+                      <select
+                        id="sp-filter-status"
+                        value={draftFilters.status}
+                        onChange={(e) =>
+                          setDraftFilters((prev) => ({
+                            ...prev,
+                            status: e.target.value as '' | SetoranMuatanStatus,
+                          }))
+                        }
+                        className="flex-1 px-2.5 py-1 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      >
+                        <option value="">Semua Status</option>
+                        <option value="Belum Selesai">Belum Selesai</option>
+                        <option value="Selesai">Selesai</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Action Buttons Below Filter: Search + Reset + Export */}
+                  <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors cursor-pointer"
+                      >
+                        <Search className="w-3.5 h-3.5" />
+                        Search
+                      </button>
+
+                      {hasActiveFilter && (
+                        <button
+                          type="button"
+                          onClick={handleResetFilter}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
+                          Reset
+                        </button>
+                      )}
+
+                      <span className="text-[11px] text-slate-500 hidden sm:inline">
+                        Klik nama <strong>PIC</strong> pada tabel untuk membuka panel pelunasan
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleExportPreview}
+                      disabled={filteredMuatan.length === 0}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 disabled:border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      Export
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+
+            {/* Tabel List Preview Muatan (16 Kolom) */}
+            <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+              <table className="w-full text-xs border-collapse min-w-[1540px]">
+                <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 border-b border-slate-300">
+                  <tr className="font-semibold">
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
+                      Tgl Muat
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[130px]">
+                      PIC
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
+                      D Team
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-20">
+                      Rit
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
+                      Divisi
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-300 whitespace-nowrap w-28">
+                      Total Muatan
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Pending
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Retur
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Kredit
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Tunai
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Transfer
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Cek
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-24">
+                      Aje
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-28">
+                      Saldo
+                    </th>
+                    <th className="px-2.5 py-2.5 text-center border-r border-slate-200 whitespace-nowrap w-32">
+                      Status
+                    </th>
+                    <th className="px-2.5 py-2.5 text-center whitespace-nowrap w-32">Aksi</th>
+                  </tr>
+                </thead>
+
+                <tbody className="divide-y divide-slate-200">
+                  {filteredMuatan.length === 0 ? (
+                    <tr>
+                      <td colSpan={16} className="px-6 py-14 text-center text-slate-500">
+                        <p className="text-sm font-semibold text-slate-700 mb-1">
+                          {allMuatanSummaries.length === 0
+                            ? 'Belum ada data muatan dari modul Delivery.'
+                            : 'Tidak ada muatan yang cocok dengan filter aktif.'}
+                        </p>
+                        <p className="text-xs text-slate-500 max-w-md mx-auto">
+                          {allMuatanSummaries.length === 0
+                            ? 'Input atau import jadwal muatan di menu Delivery terlebih dahulu agar muncul otomatis di daftar ini.'
+                            : 'Ubah pilihan filter di atas atau klik Reset untuk melihat seluruh daftar muatan.'}
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    paginatedMuatan.map((row, idx) => {
+                      const isSelected = selectedGroupKey === row.groupKey;
+                      const isSelesai = row.status === 'Selesai';
+
+                      return (
+                        <tr
+                          key={row.groupKey}
+                          onClick={() => handleSelectMuatan(row)}
+                          className={`cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-blue-50/90 hover:bg-blue-100/70'
+                              : idx % 2 === 1
+                                ? 'bg-slate-50/50 hover:bg-blue-50/40'
+                                : 'bg-white hover:bg-blue-50/40'
+                          }`}
+                        >
+                          {/* 1. Tgl Muat */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums text-slate-800">
+                            {row.tglMuat ? formatDateDDMMYYYY(row.tglMuat) : '-'}
+                          </td>
+
+                          {/* 2. PIC (Link Interaktif) */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-200 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleSelectMuatan(row);
+                                }}
+                                className="text-left font-semibold text-blue-700 hover:text-blue-900 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded cursor-pointer"
+                              >
+                                {row.pic}
+                              </button>
+                              <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                                ({row.invoiceCount})
+                              </span>
+                            </div>
+                            {row.isKanvas && row.kanvasCode && (
+                              <div className="mt-0.5 flex items-center gap-1">
+                                <span className="inline-block px-1 py-0.2 text-[9px] font-bold uppercase tracking-wide rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                  Kanvas
+                                </span>
+                                <span className="text-[11px] font-mono font-medium text-indigo-900">
+                                  {row.kanvasCode}
+                                </span>
+                              </div>
+                            )}
+                            {(row.fakturMenyusulCount ?? 0) > 0 && (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                                <span className="inline-block px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide rounded bg-amber-100 text-amber-900 border border-amber-300">
+                                  FAKTUR MENYUSUL ({row.fakturMenyusulCount})
+                                </span>
+                                {row.fakturMenyusulPreview && row.fakturMenyusulPreview.length > 0 && (
+                                  <span
+                                    className="text-[10px] text-amber-800 truncate max-w-[160px]"
+                                    title={row.fakturMenyusulPreview.join(', ')}
+                                  >
+                                    {row.fakturMenyusulPreview[0]}
+                                    {row.fakturMenyusulPreview.length > 1
+                                      ? ` +${row.fakturMenyusulPreview.length - 1}`
+                                      : ''}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+
+                          {/* 3. D Team */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-200 whitespace-nowrap text-slate-800">
+                            {row.dTeam}
+                          </td>
+
+                          {/* 4. Rit */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-200 whitespace-nowrap text-slate-700">
+                            {row.rit}
+                          </td>
+
+                          {/* 5. Divisi */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-200 whitespace-nowrap text-slate-800 font-medium">
+                            {row.divisi}
+                          </td>
+
+                          {/* 6. Total Muatan */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-300 text-right whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
+                            {formatNominal(row.totalMuatan)}
+                          </td>
+
+                          {/* 7. Pending */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.pending > 0 ? 'text-slate-900 font-medium' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.pending)}
+                          </td>
+
+                          {/* 8. Retur */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.retur > 0 ? 'text-slate-900 font-medium' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.retur)}
+                          </td>
+
+                          {/* 9. Kredit */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.kredit > 0 ? 'text-slate-900 font-medium' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.kredit)}
+                          </td>
+
+                          {/* 10. Tunai */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.tunai > 0 ? 'text-slate-900 font-medium' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.tunai)}
+                          </td>
+
+                          {/* 11. Transfer */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.transfer > 0 ? 'text-slate-900 font-medium' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.transfer)}
+                          </td>
+
+                          {/* 12. Cek */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.cek > 0 ? 'text-slate-900 font-medium' : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.cek)}
+                          </td>
+
+                          {/* 13. Aje */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums ${
+                              row.aje < 0
+                                ? 'text-red-700 font-medium'
+                                : row.aje > 0
+                                  ? 'text-slate-900 font-medium'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {formatNominal(row.aje)}
+                          </td>
+
+                          {/* 14. Saldo */}
+                          <td
+                            className={`px-2.5 py-2.5 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-bold ${
+                              row.saldo <= 0 ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {formatNominal(row.saldo)}
+                          </td>
+
+                          {/* 15. Status */}
+                          <td className="px-2.5 py-2.5 border-r border-slate-200 text-center whitespace-nowrap">
+                            {row.isAllMerged ? (
+                              <span
+                                title={`Seluruh pengiriman pada muatan ini digabungkan ke faktur ${row.mergedFakturRefs?.join(', ') || '-'}`}
+                                className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border bg-emerald-50 text-emerald-800 border-emerald-200"
+                              >
+                                Selesai (Gabungan {row.mergedFakturRefs?.[0] || ''})
+                              </span>
+                            ) : (row.fakturMenyusulCount ?? 0) > 0 ? (
+                              <span
+                                title="Status tetap Belum Selesai hingga seluruh pengiriman Faktur Menyusul ditautkan ke faktur resmi"
+                                className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border bg-amber-100 text-amber-900 border-amber-300"
+                              >
+                                Belum Selesai
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                                  isSelesai
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {row.status}
+                              </span>
+                            )}
+                          </td>
+
+                          {/* 16. Aksi: Hapus Setoran satu kelompok muatan */}
+                          <td className="px-2.5 py-2 text-center whitespace-nowrap">
+                            {row.savedSetoranCount > 0 ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteMuatan(row);
+                                }}
+                                title={`Hapus seluruh setoran (${row.savedSetoranCount} faktur) untuk ${row.pic}`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                <Trash2 className="w-3 h-3 shrink-0" />
+                                Hapus Setoran
+                              </button>
+                            ) : (
+                              <span className="text-slate-300">-</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+
+                {/* Baris Total di Bawah Tabel List Preview */}
+                <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
+                  <tr>
+                    <td colSpan={5} className="px-2.5 py-2.5 text-right border-r border-slate-200">
+                      Total ({filteredMuatan.length} Muatan)
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.totalMuatan)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.pending)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.retur)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.kredit)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.tunai)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.transfer)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.cek)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(summaryTotals.aje)}
+                    </td>
+                    <td
+                      className={`px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap ${
+                        summaryTotals.saldo <= 0 ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {formatNominal(summaryTotals.saldo)}
+                    </td>
+                    <td colSpan={2} className="px-2.5 py-2.5" />
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            <TablePagination
+              totalItems={filteredMuatan.length}
+              currentPage={currentPage}
+              pageSize={pageSize}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+            />
+          </div>
+        </section>
+
+        {/* BAGIAN KANAN: Panel Pelunasan Faktur (Terbuka Setelah PIC Diklik) */}
+        {selectedMuatan && (
+          <>
+            {/* Backdrop only on < xl screens where panel slides over */}
+            <div
+              className="xl:hidden fixed inset-0 z-40 bg-slate-900/45"
+              onClick={() => {
+                setSelectedGroupKey(null);
+                setIsRightExpanded(false);
+              }}
+              aria-hidden="true"
+            />
+
+            <aside
+              aria-label="Panel Pelunasan Faktur Pengantaran"
+              className={`fixed inset-y-0 right-0 z-50 w-full max-w-[95vw] h-full bg-white shadow-2xl border-l border-slate-300 flex flex-col min-h-0 min-w-0 xl:static xl:inset-auto xl:z-auto xl:max-w-none xl:shadow-none xl:border-l-0 ${
+                isRightExpanded ? 'xl:w-full' : 'xl:w-[60%]'
+              }`}
+            >
+              <SetoranDetailPanel
+                selectedMuatan={selectedMuatan}
+                divisiLookup={divisiLookup}
+                isExpanded={isRightExpanded}
+                syncVersion={detailSyncVersion}
+                onToggleExpand={() => setIsRightExpanded((prev) => !prev)}
+                onClose={() => {
+                  setSelectedGroupKey(null);
+                  setIsRightExpanded(false);
+                }}
+                onSaved={handleDetailSaved}
+                onSetoranDeleted={handleDetailRowDeleted}
+                onPenjualanUpdated={handleDetailPenjualanUpdated}
+                onDeliveryLinked={handleDetailDeliveryLinked}
+              />
+            </aside>
+          </>
+        )}
+      </div>
+
+      {/* Dialog Konfirmasi Hapus Setoran Satu Kelompok Muatan */}
+      {confirmDeleteMuatan && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-delete-group-setoran-title"
+        >
+          <div className="bg-white border border-red-300 rounded-lg shadow-xl max-w-md w-full overflow-hidden">
+            <div className="px-5 py-3.5 bg-red-50 border-b border-red-200 flex items-center justify-between gap-2">
+              <h4
+                id="confirm-delete-group-setoran-title"
+                className="text-sm font-bold text-red-900"
+              >
+                Konfirmasi Hapus Setoran Muatan
+              </h4>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteMuatan(null)}
+                aria-label="Tutup dialog"
+                className="p-1 text-red-700 hover:text-red-900 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-sm text-slate-700">
+              <p className="font-semibold text-slate-900">
+                Hapus seluruh data Setoran Pengantaran untuk kelompok muatan ini?
+              </p>
+              <div className="p-3 rounded-md bg-slate-50 border border-slate-200 text-xs space-y-1">
+                <div>
+                  <span className="text-slate-500">Tgl Muat:</span>{' '}
+                  <span className="font-mono font-semibold text-slate-900">
+                    {confirmDeleteMuatan.tglMuat
+                      ? formatDateDDMMYYYY(confirmDeleteMuatan.tglMuat)
+                      : '-'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">PIC / D Team:</span>{' '}
+                  <span className="font-semibold text-slate-900">
+                    {confirmDeleteMuatan.pic} / {confirmDeleteMuatan.dTeam}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Rit / Divisi:</span>{' '}
+                  <span className="font-semibold text-slate-900">
+                    {confirmDeleteMuatan.rit} · {confirmDeleteMuatan.divisi}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Record Setoran Tersimpan:</span>{' '}
+                  <span className="font-mono font-semibold text-red-700">
+                    {confirmDeleteMuatan.savedSetoranCount} faktur
+                  </span>
+                </div>
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Data Delivery tetap tersimpan, namun seluruh nominal pelunasan (Pending, Retur,
+                Kredit, Tunai, Transfer, Cek, Aje) untuk muatan ini akan dihapus sehingga status
+                kembali <strong>Belum Selesai</strong>.
+              </p>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteMuatan(null)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteGroupSetoran}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Ya, Hapus Setoran
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

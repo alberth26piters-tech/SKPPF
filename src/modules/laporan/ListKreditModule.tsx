@@ -1,0 +1,705 @@
+import { useMemo, useState } from 'react';
+import {
+  Check,
+  Download,
+  FileSpreadsheet,
+  Printer,
+  RotateCcw,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { loadMasterDivisi } from '../../data/masterDataStorage';
+import {
+  deleteOpeningKreditItem,
+  loadOpeningKreditItems,
+  OpeningKreditItem,
+  saveOpeningKreditItems,
+} from '../../data/openingBalanceStorage';
+import { loadSetoranPenagihanFromStorage } from '../../data/setoranPenagihanStorage';
+import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
+import { computePelunasanTotal, SetoranPenagihanItem } from '../../types/setoranPenagihan';
+import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { exportListKreditToExcel } from '../../utils/excelListKredit';
+import {
+  downloadListKreditTemplate,
+  makeOpeningFakturKey,
+} from '../../utils/excelOpeningBalance';
+import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { LIST_KREDIT_AWAL_STORAGE_KEY } from '../../utils/laporanLK';
+import { ImportListKreditModal } from './ImportListKreditModal';
+
+function computeRemainingCreditRows(
+  setoranList: SetoranPengantaranItem[],
+  openingKreditList: OpeningKreditItem[],
+  penagihanList: SetoranPenagihanItem[]
+): SetoranPengantaranItem[] {
+  const paidByDeliveryId = new Map<string, number>();
+  const paidByFaktur = new Map<string, number>();
+
+  penagihanList.forEach((p) => {
+    const paid = computePelunasanTotal(p);
+    if (p.deliveryId) {
+      paidByDeliveryId.set(p.deliveryId, (paidByDeliveryId.get(p.deliveryId) ?? 0) + paid);
+    }
+    const normFaktur = (p.noFaktur || '').trim().toLowerCase();
+    if (normFaktur) {
+      paidByFaktur.set(normFaktur, (paidByFaktur.get(normFaktur) ?? 0) + paid);
+    }
+  });
+
+  const seenFakturs = new Set<string>();
+  const rows: SetoranPengantaranItem[] = [];
+
+  setoranList.forEach((row) => {
+    const nominalKredit = Number(row.kredit) || 0;
+    if (nominalKredit <= 0) return;
+
+    const normFaktur = (row.noFaktur || '').trim().toLowerCase();
+    if (normFaktur) seenFakturs.add(normFaktur);
+
+    const totalDilunasi =
+      paidByDeliveryId.get(row.deliveryId) ?? (normFaktur ? paidByFaktur.get(normFaktur) : 0) ?? 0;
+    const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
+
+    if (sisaKredit > 0) {
+      rows.push({
+        ...row,
+        kredit: sisaKredit,
+      });
+    }
+  });
+
+  openingKreditList.forEach((rec) => {
+    const nominalKredit = Number(rec.jumlah) || 0;
+    if (nominalKredit <= 0) return;
+
+    const normFaktur = (rec.noFaktur || '').trim().toLowerCase();
+    if (!normFaktur || seenFakturs.has(normFaktur)) return;
+    seenFakturs.add(normFaktur);
+
+    const syntheticDeliveryId = `lka_${rec.id}`;
+    const totalDilunasi =
+      paidByDeliveryId.get(syntheticDeliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
+    const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
+
+    if (sisaKredit > 0) {
+      rows.push({
+        id: syntheticDeliveryId,
+        deliveryId: syntheticDeliveryId,
+        kas: '',
+        tglSetor: rec.tglKredit || rec.tglSetor,
+        tglMuat: rec.tglKredit || rec.tglSetor,
+        pic: rec.pic || 'Saldo Awal',
+        dTeam: 'Saldo Awal',
+        rit: '-',
+        divisi: rec.divisi || '-',
+        noRekap: rec.noRekap || '-',
+        noFaktur: rec.noFaktur,
+        namaToko: rec.namaToko,
+        jumlah: nominalKredit,
+        pending: 0,
+        ketPending: rec.keterangan,
+        retur: 0,
+        kredit: sisaKredit,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+      });
+    }
+  });
+
+  return rows;
+}
+
+export function ListKreditModule() {
+  const [setoranList, setSetoranList] = useState<SetoranPengantaranItem[]>(() =>
+    loadSetoranPengantaranFromStorage()
+  );
+  const [openingKreditList, setOpeningKreditList] = useState<OpeningKreditItem[]>(() =>
+    loadOpeningKreditItems()
+  );
+  const [penagihanList, setPenagihanList] = useState<SetoranPenagihanItem[]>(() =>
+    loadSetoranPenagihanFromStorage()
+  );
+  const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const triggerNotice = (message: string) => {
+    setNotice(message);
+    window.setTimeout(() => {
+      setNotice((current) => (current === message ? null : current));
+    }, 3600);
+  };
+
+  // 4 Filter fields in exact vertical order
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
+  const [selectedPic, setSelectedPic] = useState<string>('');
+  const [selectedDivisi, setSelectedDivisi] = useState<string>('');
+  const [noFakturQuery, setNoFakturQuery] = useState<string>('');
+
+  // Report table state — strictly hidden until user clicks Search
+  const [hasSearched, setHasSearched] = useState<boolean>(false);
+  const [reportRows, setReportRows] = useState<SetoranPengantaranItem[]>([]);
+  const [appliedMeta, setAppliedMeta] = useState({
+    startDate: '',
+    endDate: '',
+    pic: '',
+    divisi: '',
+    noFaktur: '',
+  });
+
+  const liveOutstandingCredits = useMemo(
+    () => computeRemainingCreditRows(setoranList, openingKreditList, penagihanList),
+    [setoranList, openingKreditList, penagihanList]
+  );
+
+  const existingSetoranKreditFakturSet = useMemo(() => {
+    const set = new Set<string>();
+    setoranList.forEach((row) => {
+      if ((Number(row.kredit) || 0) > 0) {
+        const k = makeOpeningFakturKey(row.noFaktur);
+        if (k) set.add(k);
+      }
+    });
+    return set;
+  }, [setoranList]);
+
+  // Available PIC options from skppf_setoran_pengantaran + skppf_list_kredit_awal
+  const picOptions = useMemo(() => {
+    const set = new Set<string>();
+    setoranList.forEach((row) => {
+      if (row.pic?.trim()) {
+        set.add(row.pic.trim());
+      }
+    });
+    openingKreditList.forEach((row) => {
+      if (row.pic?.trim()) {
+        set.add(row.pic.trim());
+      }
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'id'));
+  }, [setoranList, openingKreditList]);
+
+  // Count total outstanding credit invoices available in storage for subtle subtitle context
+  const totalAvailableCreditCount = liveOutstandingCredits.length;
+
+  const totalKredit = useMemo(
+    () => reportRows.reduce((sum, row) => sum + (Number(row.kredit) || 0), 0),
+    [reportRows]
+  );
+
+  const hasAnyFilterValue = Boolean(
+    startDate || endDate || selectedPic || selectedDivisi || noFakturQuery.trim()
+  );
+
+  const runSearchWithData = (
+    latestSetoran: SetoranPengantaranItem[],
+    latestOpening: OpeningKreditItem[],
+    latestPenagihan: SetoranPenagihanItem[]
+  ) => {
+    const outstandingCredits = computeRemainingCreditRows(
+      latestSetoran,
+      latestOpening,
+      latestPenagihan
+    );
+    const fakturQ = noFakturQuery.trim().toLowerCase();
+
+    const filtered = outstandingCredits.filter((row) => {
+      // Filter 1: Tgl Kredit (mapped from Tgl Setor)
+      if (startDate && row.tglSetor < startDate) return false;
+      if (endDate && row.tglSetor > endDate) return false;
+
+      // Filter 2: PIC
+      if (selectedPic && row.pic.trim() !== selectedPic) return false;
+
+      // Filter 3: Divisi
+      if (
+        selectedDivisi &&
+        row.divisi.trim().toLowerCase() !== selectedDivisi.trim().toLowerCase()
+      ) {
+        return false;
+      }
+
+      // Filter 4: No Faktur (optional partial match)
+      if (fakturQ && !row.noFaktur.toLowerCase().includes(fakturQ)) {
+        return false;
+      }
+
+      return true;
+    });
+
+    setReportRows(filtered);
+    setAppliedMeta({
+      startDate,
+      endDate,
+      pic: selectedPic,
+      divisi: selectedDivisi,
+      noFaktur: noFakturQuery.trim(),
+    });
+    setHasSearched(true);
+  };
+
+  const handleSearch = () => {
+    const latestSetoran = loadSetoranPengantaranFromStorage();
+    const latestOpening = loadOpeningKreditItems();
+    const latestPenagihan = loadSetoranPenagihanFromStorage();
+    setSetoranList(latestSetoran);
+    setOpeningKreditList(latestOpening);
+    setPenagihanList(latestPenagihan);
+    runSearchWithData(latestSetoran, latestOpening, latestPenagihan);
+  };
+
+  const handleImportOpeningKredit = (
+    imported: OpeningKreditItem[],
+    mode: 'append' | 'replace',
+    fileName: string,
+    skippedDuplicates: number,
+    addedDivisiCount?: number
+  ) => {
+    const latestSetoran = loadSetoranPengantaranFromStorage();
+    const latestPenagihan = loadSetoranPenagihanFromStorage();
+    const { batchId, taggedItems } = recordModuleImportBatch<OpeningKreditItem>({
+      modul: 'List Kredit',
+      fileName,
+      importedItems: imported,
+      mode,
+      previousSnapshot: openingKreditList,
+      storageKey: LIST_KREDIT_AWAL_STORAGE_KEY,
+    });
+    const nextOpening = mode === 'replace' ? taggedItems : [...openingKreditList, ...taggedItems];
+    saveOpeningKreditItems(nextOpening);
+    setSetoranList(latestSetoran);
+    setOpeningKreditList(nextOpening);
+    setPenagihanList(latestPenagihan);
+    if (addedDivisiCount && addedDivisiCount > 0) {
+      setMasterDivisi(loadMasterDivisi());
+    }
+    runSearchWithData(latestSetoran, nextOpening, latestPenagihan);
+
+    const dupInfo = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplikat dilewati)` : '';
+    const divInfo =
+      addedDivisiCount && addedDivisiCount > 0
+        ? ` · ${addedDivisiCount} divisi baru ditambahkan`
+        : '';
+    triggerNotice(
+      `Berhasil mengimport ${taggedItems.length} faktur List Kredit Saldo Awal (${batchId})${dupInfo}${divInfo}.`
+    );
+  };
+
+  const handleDeleteOpeningKredit = (row: SetoranPengantaranItem) => {
+    if (!row.deliveryId.startsWith('lka_')) return;
+    const rawId = row.deliveryId.slice('lka_'.length);
+    const updatedOpening = deleteOpeningKreditItem(rawId);
+    setOpeningKreditList(updatedOpening);
+    runSearchWithData(setoranList, updatedOpening, penagihanList);
+    triggerNotice(`Data Saldo Awal kredit ${row.noFaktur} berhasil dihapus.`);
+  };
+
+  const handleResetFilters = () => {
+    setStartDate('');
+    setEndDate('');
+    setSelectedPic('');
+    setSelectedDivisi('');
+    setNoFakturQuery('');
+  };
+
+  const handleExportExcel = () => {
+    if (!hasSearched || reportRows.length === 0) return;
+    exportListKreditToExcel(reportRows, appliedMeta);
+  };
+
+  const handlePrint = () => {
+    if (!hasSearched || reportRows.length === 0) return;
+    window.print();
+  };
+
+  const companyName = useMemo(() => {
+    try {
+      const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+      return saved && saved.trim() ? saved.trim() : DEFAULT_COMPANY_NAME;
+    } catch {
+      return DEFAULT_COMPANY_NAME;
+    }
+  }, []);
+
+  const canExportOrPrint = hasSearched && reportRows.length > 0;
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* 1. Judul Halaman + Tombol Export Excel & Print */}
+      <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight">List Kredit</h2>
+          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            {hasSearched ? (
+              <>
+                {reportRows.length} faktur kredit ditemukan
+                <span aria-hidden="true" className="mx-1.5">·</span>
+                Total Kredit Rp {formatNominal(totalKredit)}
+              </>
+            ) : (
+              <>
+                Sumber: Setoran Pengantaran &amp; Saldo Awal ({totalAvailableCreditCount} faktur kredit tercatat) · Klik Search untuk menampilkan laporan
+              </>
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {notice && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 mr-1">
+              <Check className="w-4 h-4 shrink-0" />
+              {notice}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={downloadListKreditTemplate}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+            Template Excel
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsImportModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Import
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            disabled={!canExportOrPrint}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-white hover:bg-emerald-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export Excel (.xlsx)
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePrint}
+            disabled={!canExportOrPrint}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            Print
+          </button>
+        </div>
+      </div>
+
+      {/* Print-only Header */}
+      <div className="hidden print:block px-2 pb-4 border-b border-slate-300 mb-4">
+        <div className="text-base font-bold text-slate-900">{companyName}</div>
+        <div className="text-sm font-semibold text-slate-800 mt-0.5">
+          Laporan List Kredit — SKPPF
+        </div>
+        <div className="text-xs text-slate-600 mt-1 tabular-nums">
+          Periode Tgl Kredit:{' '}
+          {appliedMeta.startDate || appliedMeta.endDate
+            ? `${appliedMeta.startDate ? formatDateDDMMYYYY(appliedMeta.startDate) : 'Awal'} s/d ${appliedMeta.endDate ? formatDateDDMMYYYY(appliedMeta.endDate) : 'Akhir'}`
+            : 'Semua Periode'}{' '}
+          · PIC: {appliedMeta.pic || 'Semua PIC'} · Divisi: {appliedMeta.divisi || 'Semua Divisi'}
+          {appliedMeta.noFaktur ? ` · No Faktur: ${appliedMeta.noFaktur}` : ''}
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-4 overflow-hidden print:p-0 print:overflow-visible">
+        {/* 3. Form Filter Pencarian (4 baris berurutan + tombol Search) */}
+        <div className="border border-slate-200 rounded-md bg-slate-50/50 p-4 shrink-0 no-print">
+          <div className="max-w-2xl space-y-2.5">
+            {/* 1. Tgl Kredit (Tanggal Awal S/d Tanggal Akhir) */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lk-tgl-awal"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Tgl Kredit
+              </label>
+              <div className="sm:col-span-9 flex flex-wrap items-center gap-2">
+                <input
+                  id="lk-tgl-awal"
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                  aria-label="Tanggal Awal Kredit"
+                  className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                />
+                <span className="text-xs font-medium text-slate-500 whitespace-nowrap">S/d</span>
+                <input
+                  id="lk-tgl-akhir"
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  aria-label="Tanggal Akhir Kredit"
+                  className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                />
+              </div>
+            </div>
+
+            {/* 2. PIC */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lk-pic"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                PIC
+              </label>
+              <div className="sm:col-span-9">
+                <select
+                  id="lk-pic"
+                  value={selectedPic}
+                  onChange={(e) => setSelectedPic(e.target.value)}
+                  className="w-full sm:w-72 px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                >
+                  <option value="">Semua PIC</option>
+                  {picOptions.map((pic) => (
+                    <option key={pic} value={pic}>
+                      {pic}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* 3. Divisi (dari Master Data Setup) */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lk-divisi"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Divisi
+              </label>
+              <div className="sm:col-span-9">
+                <select
+                  id="lk-divisi"
+                  value={selectedDivisi}
+                  onChange={(e) => setSelectedDivisi(e.target.value)}
+                  className="w-full sm:w-72 px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                >
+                  <option value="">Semua Divisi</option>
+                  {masterDivisi.map((div) => (
+                    <option key={div} value={div}>
+                      {div}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* 4. No Faktur (opsional) */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lk-no-faktur"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                No Faktur
+              </label>
+              <div className="sm:col-span-9">
+                <div className="relative w-full sm:w-72">
+                  <input
+                    id="lk-no-faktur"
+                    type="text"
+                    value={noFakturQuery}
+                    onChange={(e) => setNoFakturQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleSearch();
+                      }
+                    }}
+                    placeholder="Cari nomor faktur (opsional)..."
+                    className="w-full pl-3 pr-8 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                  />
+                  {noFakturQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setNoFakturQuery('')}
+                      aria-label="Hapus pencarian No Faktur"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Baris Tombol Search */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:gap-3 pt-1.5">
+              <div className="sm:col-span-3" />
+              <div className="sm:col-span-9 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSearch}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Search className="w-4 h-4" />
+                  Search
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  disabled={!hasAnyFilterValue}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Filter
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 4. Tabel Laporan List Kredit (6 Kolom — tidak tampil sebelum Search diklik) */}
+        {!hasSearched ? (
+          <div className="flex-1 min-h-[200px] border border-dashed border-slate-300 rounded-md bg-slate-50/60 flex items-center justify-center p-8 text-center no-print">
+            <div className="max-w-md">
+              <p className="text-sm font-semibold text-slate-800 mb-1">
+                Laporan List Kredit Belum Ditampilkan
+              </p>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Atur filter <strong>Tgl Kredit</strong>, <strong>PIC</strong>, <strong>Divisi</strong>, atau <strong>No Faktur</strong> di atas (atau biarkan kosong untuk semua data kredit), lalu klik tombol <strong>Search</strong>.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white print:border-slate-400 print:overflow-visible">
+            <table className="w-full text-sm border-collapse min-w-[820px] print:min-w-0">
+              <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
+                <tr className="text-xs font-semibold">
+                  <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
+                    Divisi
+                  </th>
+                  <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-36">
+                    No Rekap
+                  </th>
+                  <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-40">
+                    No Faktur
+                  </th>
+                  <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                    Nama Toko
+                  </th>
+                  <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-36">
+                    Jumlah
+                  </th>
+                  <th className="px-3 py-2.5 text-left whitespace-nowrap w-56">
+                    Keterangan
+                  </th>
+                </tr>
+              </thead>
+
+              <tbody className="divide-y divide-slate-200 text-[13px]">
+                {reportRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-12 text-center text-slate-500">
+                      <p className="text-sm font-medium text-slate-700 mb-1">
+                        Tidak ada data kredit yang sesuai dengan kriteria pencarian.
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Laporan ini hanya menampilkan faktur dari <strong>Setoran Pengantaran</strong> yang kolom <strong>Kredit</strong>-nya bernilai lebih dari 0.
+                      </p>
+                    </td>
+                  </tr>
+                ) : (
+                  reportRows.map((row, idx) => (
+                    <tr
+                      key={row.deliveryId}
+                      className={
+                        idx % 2 === 1
+                          ? 'bg-slate-50/50 hover:bg-blue-50/35'
+                          : 'bg-white hover:bg-blue-50/35'
+                      }
+                    >
+                      {/* 1. Divisi */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap text-slate-800">
+                        {row.divisi}
+                      </td>
+
+                      {/* 2. No Rekap */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums text-slate-700">
+                        {row.noRekap}
+                      </td>
+
+                      {/* 3. No Faktur */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
+                        <div className="font-mono font-medium text-slate-900">{row.noFaktur}</div>
+                        <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                          Tgl Kredit: {formatDateDDMMYYYY(row.tglSetor)} · {row.pic}
+                        </div>
+                      </td>
+
+                      {/* 4. Nama Toko */}
+                      <td className="px-3 py-2 border-r border-slate-200 font-medium text-slate-900">
+                        {row.namaToko}
+                      </td>
+
+                      {/* 5. Jumlah (nominal kolom Kredit dari Setoran Pengantaran) */}
+                      <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
+                        {formatNominal(row.kredit)}
+                      </td>
+
+                      {/* 6. Keterangan */}
+                      <td className="px-3 py-2 text-slate-700">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>{row.ketPending || '-'}</span>
+                          {row.deliveryId.startsWith('lka_') && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteOpeningKredit(row)}
+                              aria-label={`Hapus Saldo Awal kredit ${row.noFaktur}`}
+                              title="Hapus Saldo Awal Kredit"
+                              className="inline-flex items-center justify-center p-1 text-red-600 hover:text-red-800 hover:bg-red-50 rounded transition-colors cursor-pointer shrink-0 no-print"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+
+              {/* Baris Total Kredit di bagian bawah tabel */}
+              <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
+                <tr className="text-xs sm:text-sm">
+                  <td colSpan={4} className="px-3 py-2.5 text-right border-r border-slate-200">
+                    Total Kredit ({reportRows.length} Faktur)
+                  </td>
+                  <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                    {formatNominal(totalKredit)}
+                  </td>
+                  <td className="px-3 py-2.5" />
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {isImportModalOpen && (
+        <ImportListKreditModal
+          existingItems={openingKreditList}
+          existingSetoranFakturSet={existingSetoranKreditFakturSet}
+          onClose={() => setIsImportModalOpen(false)}
+          onImport={handleImportOpeningKredit}
+        />
+      )}
+    </div>
+  );
+}

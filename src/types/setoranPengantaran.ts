@@ -1,0 +1,52 @@
+export interface SetoranPengantaranItem {
+  id: string;
+  deliveryId: string;
+  tglSetor: string;
+  tglMuat: string;
+  pic: string;
+  dTeam: string;
+  rit: string;
+  divisi: string;
+  noRekap: string;
+  noFaktur: string;
+  namaToko: string;
+  jumlah: number;
+  pending: number;
+  retur: number;
+  kredit: number;
+  tunai: number;
+  transfer: number;
+  cek: number;
+  aje: number;
+  kas: string;
+  ketPending: string;
+  /** ID batch sesi import (khususnya Kanvas / cascade Delivery) untuk pelacakan & rollback */
+  import_batch_id?: string;
+}
+
+export const SETORAN_PENGANTARAN_STORAGE_KEY = 'skppf_setoran_pengantaran';
+
+export type SetoranNumericField =
+  | 'pending'
+  | 'retur'
+  | 'kredit'
+  | 'tunai'
+  | 'transfer'
+  | 'cek'
+  | 'aje';
+
+export function computeSetoranSaldo(row: Pick<
+  SetoranPengantaranItem,
+  'jumlah' | 'pending' | 'retur' | 'kredit' | 'tunai' | 'transfer' | 'cek' | 'aje'
+>): number {
+  const totalSettled =
+    (Number(row.pending) || 0) +
+    (Number(row.retur) || 0) +
+    (Number(row.kredit) || 0) +
+    (Number(row.tunai) || 0) +
+    (Number(row.transfer) || 0) +
+    (Number(row.cek) || 0) +
+    (Number(row.aje) || 0);
+
+  return (Number(row.jumlah) || 0) - totalSettled;
+}

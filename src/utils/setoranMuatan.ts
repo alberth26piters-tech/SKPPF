@@ -1,0 +1,318 @@
+import { loadPenjualanFromStorage } from '../data/penjualanStorage';
+import {
+  DeliveryItem,
+  isFakturMenyusulDelivery,
+  isKanvasParentDelivery,
+  isMergedDelivery,
+} from '../types/delivery';
+import { PenjualanItem } from '../types/penjualan';
+import { SetoranPengantaranItem } from '../types/setoranPengantaran';
+import { formatDeliverySjWithBarang } from './fakturMenyusulSync';
+import {
+  buildSavedSetoranRekapFakturMap,
+  findSavedSetoranForKanvasInvoice,
+  getLinkedPenjualanForKanvas,
+  makeKanvasGroupKey,
+  makeKanvasVirtualDeliveryId,
+} from './kanvasSync';
+
+export type SetoranMuatanStatus = 'Selesai' | 'Belum Selesai';
+
+export interface SetoranMuatanSummary {
+  groupKey: string;
+  isKanvas?: boolean;
+  kanvasCode?: string;
+  kanvasParentId?: string;
+  nilaiMuatanAwal?: number;
+  posoMw?: string;
+  tglMuat: string;
+  pic: string;
+  dTeam: string;
+  rit: string;
+  divisi: string;
+  invoiceCount: number;
+  savedSetoranCount: number;
+  /** Jumlah baris pengiriman Kirim Dulu (Faktur Menyusul) yang belum ditautkan */
+  fakturMenyusulCount?: number;
+  /** Ringkasan singkat Nama Toko (+ SJ) untuk baris Faktur Menyusul pada muatan ini */
+  fakturMenyusulPreview?: string[];
+  /** Jumlah baris pengiriman pendukung hasil penggabungan N Kirim -> 1 Faktur (nilai Rp 0) */
+  mergedCount?: number;
+  /** Referensi No Faktur resmi hasil penggabungan */
+  mergedFakturRefs?: string[];
+  /** True apabila seluruh baris pada muatan ini berstatus Gabungan (Rp 0) dan siap ditutup otomatis */
+  isAllMerged?: boolean;
+  deliveryIds: string[];
+  latestTglSetor: string;
+  totalMuatan: number;
+  pending: number;
+  retur: number;
+  kredit: number;
+  tunai: number;
+  transfer: number;
+  cek: number;
+  aje: number;
+  saldo: number;
+  status: SetoranMuatanStatus;
+}
+
+export interface PenjualanDivisiLookup {
+  byId: Map<string, string>;
+  byFaktur: Map<string, string>;
+}
+
+export function createPenjualanDivisiLookup(
+  penjualanList: PenjualanItem[]
+): PenjualanDivisiLookup {
+  const byId = new Map<string, string>();
+  const byFaktur = new Map<string, string>();
+
+  penjualanList.forEach((inv) => {
+    const div = (inv.divisi || '').trim();
+    if (!div) return;
+    byId.set(inv.id, div);
+    const fk = (inv.noFaktur || '').trim().toLowerCase();
+    if (fk) {
+      byFaktur.set(fk, div);
+    }
+  });
+
+  return { byId, byFaktur };
+}
+
+export function resolveDeliveryDivisi(
+  dlv: DeliveryItem,
+  lookup: PenjualanDivisiLookup
+): string {
+  if (dlv.divisi && dlv.divisi.trim()) return dlv.divisi.trim();
+  if (dlv.penjualanId && lookup.byId.has(dlv.penjualanId)) {
+    return lookup.byId.get(dlv.penjualanId)!;
+  }
+  const fk = (dlv.noFaktur || '').trim().toLowerCase();
+  if (fk && lookup.byFaktur.has(fk)) {
+    return lookup.byFaktur.get(fk)!;
+  }
+  return '-';
+}
+
+export function makeMuatanGroupKey(
+  tglMuat: string,
+  pic: string,
+  dTeam: string,
+  rit: string,
+  divisi: string
+): string {
+  return [
+    (tglMuat || '').trim(),
+    (pic || '').trim().toLowerCase(),
+    (dTeam || '').trim().toLowerCase(),
+    (rit || '').trim().toLowerCase(),
+    (divisi || '').trim().toLowerCase(),
+  ].join('::');
+}
+
+export function buildSetoranMuatanSummaries(
+  deliveryList: DeliveryItem[],
+  savedSetoranMap: Map<string, SetoranPengantaranItem>,
+  divisiLookup: PenjualanDivisiLookup,
+  penjualanListArg?: PenjualanItem[]
+): SetoranMuatanSummary[] {
+  const groups = new Map<string, SetoranMuatanSummary>();
+  const hasKanvas = deliveryList.some((d) => isKanvasParentDelivery(d));
+  const penjualanList = hasKanvas ? (penjualanListArg ?? loadPenjualanFromStorage()) : [];
+  const savedByRekapFaktur = hasKanvas
+    ? buildSavedSetoranRekapFakturMap(savedSetoranMap.values())
+    : undefined;
+
+  deliveryList.forEach((dlv) => {
+    const tglMuat = (dlv.tglMuat || '').trim();
+    const pic = (dlv.pic || '').trim() || '-';
+    const dTeam = (dlv.dTeam || '').trim() || '-';
+    const rit = (dlv.rit || '').trim() || '-';
+    const divisi = resolveDeliveryDivisi(dlv, divisiLookup);
+
+    if (isKanvasParentDelivery(dlv)) {
+      const kanvasCode = (dlv.noRekap || '').trim() || '-';
+      const linkedInvoices = getLinkedPenjualanForKanvas(dlv, penjualanList);
+      const groupKey = makeKanvasGroupKey(dlv.id);
+      const nilaiMuatanAwal = Math.max(0, Number(dlv.jumlah) || 0);
+
+      const entry: SetoranMuatanSummary = {
+        groupKey,
+        isKanvas: true,
+        kanvasCode,
+        kanvasParentId: dlv.id,
+        nilaiMuatanAwal,
+        posoMw: dlv.posoMw?.trim() || 'Poso',
+        tglMuat,
+        pic,
+        dTeam,
+        rit: rit || 'Kanvas',
+        divisi,
+        invoiceCount: linkedInvoices.length,
+        savedSetoranCount: 0,
+        deliveryIds: [dlv.id],
+        latestTglSetor: '',
+        totalMuatan: 0,
+        pending: 0,
+        retur: 0,
+        kredit: 0,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+        saldo: 0,
+        status: 'Belum Selesai',
+      };
+
+      if (linkedInvoices.length > 0) {
+        linkedInvoices.forEach((inv) => {
+          const virtualId = makeKanvasVirtualDeliveryId(dlv.id, inv);
+          entry.deliveryIds.push(virtualId);
+          entry.totalMuatan += Math.max(0, Number(inv.jumlah) || 0);
+
+          const saved = findSavedSetoranForKanvasInvoice(
+            virtualId,
+            kanvasCode,
+            inv.noFaktur,
+            savedSetoranMap,
+            savedByRekapFaktur
+          );
+          if (saved) {
+            entry.savedSetoranCount += 1;
+            entry.pending += Number(saved.pending) || 0;
+            entry.retur += Number(saved.retur) || 0;
+            entry.kredit += Number(saved.kredit) || 0;
+            entry.tunai += Number(saved.tunai) || 0;
+            entry.transfer += Number(saved.transfer) || 0;
+            entry.cek += Number(saved.cek) || 0;
+            entry.aje += Number(saved.aje) || 0;
+            if (saved.tglSetor && saved.tglSetor > entry.latestTglSetor) {
+              entry.latestTglSetor = saved.tglSetor;
+            }
+          }
+        });
+      } else {
+        entry.totalMuatan = nilaiMuatanAwal;
+      }
+
+      groups.set(groupKey, entry);
+      return;
+    }
+
+    const key = makeMuatanGroupKey(tglMuat, pic, dTeam, rit, divisi);
+    let entry = groups.get(key);
+    if (!entry) {
+      entry = {
+        groupKey: key,
+        isKanvas: false,
+        tglMuat,
+        pic,
+        dTeam,
+        rit,
+        divisi,
+        invoiceCount: 0,
+        savedSetoranCount: 0,
+        fakturMenyusulCount: 0,
+        fakturMenyusulPreview: [],
+        mergedCount: 0,
+        mergedFakturRefs: [],
+        isAllMerged: false,
+        deliveryIds: [],
+        latestTglSetor: '',
+        totalMuatan: 0,
+        pending: 0,
+        retur: 0,
+        kredit: 0,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+        saldo: 0,
+        status: 'Belum Selesai',
+      };
+      groups.set(key, entry);
+    }
+
+    const jumlah = Number(dlv.jumlah) || 0;
+    const saved = savedSetoranMap.get(dlv.id);
+
+    entry.invoiceCount += 1;
+    entry.deliveryIds.push(dlv.id);
+    entry.totalMuatan += jumlah;
+
+    if (isFakturMenyusulDelivery(dlv)) {
+      entry.fakturMenyusulCount = (entry.fakturMenyusulCount ?? 0) + 1;
+      const sjWithBarang = formatDeliverySjWithBarang(dlv);
+      const previewLabel = sjWithBarang
+        ? `${dlv.namaToko} (SJ: ${sjWithBarang})`
+        : dlv.namaToko;
+      if (!entry.fakturMenyusulPreview) entry.fakturMenyusulPreview = [];
+      if (previewLabel && !entry.fakturMenyusulPreview.includes(previewLabel)) {
+        entry.fakturMenyusulPreview.push(previewLabel);
+      }
+    }
+
+    if (isMergedDelivery(dlv)) {
+      entry.mergedCount = (entry.mergedCount ?? 0) + 1;
+      const ref = (dlv.merged_into_faktur || dlv.noFaktur || '').trim();
+      if (!entry.mergedFakturRefs) entry.mergedFakturRefs = [];
+      if (ref && !entry.mergedFakturRefs.includes(ref)) {
+        entry.mergedFakturRefs.push(ref);
+      }
+    }
+
+    if (saved) {
+      entry.savedSetoranCount += 1;
+      entry.pending += Number(saved.pending) || 0;
+      entry.retur += Number(saved.retur) || 0;
+      entry.kredit += Number(saved.kredit) || 0;
+      entry.tunai += Number(saved.tunai) || 0;
+      entry.transfer += Number(saved.transfer) || 0;
+      entry.cek += Number(saved.cek) || 0;
+      entry.aje += Number(saved.aje) || 0;
+      if (saved.tglSetor && saved.tglSetor > entry.latestTglSetor) {
+        entry.latestTglSetor = saved.tglSetor;
+      }
+    }
+  });
+
+  const result = Array.from(groups.values()).map((g) => {
+    const totalSettled =
+      g.pending + g.retur + g.kredit + g.tunai + g.transfer + g.cek + g.aje;
+    const saldo = g.totalMuatan - totalSettled;
+    const hasUnlinkedMenyusul = (g.fakturMenyusulCount ?? 0) > 0;
+    const isAllMerged =
+      !hasUnlinkedMenyusul &&
+      g.invoiceCount > 0 &&
+      (g.mergedCount ?? 0) === g.invoiceCount;
+
+    // Wajib tetap 'Belum Selesai' selama masih ada baris Faktur Menyusul yang belum ditautkan!
+    const status: SetoranMuatanStatus = hasUnlinkedMenyusul
+      ? 'Belum Selesai'
+      : g.isKanvas && g.invoiceCount === 0
+        ? 'Belum Selesai'
+        : saldo <= 0
+          ? 'Selesai'
+          : 'Belum Selesai';
+    return {
+      ...g,
+      isAllMerged,
+      saldo,
+      status,
+    };
+  });
+
+  result.sort((a, b) => {
+    // Newest Tgl Muat first
+    const cmpDate = b.tglMuat.localeCompare(a.tglMuat);
+    if (cmpDate !== 0) return cmpDate;
+    const cmpPic = a.pic.localeCompare(b.pic, 'id');
+    if (cmpPic !== 0) return cmpPic;
+    const cmpRit = a.rit.localeCompare(b.rit, 'id', { numeric: true });
+    if (cmpRit !== 0) return cmpRit;
+    return a.divisi.localeCompare(b.divisi, 'id');
+  });
+
+  return result;
+}

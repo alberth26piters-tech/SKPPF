@@ -1,0 +1,530 @@
+import { useMemo, useState } from 'react';
+import {
+  Check,
+  FileSpreadsheet,
+  Lock,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  PageSizeOption,
+  paginateItems,
+  TablePagination,
+} from '../../components/TablePagination';
+import {
+  loadPengeluaranFromStorage,
+  savePengeluaranToStorage,
+} from '../../data/kasTransaksiStorage';
+import { loadMasterKas } from '../../data/masterDataStorage';
+import { PengeluaranItem } from '../../types/kasTransaksi';
+import { exportPengeluaranToExcel } from '../../utils/excelExports';
+import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { AddPengeluaranDrawer } from './AddPengeluaranDrawer';
+
+export function PengeluaranModule() {
+  const [items, setItems] = useState<PengeluaranItem[]>(() => loadPengeluaranFromStorage());
+  const [masterKas] = useState<string[]>(() => loadMasterKas());
+
+  // Search & Periode filter (based on Tgl Setor)
+  const [searchQuery, setSearchQuery] = useState('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+
+  // Edit / Save mode
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftItems, setDraftItems] = useState<PengeluaranItem[]>([]);
+
+  // Right Form Add drawer
+  const [showAddDrawer, setShowAddDrawer] = useState(false);
+
+  // Pagination (default 10 rows per page)
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSizeOption>(10);
+
+  // Inline confirmation notice
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const triggerNotice = (message: string) => {
+    setNotice(message);
+    window.setTimeout(() => {
+      setNotice((current) => (current === message ? null : current));
+    }, 3400);
+  };
+
+  const activeSource = isEditing ? draftItems : items;
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+
+    return activeSource.filter((row) => {
+      if (q) {
+        const matches =
+          row.keterangan.toLowerCase().includes(q) || row.kas.toLowerCase().includes(q);
+        if (!matches) return false;
+      }
+
+      if (startDate && row.tglSetor < startDate) return false;
+      if (endDate && row.tglSetor > endDate) return false;
+
+      return true;
+    });
+  }, [activeSource, searchQuery, startDate, endDate]);
+
+  const totalPengeluaran = useMemo(
+    () => filteredItems.reduce((sum, row) => sum + (Number(row.jumlah) || 0), 0),
+    [filteredItems]
+  );
+
+  const paginatedItems = useMemo(
+    () => paginateItems(filteredItems, currentPage, pageSize),
+    [filteredItems, currentPage, pageSize]
+  );
+
+  const hasActiveFilter = Boolean(searchQuery.trim() || startDate || endDate);
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setStartDate('');
+    setEndDate('');
+    setCurrentPage(1);
+  };
+
+  const handleExportExcel = () => {
+    if (filteredItems.length === 0) return;
+    exportPengeluaranToExcel(filteredItems, { searchQuery, startDate, endDate });
+    triggerNotice(`${filteredItems.length} data Pengeluaran berhasil diexport ke Excel.`);
+  };
+
+  const handleStartEdit = () => {
+    setDraftItems(items.map((row) => ({ ...row })));
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setDraftItems([]);
+    setIsEditing(false);
+  };
+
+  const handleSaveEdit = () => {
+    const sanitized: PengeluaranItem[] = draftItems.map((row) => ({
+      ...row,
+      keterangan: row.keterangan.trim() || '-',
+      jumlah: Math.max(0, Math.round(Number(row.jumlah) || 0)),
+      kas: row.kas.trim(),
+    }));
+
+    setItems(sanitized);
+    savePengeluaranToStorage(sanitized);
+    setDraftItems([]);
+    setIsEditing(false);
+    triggerNotice('Perubahan data Pengeluaran berhasil disimpan.');
+  };
+
+  const handleDraftFieldChange = <K extends keyof PengeluaranItem>(
+    id: string,
+    field: K,
+    value: PengeluaranItem[K]
+  ) => {
+    setDraftItems((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleDeleteDraftRow = (id: string) => {
+    setDraftItems((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const handleSaveNewItems = (newItems: PengeluaranItem[]) => {
+    const updated = [...newItems, ...items];
+    setItems(updated);
+    savePengeluaranToStorage(updated);
+    if (isEditing) {
+      setDraftItems(updated.map((row) => ({ ...row })));
+    }
+    setCurrentPage(1);
+    triggerNotice(`${newItems.length} data Pengeluaran berhasil disimpan.`);
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* Header Judul Halaman */}
+      <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight">Pengeluaran</h2>
+          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            {filteredItems.length} transaksi
+            <span aria-hidden="true" className="mx-1.5">
+              ·
+            </span>
+            Total Pengeluaran Rp {formatNominal(totalPengeluaran)}
+          </p>
+        </div>
+
+        {notice && (
+          <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Workspace Body */}
+      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
+        {/* Baris Tombol Utama Add & Export */}
+        <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowAddDrawer(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Add
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            disabled={filteredItems.length === 0}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 disabled:border-slate-200 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            Export
+          </button>
+        </div>
+
+        {/* Baris Filter Search & Periode (Tgl Setor) */}
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 py-3 border-y border-slate-200 shrink-0">
+          <div className="relative w-full xl:w-96">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              placeholder="Search (Keterangan, Kas)"
+              aria-label="Search Pengeluaran"
+              className="w-full pl-9 pr-8 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setCurrentPage(1);
+                }}
+                aria-label="Hapus pencarian"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">
+              Periode
+            </span>
+
+            <input
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                setCurrentPage(1);
+              }}
+              aria-label="Tanggal Awal Periode"
+              className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+            />
+
+            <span className="text-xs font-medium text-slate-500 whitespace-nowrap">S/d</span>
+
+            <input
+              type="date"
+              value={endDate}
+              onChange={(e) => {
+                setEndDate(e.target.value);
+                setCurrentPage(1);
+              }}
+              aria-label="Tanggal Akhir Periode"
+              className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+            />
+
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              disabled={!hasActiveFilter}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Filter
+            </button>
+          </div>
+        </div>
+
+        {/* Baris Aksi Tabel (Kanan Atas: Edit | Save) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            {isEditing ? (
+              <span className="text-amber-700 font-medium">
+                Mode Edit aktif — koreksi Tgl Setor, Keterangan, Jumlah, Kas, atau hapus baris, lalu klik Save.
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-slate-400" />
+                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {items.length} data
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {isEditing ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCancelEdit}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStartEdit}
+                disabled={items.length === 0}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Tabel Utama Daftar Pengeluaran (4 Kolom persis) */}
+        <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+          <table className="w-full text-sm border-collapse min-w-[660px]">
+            <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
+              <tr className="text-xs font-semibold">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
+                  Tgl Setor
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                  Keterangan
+                </th>
+                <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-40">
+                  Jumlah
+                </th>
+                <th className="px-3 py-2.5 text-left whitespace-nowrap w-32">Kas</th>
+                {isEditing && (
+                  <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
+                    Hapus
+                  </th>
+                )}
+              </tr>
+            </thead>
+
+            <tbody className="divide-y divide-slate-200 text-[13px]">
+              {filteredItems.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={isEditing ? 5 : 4}
+                    className="px-6 py-14 text-center text-slate-500"
+                  >
+                    <p className="text-sm font-medium text-slate-700 mb-1">
+                      {hasActiveFilter
+                        ? 'Tidak ada data Pengeluaran yang sesuai dengan filter.'
+                        : 'Belum ada data Pengeluaran.'}
+                    </p>
+                    <p className="text-xs text-slate-500 mb-4 max-w-md mx-auto">
+                      {hasActiveFilter
+                        ? 'Ubah kata kunci pencarian atau rentang Periode untuk melihat data lainnya.'
+                        : 'Klik tombol Add untuk mencatat pengeluaran operasional seperti uang jalan, BBM, bongkar muat, atau ATK.'}
+                    </p>
+                    {hasActiveFilter ? (
+                      <button
+                        type="button"
+                        onClick={handleResetFilters}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reset Filter
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setShowAddDrawer(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ) : (
+                paginatedItems.map((row, idx) => (
+                  <tr
+                    key={row.id}
+                    className={`${
+                      isEditing
+                        ? 'bg-amber-50/20'
+                        : idx % 2 === 1
+                          ? 'bg-slate-50/50 hover:bg-blue-50/35'
+                          : 'bg-white hover:bg-blue-50/35'
+                    } transition-colors`}
+                  >
+                    {/* 1. Tgl Setor */}
+                    <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums">
+                      {isEditing ? (
+                        <input
+                          type="date"
+                          value={row.tglSetor}
+                          onChange={(e) =>
+                            handleDraftFieldChange(row.id, 'tglSetor', e.target.value)
+                          }
+                          aria-label="Tgl Setor"
+                          className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded tabular-nums focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                      ) : (
+                        <span className="text-slate-700">{formatDateDDMMYYYY(row.tglSetor)}</span>
+                      )}
+                    </td>
+
+                    {/* 2. Keterangan */}
+                    <td className="px-3 py-2 border-r border-slate-200">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={row.keterangan}
+                          onChange={(e) =>
+                            handleDraftFieldChange(row.id, 'keterangan', e.target.value)
+                          }
+                          aria-label="Keterangan"
+                          className="w-full px-2 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                      ) : (
+                        <span className="font-medium text-slate-900">{row.keterangan}</span>
+                      )}
+                    </td>
+
+                    {/* 3. Jumlah */}
+                    <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums">
+                      {isEditing ? (
+                        <input
+                          type="number"
+                          min={0}
+                          value={row.jumlah}
+                          onChange={(e) =>
+                            handleDraftFieldChange(
+                              row.id,
+                              'jumlah',
+                              Math.max(0, Math.round(Number(e.target.value) || 0))
+                            )
+                          }
+                          aria-label="Jumlah"
+                          className="w-full px-1.5 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                      ) : (
+                        <span className="font-semibold text-red-700">
+                          {formatNominal(row.jumlah)}
+                        </span>
+                      )}
+                    </td>
+
+                    {/* 4. Kas */}
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      {isEditing ? (
+                        <select
+                          value={row.kas}
+                          onChange={(e) => handleDraftFieldChange(row.id, 'kas', e.target.value)}
+                          aria-label="Kas"
+                          className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        >
+                          <option value="">-- Kas --</option>
+                          {row.kas && !masterKas.includes(row.kas) && (
+                            <option value={row.kas}>{row.kas}</option>
+                          )}
+                          {masterKas.map((k) => (
+                            <option key={k} value={k}>
+                              {k}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-slate-800">{row.kas || '-'}</span>
+                      )}
+                    </td>
+
+                    {/* Hapus (Mode Edit) */}
+                    {isEditing && (
+                      <td className="px-2 py-2 text-center border-l border-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDraftRow(row.id)}
+                          aria-label={`Hapus ${row.keterangan}`}
+                          title="Hapus baris"
+                          className="inline-flex items-center justify-center w-7 h-7 rounded text-slate-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))
+              )}
+            </tbody>
+
+            {/* Baris Total Pengeluaran di bagian bawah tabel */}
+            <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
+              <tr className="text-xs sm:text-sm">
+                <td colSpan={2} className="px-3 py-2.5 text-right border-r border-slate-200">
+                  Total Pengeluaran ({filteredItems.length} Transaksi)
+                </td>
+                <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap text-red-700">
+                  {formatNominal(totalPengeluaran)}
+                </td>
+                <td colSpan={isEditing ? 2 : 1} className="px-3 py-2.5" />
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+
+        {/* Kontrol Pagination (default 10 data) */}
+        <TablePagination
+          totalItems={filteredItems.length}
+          currentPage={currentPage}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setCurrentPage(1);
+          }}
+        />
+      </div>
+
+      {/* Panel Form Add (Kanan — 4 Kolom Input Mendatar) */}
+      <AddPengeluaranDrawer
+        open={showAddDrawer}
+        onClose={() => setShowAddDrawer(false)}
+        onSave={handleSaveNewItems}
+      />
+    </div>
+  );
+}

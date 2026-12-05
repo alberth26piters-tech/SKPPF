@@ -1,0 +1,8 @@
+{
+  "name": "SKPPF - CV. Hero Sukses Makmur",
+  "description": "Sistem Kontrol Pengantaran dan Penyetoran Faktur (SKPPF) untuk manajemen keuangan, penjualan, dan distribusi perusahaan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

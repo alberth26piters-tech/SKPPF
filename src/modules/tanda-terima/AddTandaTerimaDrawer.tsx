@@ -1,0 +1,1202 @@
+import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import { loadMasterDivisi } from '../../data/masterDataStorage';
+import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import { generateNextNoTandaTerima } from '../../data/tandaTerimaStorage';
+import { PenjualanItem } from '../../types/penjualan';
+import { TandaTerimaItem } from '../../types/tandaTerima';
+import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
+import { buildInvoiceAllocationMap } from '../../utils/partialInvoice';
+import { SearchableSelect, SelectOption } from './SearchableSelect';
+
+interface AddTandaTerimaDrawerProps {
+  open: boolean;
+  existingItems: TandaTerimaItem[];
+  onClose: () => void;
+  onSave: (newItems: TandaTerimaItem[]) => void;
+}
+
+type InputSourceTab = 'penjualan' | 'manual';
+
+interface RowDraft {
+  checked: boolean;
+  jumlahManual: number;
+  keterangan: string;
+}
+
+interface ManualFormDraft {
+  divisi: string;
+  tglTandaTerima: string;
+  noTandaTerima: string;
+  tglFaktur: string;
+  noRekap: string;
+  noFaktur: string;
+  namaToko: string;
+  area: string;
+  jumlahManual: string;
+  keterangan: string;
+}
+
+export function AddTandaTerimaDrawer({
+  open,
+  existingItems,
+  onClose,
+  onSave,
+}: AddTandaTerimaDrawerProps) {
+  const [activeTab, setActiveTab] = useState<InputSourceTab>('penjualan');
+  const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
+  const [masterDivisi, setMasterDivisi] = useState<string[]>([]);
+
+  // --- Tab 1: Dari Data Penjualan ---
+  const [tglTandaTerima, setTglTandaTerima] = useState<string>(getTodayISO());
+  const [noTandaTerima, setNoTandaTerima] = useState<string>('');
+  const [selectedNoRekap, setSelectedNoRekap] = useState<string>('');
+  const [selectedTokoFilter, setSelectedTokoFilter] = useState<string>('');
+  const [rowDrafts, setRowDrafts] = useState<Record<string, RowDraft>>({});
+
+  // --- Tab 2: Input Manual (Tanpa Data Penjualan) ---
+  const [manualForm, setManualForm] = useState<ManualFormDraft>({
+    divisi: '',
+    tglTandaTerima: getTodayISO(),
+    noTandaTerima: '',
+    tglFaktur: '',
+    noRekap: '',
+    noFaktur: '',
+    namaToko: '',
+    area: '',
+    jumlahManual: '',
+    keterangan: '',
+  });
+  const [stagedManualItems, setStagedManualItems] = useState<TandaTerimaItem[]>([]);
+
+  const [errorMsg, setErrorMsg] = useState<string>('');
+
+  // Reload latest skppf_penjualan + masterDivisi and reset form whenever drawer opens
+  useEffect(() => {
+    if (!open) return;
+    const today = getTodayISO();
+    const divisiList = loadMasterDivisi();
+    const autoNoTT = generateNextNoTandaTerima(existingItems, today);
+
+    setActiveTab('penjualan');
+    setPenjualanList(loadPenjualanFromStorage());
+    setMasterDivisi(divisiList);
+    setTglTandaTerima(today);
+    setNoTandaTerima(autoNoTT);
+    setSelectedNoRekap('');
+    setSelectedTokoFilter('');
+    setRowDrafts({});
+
+    setManualForm({
+      divisi: divisiList[0] ?? '',
+      tglTandaTerima: today,
+      noTandaTerima: autoNoTT,
+      tglFaktur: '',
+      noRekap: '',
+      noFaktur: '',
+      namaToko: '',
+      area: '',
+      jumlahManual: '',
+      keterangan: '',
+    });
+    setStagedManualItems([]);
+    setErrorMsg('');
+  }, [open, existingItems]);
+
+  // Compute Sisa Belum Tanda Terima = Jumlah Faktur Asli - Total (Jumlah Manual) dari semua TT sebelumnya
+  const allocationMap = useMemo(
+    () => buildInvoiceAllocationMap(penjualanList, existingItems),
+    [penjualanList, existingItems]
+  );
+
+  const getSisaNominal = (inv: PenjualanItem): number =>
+    allocationMap.get(inv.id)?.sisaNominal ?? Math.max(0, Number(inv.jumlah) || 0);
+
+  const getAllocatedManual = (inv: PenjualanItem): number =>
+    allocationMap.get(inv.id)?.allocatedManual ?? 0;
+
+  // Keep all invoices that still have Sisa Nominal > 0 (including partially receipted ones)
+  const availableInvoices = useMemo(
+    () => penjualanList.filter((inv) => getSisaNominal(inv) > 0),
+    [penjualanList, allocationMap]
+  );
+
+  // Unique No Rekap options from available Penjualan invoices
+  const noRekapOptions: SelectOption[] = useMemo(() => {
+    const map = new Map<string, { count: number; stores: string[] }>();
+    availableInvoices.forEach((inv) => {
+      const key = inv.noRekap?.trim() || '-';
+      if (!map.has(key)) {
+        map.set(key, { count: 0, stores: [] });
+      }
+      const entry = map.get(key)!;
+      entry.count += 1;
+      const storeName = inv.namaToko.trim();
+      if (storeName && !entry.stores.includes(storeName)) {
+        entry.stores.push(storeName);
+      }
+    });
+
+    return Array.from(map.entries())
+      .sort(([a], [b]) => a.localeCompare(b, 'id'))
+      .map(([noRekap, info]) => {
+        const storePreview =
+          info.stores.length === 1
+            ? info.stores[0]
+            : `${info.stores.length} toko`;
+        return {
+          value: noRekap,
+          label: noRekap,
+          sublabel: `${storePreview} · ${info.count} faktur`,
+        };
+      });
+  }, [availableInvoices]);
+
+  // Invoices belonging to the selected No Rekap
+  const rekapInvoices = useMemo(() => {
+    if (!selectedNoRekap) return [];
+    return availableInvoices.filter(
+      (inv) => (inv.noRekap?.trim() || '-') === selectedNoRekap
+    );
+  }, [availableInvoices, selectedNoRekap]);
+
+  // Unique Nama Toko pulled automatically from selected No Rekap
+  const storesInRekap = useMemo(() => {
+    const unique: string[] = [];
+    rekapInvoices.forEach((inv) => {
+      const name = inv.namaToko.trim();
+      if (name && !unique.includes(name)) {
+        unique.push(name);
+      }
+    });
+    return unique;
+  }, [rekapInvoices]);
+
+  // Invoices displayed in checklist table
+  const matchingInvoices = useMemo(() => {
+    if (!selectedNoRekap) return [];
+    if (storesInRekap.length > 1 && selectedTokoFilter) {
+      return rekapInvoices.filter((inv) => inv.namaToko.trim() === selectedTokoFilter);
+    }
+    return rekapInvoices;
+  }, [selectedNoRekap, rekapInvoices, storesInRekap.length, selectedTokoFilter]);
+
+  // Initialize RowDraft (jumlahManual defaults to Sisa Nominal of each pulled invoice)
+  useEffect(() => {
+    setRowDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      matchingInvoices.forEach((inv) => {
+        if (!next[inv.id]) {
+          next[inv.id] = {
+            checked: false,
+            jumlahManual: getSisaNominal(inv),
+            keterangan: '',
+          };
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [matchingInvoices, allocationMap]);
+
+  const handleSelectNoRekap = (nextRekap: string) => {
+    setSelectedNoRekap(nextRekap);
+    setSelectedTokoFilter('');
+    setRowDrafts({});
+    setErrorMsg('');
+  };
+
+  const handleRegenerateNoTT = () => {
+    setNoTandaTerima(generateNextNoTandaTerima(existingItems, tglTandaTerima));
+  };
+
+  const handleRegenerateManualNoTT = () => {
+    const nextNo = generateNextNoTandaTerima(
+      [...stagedManualItems, ...existingItems],
+      manualForm.tglTandaTerima || getTodayISO()
+    );
+    setManualForm((prev) => ({ ...prev, noTandaTerima: nextNo }));
+  };
+
+  const getDraft = (inv: PenjualanItem): RowDraft =>
+    rowDrafts[inv.id] ?? {
+      checked: false,
+      jumlahManual: getSisaNominal(inv),
+      keterangan: '',
+    };
+
+  const updateDraft = (inv: PenjualanItem, patch: Partial<RowDraft>) => {
+    setRowDrafts((prev) => ({
+      ...prev,
+      [inv.id]: {
+        ...(prev[inv.id] ?? {
+          checked: false,
+          jumlahManual: getSisaNominal(inv),
+          keterangan: '',
+        }),
+        ...patch,
+      },
+    }));
+    if (errorMsg) setErrorMsg('');
+  };
+
+  const allChecked =
+    matchingInvoices.length > 0 &&
+    matchingInvoices.every((inv) => getDraft(inv).checked);
+
+  const someChecked =
+    matchingInvoices.some((inv) => getDraft(inv).checked) && !allChecked;
+
+  const handleToggleAll = () => {
+    const nextChecked = !allChecked;
+    setRowDrafts((prev) => {
+      const next = { ...prev };
+      matchingInvoices.forEach((inv) => {
+        next[inv.id] = {
+          ...(next[inv.id] ?? {
+            checked: false,
+            jumlahManual: getSisaNominal(inv),
+            keterangan: '',
+          }),
+          checked: nextChecked,
+        };
+      });
+      return next;
+    });
+    if (errorMsg) setErrorMsg('');
+  };
+
+  const selectedSummary = useMemo(() => {
+    let count = 0;
+    let totalFaktur = 0;
+    let totalManual = 0;
+
+    matchingInvoices.forEach((inv) => {
+      const d = getDraft(inv);
+      if (d.checked) {
+        count += 1;
+        totalFaktur += getSisaNominal(inv);
+        totalManual += d.jumlahManual;
+      }
+    });
+
+    return {
+      count,
+      totalFaktur,
+      totalManual,
+      totalSelisih: totalFaktur - totalManual,
+    };
+  }, [matchingInvoices, rowDrafts, allocationMap]);
+
+  // Helper to validate & convert current manualForm into a TandaTerimaItem
+  const buildManualItemFromForm = (): { item?: TandaTerimaItem; error?: string } => {
+    const divisi = manualForm.divisi.trim();
+    const tglTT = manualForm.tglTandaTerima.trim();
+    const noTT = manualForm.noTandaTerima.trim();
+    const noRekap = manualForm.noRekap.trim();
+    const noFaktur = manualForm.noFaktur.trim();
+    const namaToko = manualForm.namaToko.trim();
+    const area = manualForm.area.trim();
+    const jumlahManual = Math.max(0, Math.round(Number(manualForm.jumlahManual) || 0));
+
+    if (!divisi) return { error: 'Divisi wajib dipilih.' };
+    if (!tglTT) return { error: 'Tgl Tanda Terima wajib diisi.' };
+    if (!noTT) return { error: 'No Tanda Terima wajib diisi.' };
+    if (!noRekap) return { error: 'No Rekap wajib diisi.' };
+    if (!noFaktur) return { error: 'No Faktur wajib diisi.' };
+    if (!namaToko) return { error: 'Nama Toko wajib diisi.' };
+    if (jumlahManual <= 0) return { error: 'Jumlah Manual harus lebih besar dari 0.' };
+
+    // Optional soft-link if No Faktur happens to exist in skppf_penjualan
+    const matchedPenjualan = penjualanList.find(
+      (inv) => (inv.noFaktur || '').trim().toLowerCase() === noFaktur.toLowerCase()
+    );
+
+    return {
+      item: {
+        id: generateId('ttm'),
+        tglTandaTerima: tglTT,
+        divisi,
+        noTandaTerima: noTT,
+        tglFaktur: manualForm.tglFaktur.trim() || matchedPenjualan?.tglFaktur || '',
+        noRekap,
+        noFaktur,
+        namaToko,
+        area: area || matchedPenjualan?.area || '-',
+        jumlahFaktur: matchedPenjualan ? Number(matchedPenjualan.jumlah) || jumlahManual : jumlahManual,
+        jumlahManual,
+        keterangan: manualForm.keterangan.trim(),
+        penjualanId: matchedPenjualan?.id,
+        source: 'manual',
+      },
+    };
+  };
+
+  const hasCurrentManualInput = Boolean(
+    manualForm.noFaktur.trim() || Number(manualForm.jumlahManual) > 0
+  );
+
+  const handleStageManualRow = () => {
+    const { item, error } = buildManualItemFromForm();
+    if (error || !item) {
+      setErrorMsg(error || 'Lengkapi data faktur manual terlebih dahulu.');
+      return;
+    }
+
+    setStagedManualItems((prev) => [...prev, item]);
+    // Keep header context (Divisi, Tgl TT, No TT, No Rekap, Nama Toko, Area) for fast multi-faktur entry
+    setManualForm((prev) => ({
+      ...prev,
+      noFaktur: '',
+      jumlahManual: '',
+      keterangan: '',
+    }));
+    setErrorMsg('');
+  };
+
+  const handleRemoveStagedManual = (id: string) => {
+    setStagedManualItems((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const stagedManualTotal = useMemo(
+    () => stagedManualItems.reduce((sum, item) => sum + (Number(item.jumlahManual) || 0), 0),
+    [stagedManualItems]
+  );
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+
+    if (activeTab === 'manual') {
+      const itemsToSave: TandaTerimaItem[] = [...stagedManualItems];
+
+      // If user filled the form directly without clicking "+ Tambah ke Daftar", include it automatically
+      if (hasCurrentManualInput || itemsToSave.length === 0) {
+        const { item, error } = buildManualItemFromForm();
+        if (error || !item) {
+          setErrorMsg(error || 'Lengkapi seluruh field wajib terlebih dahulu.');
+          return;
+        }
+        itemsToSave.push(item);
+      }
+
+      onSave(itemsToSave);
+      onClose();
+      return;
+    }
+
+    // Tab 1: Dari Data Penjualan
+    if (!tglTandaTerima) {
+      setErrorMsg('Tanggal Tanda Terima wajib diisi.');
+      return;
+    }
+
+    const trimmedNoTT = noTandaTerima.trim();
+    if (!trimmedNoTT) {
+      setErrorMsg('No Tanda Terima wajib diisi.');
+      return;
+    }
+
+    if (!selectedNoRekap) {
+      setErrorMsg('Pilih No Rekap terlebih dahulu untuk menarik data faktur.');
+      return;
+    }
+
+    const checkedInvoices = matchingInvoices.filter((inv) => getDraft(inv).checked);
+    if (checkedInvoices.length === 0) {
+      setErrorMsg('Pilih minimal satu faktur dengan mencentang kotak Checklist pada tabel di bawah.');
+      return;
+    }
+
+    // Validate cumulative Jumlah Manual per invoice never exceeds Jumlah Faktur asli
+    for (const inv of checkedInvoices) {
+      const d = getDraft(inv);
+      const manualAmount = Math.max(0, Math.round(Number(d.jumlahManual) || 0));
+      const sisa = getSisaNominal(inv);
+
+      if (manualAmount <= 0) {
+        setErrorMsg(`Jumlah Manual untuk faktur ${inv.noFaktur} harus lebih besar dari 0.`);
+        return;
+      }
+      if (manualAmount > sisa) {
+        setErrorMsg(
+          `Jumlah Manual untuk faktur ${inv.noFaktur} (${formatNominal(manualAmount)}) melebihi Sisa Nominal yang tersedia (${formatNominal(sisa)} dari total faktur ${formatNominal(inv.jumlah)}).`
+        );
+        return;
+      }
+    }
+
+    const created: TandaTerimaItem[] = checkedInvoices.map((inv) => {
+      const d = getDraft(inv);
+      return {
+        id: generateId('tt'),
+        tglTandaTerima,
+        divisi: inv.divisi,
+        noTandaTerima: trimmedNoTT,
+        tglFaktur: inv.tglFaktur,
+        noRekap: inv.noRekap,
+        noFaktur: inv.noFaktur,
+        namaToko: inv.namaToko,
+        area: inv.area || '-',
+        jumlahFaktur: inv.jumlah,
+        jumlahManual: Math.max(0, Math.round(Number(d.jumlahManual) || 0)),
+        keterangan: d.keterangan.trim(),
+        penjualanId: inv.id,
+        source: 'penjualan',
+      };
+    });
+
+    onSave(created);
+    onClose();
+  };
+
+  if (!open) return null;
+
+  const autoNamaTokoDisplay =
+    !selectedNoRekap
+      ? ''
+      : storesInRekap.length === 1
+        ? storesInRekap[0]
+        : storesInRekap.join(', ');
+
+  const canSubmit =
+    activeTab === 'penjualan'
+      ? selectedSummary.count > 0
+      : stagedManualItems.length > 0 || hasCurrentManualInput;
+
+  const manualSubmitCount =
+    stagedManualItems.length + (hasCurrentManualInput ? 1 : 0);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-slate-900/45"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="drawer-tanda-terima-title"
+    >
+      {/* Backdrop */}
+      <div className="flex-1" onClick={onClose} aria-hidden="true" />
+
+      {/* Right Slide-Over Drawer */}
+      <div className="w-[92vw] sm:w-[90vw] max-w-6xl bg-white h-full border-l border-slate-300 shadow-2xl flex flex-col overflow-hidden">
+        {/* Drawer Header */}
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50 shrink-0">
+          <div>
+            <h3 id="drawer-tanda-terima-title" className="text-base font-bold text-slate-900">
+              Form ADD Tanda Terima
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              {activeTab === 'penjualan'
+                ? `Tarik faktur berdasarkan No Rekap dari Penjualan · ${noRekapOptions.length} No Rekap tersedia`
+                : 'Catat Tanda Terima / Nota Manual secara mandiri tanpa data Penjualan (saldo awal)'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup Form ADD"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Source Selector Tabs */}
+        <div className="px-5 pt-3 bg-white border-b border-slate-200 flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('penjualan');
+              setErrorMsg('');
+            }}
+            className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'penjualan'
+                ? 'border-blue-700 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            Dari Data Penjualan
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('manual');
+              setErrorMsg('');
+            }}
+            className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'manual'
+                ? 'border-blue-700 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            Input Manual (Tanpa Data Penjualan)
+          </button>
+        </div>
+
+        {/* Form Body */}
+        <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            {errorMsg && (
+              <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
+                {errorMsg}
+              </div>
+            )}
+
+            {activeTab === 'penjualan' ? (
+              <>
+                {/* Header Form 2 Kolom: No Tanda Terima, Tanggal, No Rekap, Nama Toko */}
+                <div className="border border-slate-200 rounded-md p-4 bg-slate-50/40">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5 gap-y-3">
+                    {/* No Tanda Terima */}
+                    <div>
+                      <label
+                        htmlFor="tt-nomor"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        No Tanda Terima <span className="text-red-600">*</span>
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          id="tt-nomor"
+                          type="text"
+                          value={noTandaTerima}
+                          onChange={(e) => {
+                            setNoTandaTerima(e.target.value);
+                            if (errorMsg) setErrorMsg('');
+                          }}
+                          placeholder="Contoh: TT-261203-001"
+                          className="flex-1 min-w-0 px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleRegenerateNoTT}
+                          title="Generate nomor urut otomatis"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Auto
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Tanggal Tanda Terima */}
+                    <div>
+                      <label
+                        htmlFor="tt-tanggal"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Tgl Tanda Terima <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="tt-tanggal"
+                        type="date"
+                        value={tglTandaTerima}
+                        onChange={(e) => setTglTandaTerima(e.target.value)}
+                        aria-label="Tanggal Tanda Terima"
+                        title="Tanggal Tanda Terima"
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* No Rekap */}
+                    <div>
+                      <label
+                        htmlFor="tt-no-rekap"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        No Rekap <span className="text-red-600">*</span>
+                      </label>
+                      <SearchableSelect
+                        id="tt-no-rekap"
+                        label=""
+                        placeholder="Ketik atau pilih No Rekap dari Penjualan..."
+                        value={selectedNoRekap}
+                        options={noRekapOptions}
+                        onChange={handleSelectNoRekap}
+                        emptyText="Tidak ada No Rekap yang tersedia"
+                      />
+                    </div>
+
+                    {/* Nama Toko */}
+                    <div>
+                      <label
+                        htmlFor="tt-nama-toko"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Nama Toko
+                      </label>
+                      {selectedNoRekap && storesInRekap.length > 1 ? (
+                        <select
+                          id="tt-nama-toko"
+                          value={selectedTokoFilter}
+                          onChange={(e) => setSelectedTokoFilter(e.target.value)}
+                          className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                        >
+                          <option value="">
+                            Semua Toko pada {selectedNoRekap} ({storesInRekap.length} toko)
+                          </option>
+                          {storesInRekap.map((store) => (
+                            <option key={store} value={store}>
+                              {store}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="tt-nama-toko"
+                          type="text"
+                          readOnly
+                          value={autoNamaTokoDisplay}
+                          placeholder="Otomatis terisi berdasarkan No Rekap yang dipilih"
+                          className="w-full px-3 py-2 text-sm text-slate-800 bg-slate-100 border border-slate-200 rounded-md placeholder:text-slate-400 cursor-default focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Tabel Checklist Faktur */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800">
+                      Daftar Faktur {selectedNoRekap ? `· ${selectedNoRekap}` : ''} ({matchingInvoices.length})
+                    </span>
+                    {matchingInvoices.length > 0 && (
+                      <span className="text-slate-500 tabular-nums">
+                        {selectedSummary.count} dipilih dari {matchingInvoices.length} faktur
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="border border-slate-300 rounded-md overflow-auto max-h-[55vh] bg-white">
+                    <table className="w-full text-xs border-collapse min-w-[760px]">
+                      <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 border-b border-slate-300">
+                        <tr>
+                          <th className="px-2.5 py-2.5 text-center border-r border-slate-200 w-16 whitespace-nowrap">
+                            <div className="inline-flex items-center justify-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={allChecked}
+                                ref={(el) => {
+                                  if (el) el.indeterminate = someChecked;
+                                }}
+                                disabled={matchingInvoices.length === 0}
+                                onChange={handleToggleAll}
+                                aria-label="Pilih semua faktur"
+                                className="w-3.5 h-3.5 accent-blue-700 cursor-pointer disabled:cursor-not-allowed"
+                              />
+                              <span className="font-semibold">Checklist</span>
+                            </div>
+                          </th>
+                          <th className="px-3 py-2.5 text-left font-semibold border-r border-slate-200 whitespace-nowrap">
+                            No Faktur
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-32">
+                            Jumlah Faktur
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-36">
+                            Jumlah Manual
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-28">
+                            Selisih
+                          </th>
+                          <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap w-44">
+                            Keterangan
+                          </th>
+                        </tr>
+                      </thead>
+
+                      <tbody className="divide-y divide-slate-200">
+                        {!selectedNoRekap ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                              <p className="font-medium text-slate-700 mb-0.5">
+                                Pilih No Rekap terlebih dahulu
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                Nama Toko dan seluruh faktur pada No Rekap tersebut akan otomatis ditarik dari data Penjualan.
+                              </p>
+                            </td>
+                          </tr>
+                        ) : matchingInvoices.length === 0 ? (
+                          <tr>
+                            <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                              <p className="font-medium text-slate-700 mb-0.5">
+                                Tidak ada faktur tersedia pada No Rekap ini
+                              </p>
+                              <p className="text-xs text-slate-500">
+                                Seluruh faktur pada No Rekap tersebut sudah dibuatkan Tanda Terima.
+                              </p>
+                            </td>
+                          </tr>
+                        ) : (
+                          matchingInvoices.map((inv) => {
+                            const draft = getDraft(inv);
+                            const allocatedBefore = getAllocatedManual(inv);
+                            const sisaNominal = getSisaNominal(inv);
+                            const selisih = sisaNominal - draft.jumlahManual;
+                            const isOverLimit = draft.jumlahManual > sisaNominal;
+
+                            return (
+                              <tr
+                                key={inv.id}
+                                className={
+                                  draft.checked
+                                    ? 'bg-blue-50/50'
+                                    : 'bg-white hover:bg-slate-50'
+                                }
+                              >
+                                <td className="px-2.5 py-2 text-center border-r border-slate-200">
+                                  <input
+                                    type="checkbox"
+                                    checked={draft.checked}
+                                    onChange={(e) =>
+                                      updateDraft(inv, { checked: e.target.checked })
+                                    }
+                                    aria-label={`Pilih faktur ${inv.noFaktur}`}
+                                    className="w-4 h-4 accent-blue-700 cursor-pointer"
+                                  />
+                                </td>
+
+                                <td className="px-3 py-2 border-r border-slate-200">
+                                  <div className="font-mono font-semibold text-slate-900 whitespace-nowrap">
+                                    {inv.noFaktur}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[200px]">
+                                    {inv.divisi} · {inv.namaToko} · {formatDateDDMMYYYY(inv.tglFaktur)}
+                                  </div>
+                                </td>
+
+                                <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                                  <div className="text-slate-800">{formatNominal(inv.jumlah)}</div>
+                                  {allocatedBefore > 0 && (
+                                    <div className="text-[11px] font-medium text-blue-700 mt-0.5">
+                                      Sisa: {formatNominal(sisaNominal)}
+                                    </div>
+                                  )}
+                                </td>
+
+                                <td className="px-2 py-1.5 border-r border-slate-200">
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={sisaNominal}
+                                    value={draft.jumlahManual}
+                                    onChange={(e) =>
+                                      updateDraft(inv, {
+                                        jumlahManual: Math.max(0, Number(e.target.value) || 0),
+                                        checked: true,
+                                      })
+                                    }
+                                    aria-label={`Jumlah Manual untuk ${inv.noFaktur}`}
+                                    className={`w-full px-2 py-1.5 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border rounded focus:outline-none focus:ring-1 ${
+                                      isOverLimit
+                                        ? 'border-red-500 focus:ring-red-600'
+                                        : 'border-slate-300 focus:ring-blue-600'
+                                    }`}
+                                  />
+                                </td>
+
+                                <td
+                                  className={`px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap font-medium ${
+                                    isOverLimit
+                                      ? 'text-red-700'
+                                      : selisih !== 0
+                                        ? 'text-amber-700'
+                                        : 'text-slate-600'
+                                  }`}
+                                >
+                                  {formatNominal(selisih)}
+                                </td>
+
+                                <td className="px-2 py-1.5">
+                                  <input
+                                    type="text"
+                                    value={draft.keterangan}
+                                    onChange={(e) =>
+                                      updateDraft(inv, {
+                                        keterangan: e.target.value,
+                                        checked: true,
+                                      })
+                                    }
+                                    placeholder="Parsial, potong retur..."
+                                    aria-label={`Keterangan untuk ${inv.noFaktur}`}
+                                    className="w-full px-2 py-1.5 text-xs text-slate-900 bg-white border border-slate-300 rounded placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                  />
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            ) : (
+              /* TAB 2: Input Manual (Tanpa Data Penjualan) */
+              <div className="space-y-4">
+                <div className="border border-slate-200 rounded-md p-4 bg-slate-50/40 space-y-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    {/* 1. Divisi (dari Master Setup) */}
+                    <div>
+                      <label
+                        htmlFor="ttm-divisi"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Divisi <span className="text-red-600">*</span>
+                      </label>
+                      <select
+                        id="ttm-divisi"
+                        value={manualForm.divisi}
+                        onChange={(e) => {
+                          setManualForm((prev) => ({ ...prev, divisi: e.target.value }));
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      >
+                        <option value="">-- Pilih Divisi --</option>
+                        {masterDivisi.map((div) => (
+                          <option key={div} value={div}>
+                            {div}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* 2. Tgl Tanda Terima */}
+                    <div>
+                      <label
+                        htmlFor="ttm-tgl-tt"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Tgl Tanda Terima <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="ttm-tgl-tt"
+                        type="date"
+                        value={manualForm.tglTandaTerima}
+                        onChange={(e) => {
+                          setManualForm((prev) => ({ ...prev, tglTandaTerima: e.target.value }));
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 3. No Tanda Terima */}
+                    <div>
+                      <label
+                        htmlFor="ttm-no-tt"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        No Tanda Terima <span className="text-red-600">*</span>
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          id="ttm-no-tt"
+                          type="text"
+                          value={manualForm.noTandaTerima}
+                          onChange={(e) => {
+                            setManualForm((prev) => ({ ...prev, noTandaTerima: e.target.value }));
+                            if (errorMsg) setErrorMsg('');
+                          }}
+                          placeholder="Contoh: TT-261201-001"
+                          className="flex-1 min-w-0 px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleRegenerateManualNoTT}
+                          title="Generate nomor urut otomatis"
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Auto
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 4. Tgl Faktur (Opsional) */}
+                    <div>
+                      <label
+                        htmlFor="ttm-tgl-faktur"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Tgl Faktur <span className="text-slate-400 font-normal">(opsional)</span>
+                      </label>
+                      <input
+                        id="ttm-tgl-faktur"
+                        type="date"
+                        value={manualForm.tglFaktur}
+                        onChange={(e) =>
+                          setManualForm((prev) => ({ ...prev, tglFaktur: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 5. No Rekap */}
+                    <div>
+                      <label
+                        htmlFor="ttm-no-rekap"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        No Rekap <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="ttm-no-rekap"
+                        type="text"
+                        value={manualForm.noRekap}
+                        onChange={(e) => {
+                          setManualForm((prev) => ({ ...prev, noRekap: e.target.value }));
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="Contoh: PL-001"
+                        className="w-full px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 6. No Faktur */}
+                    <div>
+                      <label
+                        htmlFor="ttm-no-faktur"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        No Faktur <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="ttm-no-faktur"
+                        type="text"
+                        value={manualForm.noFaktur}
+                        onChange={(e) => {
+                          setManualForm((prev) => ({ ...prev, noFaktur: e.target.value }));
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="Contoh: FJ-OLD-001"
+                        className="w-full px-3 py-2 text-sm font-mono text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 7. Nama Toko */}
+                    <div>
+                      <label
+                        htmlFor="ttm-nama-toko"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Nama Toko <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="ttm-nama-toko"
+                        type="text"
+                        value={manualForm.namaToko}
+                        onChange={(e) => {
+                          setManualForm((prev) => ({ ...prev, namaToko: e.target.value }));
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="Nama Toko / Outlet"
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 8. Area */}
+                    <div>
+                      <label
+                        htmlFor="ttm-area"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Area
+                      </label>
+                      <input
+                        id="ttm-area"
+                        type="text"
+                        value={manualForm.area}
+                        onChange={(e) =>
+                          setManualForm((prev) => ({ ...prev, area: e.target.value }))
+                        }
+                        placeholder="Contoh: Poso Kota, Bungku"
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 9. Jumlah Manual */}
+                    <div>
+                      <label
+                        htmlFor="ttm-jumlah-manual"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Jumlah Manual <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="ttm-jumlah-manual"
+                        type="number"
+                        min={0}
+                        value={manualForm.jumlahManual}
+                        onChange={(e) => {
+                          setManualForm((prev) => ({ ...prev, jumlahManual: e.target.value }));
+                          if (errorMsg) setErrorMsg('');
+                        }}
+                        placeholder="0"
+                        className="w-full px-3 py-2 text-sm font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+
+                    {/* 10. Keterangan */}
+                    <div>
+                      <label
+                        htmlFor="ttm-keterangan"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Keterangan
+                      </label>
+                      <input
+                        id="ttm-keterangan"
+                        type="text"
+                        value={manualForm.keterangan}
+                        onChange={(e) =>
+                          setManualForm((prev) => ({ ...prev, keterangan: e.target.value }))
+                        }
+                        placeholder="Contoh: Saldo awal tanda terima lama"
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="pt-1 flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500">
+                      Untuk memasukkan beberapa faktur dalam satu No Tanda Terima, klik tombol di kanan.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleStageManualRow}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Tambah ke Daftar
+                    </button>
+                  </div>
+                </div>
+
+                {/* Daftar Sementara untuk Multi-Faktur Manual */}
+                {stagedManualItems.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-800">
+                        Daftar Faktur Manual Siap Simpan ({stagedManualItems.length} Faktur)
+                      </span>
+                      <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                        Total: Rp {formatNominal(stagedManualTotal)}
+                      </span>
+                    </div>
+
+                    <div className="border border-slate-300 rounded-md overflow-auto max-h-[45vh] bg-white">
+                      <table className="w-full text-xs border-collapse min-w-[700px]">
+                        <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 border-b border-slate-300">
+                          <tr>
+                            <th className="px-2.5 py-2 text-left font-semibold border-r border-slate-200">
+                              No TT / Divisi
+                            </th>
+                            <th className="px-2.5 py-2 text-left font-semibold border-r border-slate-200">
+                              No Rekap / Faktur
+                            </th>
+                            <th className="px-2.5 py-2 text-left font-semibold border-r border-slate-200">
+                              Nama Toko / Area
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-semibold border-r border-slate-200">
+                              Jumlah Manual
+                            </th>
+                            <th className="px-2 py-2 text-center font-semibold w-12">Hapus</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {stagedManualItems.map((item) => (
+                            <tr key={item.id} className="bg-white hover:bg-slate-50">
+                              <td className="px-2.5 py-2 border-r border-slate-200">
+                                <div className="font-mono font-semibold text-slate-900">
+                                  {item.noTandaTerima}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {item.divisi} · {formatDateDDMMYYYY(item.tglTandaTerima)}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 border-r border-slate-200 font-mono">
+                                <div className="font-medium text-slate-900">{item.noFaktur}</div>
+                                <div className="text-[11px] text-slate-500">Rekap: {item.noRekap}</div>
+                              </td>
+                              <td className="px-2.5 py-2 border-r border-slate-200">
+                                <div className="font-medium text-slate-900">{item.namaToko}</div>
+                                <div className="text-[11px] text-slate-500">{item.area || '-'}</div>
+                              </td>
+                              <td className="px-2.5 py-2 text-right border-r border-slate-200 font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                                {formatNominal(item.jumlahManual)}
+                              </td>
+                              <td className="px-2 py-2 text-center">
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveStagedManual(item.id)}
+                                  aria-label={`Hapus ${item.noFaktur}`}
+                                  className="inline-flex items-center justify-center w-6 h-6 rounded text-slate-500 hover:text-red-700 hover:bg-red-50 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Drawer Footer */}
+          <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0 space-y-3">
+            {activeTab === 'penjualan' && selectedSummary.count > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 pb-2.5 border-b border-slate-200 tabular-nums">
+                <span className="font-semibold text-slate-900">
+                  Ringkasan Terpilih ({selectedSummary.count} Faktur)
+                </span>
+                <div className="flex flex-wrap items-center gap-3 font-mono">
+                  <span>Sisa Tersedia: {formatNominal(selectedSummary.totalFaktur)}</span>
+                  <span aria-hidden="true" className="text-slate-300">|</span>
+                  <span>Manual: {formatNominal(selectedSummary.totalManual)}</span>
+                  <span aria-hidden="true" className="text-slate-300">|</span>
+                  <span
+                    className={
+                      selectedSummary.totalSelisih !== 0
+                        ? 'font-semibold text-amber-700'
+                        : 'text-slate-600'
+                    }
+                  >
+                    Selisih: {formatNominal(selectedSummary.totalSelisih)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+              >
+                <Save className="w-4 h-4" />
+                {activeTab === 'manual' && manualSubmitCount > 1
+                  ? `Simpan Tanda Terima (${manualSubmitCount})`
+                  : 'Simpan Tanda Terima'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,709 @@
+import { useMemo, useState } from 'react';
+import {
+  Check,
+  Download,
+  Lock,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  PageSizeOption,
+  paginateItems,
+  TablePagination,
+} from '../../components/TablePagination';
+import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import {
+  loadTandaTerimaFromStorage,
+  saveTandaTerimaToStorage,
+} from '../../data/tandaTerimaStorage';
+import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../../types/tandaTerima';
+import { downloadTandaTerimaTemplate } from '../../utils/excelTandaTerima';
+import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { AddTandaTerimaDrawer } from './AddTandaTerimaDrawer';
+import { ImportTandaTerimaModal } from './ImportTandaTerimaModal';
+
+export function TandaTerimaModule() {
+  const [items, setItems] = useState<TandaTerimaItem[]>(() => loadTandaTerimaFromStorage());
+  const [searchQuery, setSearchQuery] = useState('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+
+  // Pagination (default 10 rows per page for fast rendering of bulk imports)
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState<PageSizeOption>(10);
+
+  // Edit / Save mode
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftItems, setDraftItems] = useState<TandaTerimaItem[]>([]);
+
+  // Right slide-over Form ADD drawer & Import modal
+  const [showAddDrawer, setShowAddDrawer] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+
+  // Subtle inline confirmation notice & validation error
+  const [notice, setNotice] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const triggerNotice = (message: string) => {
+    setNotice(message);
+    window.setTimeout(() => {
+      setNotice((current) => (current === message ? null : current));
+    }, 3600);
+  };
+
+  const activeSource = isEditing ? draftItems : items;
+
+  const filteredItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+
+    return activeSource.filter((row) => {
+      if (q) {
+        const matches =
+          row.divisi.toLowerCase().includes(q) ||
+          row.noTandaTerima.toLowerCase().includes(q) ||
+          row.noRekap.toLowerCase().includes(q) ||
+          row.noFaktur.toLowerCase().includes(q) ||
+          row.namaToko.toLowerCase().includes(q) ||
+          (row.area || '').toLowerCase().includes(q) ||
+          row.keterangan.toLowerCase().includes(q);
+        if (!matches) return false;
+      }
+
+      if (startDate && row.tglTandaTerima < startDate) {
+        return false;
+      }
+      if (endDate && row.tglTandaTerima > endDate) {
+        return false;
+      }
+
+      return true;
+    });
+  }, [activeSource, searchQuery, startDate, endDate]);
+
+  const paginatedItems = useMemo(
+    () => paginateItems(filteredItems, currentPage, pageSize),
+    [filteredItems, currentPage, pageSize]
+  );
+
+  const totals = useMemo(() => {
+    let jumlahFaktur = 0;
+    let jumlahManual = 0;
+    filteredItems.forEach((row) => {
+      jumlahFaktur += Number(row.jumlahFaktur) || 0;
+      jumlahManual += Number(row.jumlahManual) || 0;
+    });
+    return {
+      jumlahFaktur,
+      jumlahManual,
+      selisih: jumlahFaktur - jumlahManual,
+    };
+  }, [filteredItems]);
+
+  const hasActiveFilter = Boolean(searchQuery.trim() || startDate || endDate);
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setStartDate('');
+    setEndDate('');
+    setCurrentPage(1);
+  };
+
+  const handleStartEdit = () => {
+    setDraftItems(items.map((row) => ({ ...row })));
+    setEditError(null);
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setDraftItems([]);
+    setEditError(null);
+    setIsEditing(false);
+  };
+
+  const handleSaveEdit = () => {
+    const sanitized = draftItems.map((row) => {
+      const nextManual = Math.max(0, Math.round(Number(row.jumlahManual) || 0));
+      // For standalone manual/imported records without a Penjualan link, keep jumlahFaktur aligned
+      const isStandalone = !row.penjualanId && (row.source === 'manual' || row.source === 'import');
+      return {
+        ...row,
+        noTandaTerima: row.noTandaTerima.trim() || '-',
+        jumlahFaktur: isStandalone ? nextManual : Math.max(0, Math.round(Number(row.jumlahFaktur) || 0)),
+        jumlahManual: nextManual,
+        keterangan: row.keterangan.trim(),
+      };
+    });
+
+    // Validate cumulative Jumlah Manual across Penjualan-linked Tanda Terima entries per invoice
+    const sumByInvoice = new Map<
+      string,
+      { noFaktur: string; totalManual: number; maxFaktur: number }
+    >();
+    for (const row of sanitized) {
+      if (!row.penjualanId) continue;
+      const key = row.penjualanId;
+      const prev = sumByInvoice.get(key);
+      if (prev) {
+        prev.totalManual += row.jumlahManual;
+      } else {
+        sumByInvoice.set(key, {
+          noFaktur: row.noFaktur,
+          totalManual: row.jumlahManual,
+          maxFaktur: Number(row.jumlahFaktur) || 0,
+        });
+      }
+    }
+
+    for (const entry of sumByInvoice.values()) {
+      if (entry.maxFaktur > 0 && entry.totalManual > entry.maxFaktur) {
+        setEditError(
+          `Total Jumlah Manual untuk faktur ${entry.noFaktur} (${formatNominal(entry.totalManual)}) melebihi Jumlah Faktur asli (${formatNominal(entry.maxFaktur)}).`
+        );
+        return;
+      }
+    }
+
+    setItems(sanitized);
+    saveTandaTerimaToStorage(sanitized);
+    setDraftItems([]);
+    setEditError(null);
+    setIsEditing(false);
+    triggerNotice('Perubahan data Tanda Terima berhasil disimpan.');
+  };
+
+  const handleDraftChange = <K extends keyof TandaTerimaItem>(
+    id: string,
+    field: K,
+    value: TandaTerimaItem[K]
+  ) => {
+    setDraftItems((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+    );
+    if (editError) setEditError(null);
+  };
+
+  const handleDeleteDraftRow = (id: string) => {
+    setDraftItems((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const handleSaveNewTandaTerima = (newEntries: TandaTerimaItem[]) => {
+    const updated = [...newEntries, ...items];
+    setItems(updated);
+    saveTandaTerimaToStorage(updated);
+    if (isEditing) {
+      setDraftItems(updated.map((row) => ({ ...row })));
+    }
+    setCurrentPage(1);
+    triggerNotice(
+      `${newEntries.length} faktur berhasil disimpan ke Tanda Terima (${newEntries[0]?.noTandaTerima ?? ''}).`
+    );
+  };
+
+  const handleImportTandaTerima = (
+    importedItems: TandaTerimaItem[],
+    mode: 'append' | 'replace',
+    fileName: string,
+    addedDivisiCount?: number
+  ) => {
+    const { batchId, taggedItems } = recordModuleImportBatch<TandaTerimaItem>({
+      modul: 'Tanda Terima',
+      fileName,
+      importedItems,
+      mode,
+      previousSnapshot: items,
+      storageKey: TANDA_TERIMA_STORAGE_KEY,
+    });
+    const updated = mode === 'replace' ? taggedItems : [...taggedItems, ...items];
+    setItems(updated);
+    saveTandaTerimaToStorage(updated);
+    if (isEditing) {
+      setDraftItems(updated.map((row) => ({ ...row })));
+    }
+    setCurrentPage(1);
+    const divisiNote =
+      addedDivisiCount && addedDivisiCount > 0
+        ? ` (+${addedDivisiCount} Divisi ditambahkan ke Setup)`
+        : '';
+    triggerNotice(
+      `${taggedItems.length} data Tanda Terima berhasil diimport (${batchId})${divisiNote}.`
+    );
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* 1. Judul Halaman */}
+      <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight">
+            Tanda Terima / Nota Manual
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            {filteredItems.length} data ditampilkan
+            <span aria-hidden="true" className="mx-1.5">·</span>
+            Faktur Rp {formatNominal(totals.jumlahFaktur)}
+            <span aria-hidden="true" className="mx-1.5">·</span>
+            Manual Rp {formatNominal(totals.jumlahManual)}
+            <span aria-hidden="true" className="mx-1.5">·</span>
+            Selisih Rp {formatNominal(totals.selisih)}
+          </p>
+        </div>
+
+        {notice && (
+          <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Workspace Body */}
+      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
+        {/* 2. Baris Tombol Aksi Utama (ADD Tanda Terima, Import, Template Excel) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAddDrawer(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              ADD Tanda Terima
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowImportModal(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Upload className="w-4 h-4 text-blue-700" />
+              Import
+            </button>
+
+            <button
+              type="button"
+              onClick={downloadTandaTerimaTemplate}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Template Excel
+            </button>
+          </div>
+        </div>
+
+        {/* Baris Filter & Pencarian */}
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 py-3 border-y border-slate-200 shrink-0">
+          {/* Kiri: Search */}
+          <div className="relative w-full xl:w-96">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              placeholder="Search (Divisi, No TT, No Rekap, No Faktur, Nama Toko, Area)"
+              aria-label="Search Tanda Terima"
+              className="w-full pl-9 pr-8 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setCurrentPage(1);
+                }}
+                aria-label="Hapus pencarian"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Kanan: Filter Periode (Tanggal Awal S/d Tanggal Akhir) */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-semibold text-slate-700 whitespace-nowrap">Periode</span>
+
+            <input
+              type="date"
+              value={startDate}
+              onChange={(e) => {
+                setStartDate(e.target.value);
+                setCurrentPage(1);
+              }}
+              aria-label="Tanggal Awal"
+              className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+            />
+
+            <span className="text-xs font-medium text-slate-500 whitespace-nowrap">S/d</span>
+
+            <input
+              type="date"
+              value={endDate}
+              onChange={(e) => {
+                setEndDate(e.target.value);
+                setCurrentPage(1);
+              }}
+              aria-label="Tanggal Akhir"
+              className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+            />
+
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              disabled={!hasActiveFilter}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Filter
+            </button>
+          </div>
+        </div>
+
+        {/* Baris Aksi Tabel (Kanan Atas Tabel: Edit | Save) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 text-xs text-slate-500">
+            {editError ? (
+              <span className="text-red-700 font-semibold">{editError}</span>
+            ) : isEditing ? (
+              <span className="text-amber-700 font-medium">
+                Mode Edit aktif — ubah No TT, Jumlah Manual, Keterangan, atau hapus baris, lalu klik Save.
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-slate-400" />
+                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {items.length} data
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {isEditing ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCancelEdit}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStartEdit}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-slate-600" />
+                Edit
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 3. Tabel Utama Daftar Tanda Terima */}
+        <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+          <table className="w-full text-sm border-collapse min-w-[1080px]">
+            <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
+              <tr className="text-xs font-semibold">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
+                  Divisi
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-40">
+                  No Tanda Terima
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
+                  No rekap
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-36">
+                  No Faktur
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                  Nama Toko
+                </th>
+                <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-32">
+                  Jumlah Faktur
+                </th>
+                <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-36">
+                  Jumlah Manual
+                </th>
+                <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-28">
+                  Selisih
+                </th>
+                <th className="px-3 py-2.5 text-left whitespace-nowrap w-48">
+                  Keterangan
+                </th>
+                {isEditing && (
+                  <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
+                    Hapus
+                  </th>
+                )}
+              </tr>
+            </thead>
+
+            <tbody className="divide-y divide-slate-200 text-[13px]">
+              {filteredItems.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={isEditing ? 10 : 9}
+                    className="px-6 py-14 text-center text-slate-500"
+                  >
+                    <p className="text-sm font-medium text-slate-700 mb-1">
+                      {hasActiveFilter
+                        ? 'Tidak ada data Tanda Terima yang sesuai dengan filter.'
+                        : 'Belum ada data Tanda Terima / Nota Manual.'}
+                    </p>
+                    <p className="text-xs text-slate-500 mb-4 max-w-md mx-auto">
+                      {hasActiveFilter
+                        ? 'Ubah kata kunci pencarian atau rentang tanggal periode untuk melihat data lainnya.'
+                        : 'Klik ADD Tanda Terima untuk menarik faktur dari Penjualan / input manual, atau klik Import untuk mengunggah file Excel.'}
+                    </p>
+                    {hasActiveFilter ? (
+                      <button
+                        type="button"
+                        onClick={handleResetFilters}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reset Filter
+                      </button>
+                    ) : (
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddDrawer(true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          ADD Tanda Terima
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowImportModal(true)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md cursor-pointer"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          Import Excel
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              ) : (
+                paginatedItems.map((row, idx) => {
+                  const selisih = (Number(row.jumlahFaktur) || 0) - (Number(row.jumlahManual) || 0);
+
+                  return (
+                    <tr
+                      key={row.id}
+                      className={`${
+                        isEditing
+                          ? 'bg-amber-50/25'
+                          : idx % 2 === 1
+                            ? 'bg-slate-50/50 hover:bg-blue-50/40'
+                            : 'bg-white hover:bg-blue-50/40'
+                      } transition-colors`}
+                    >
+                      {/* 1. Divisi */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap text-slate-800">
+                        {row.divisi}
+                      </td>
+
+                      {/* 2. No Tanda Terima */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
+                        {isEditing ? (
+                          <input
+                            type="text"
+                            value={row.noTandaTerima}
+                            onChange={(e) =>
+                              handleDraftChange(row.id, 'noTandaTerima', e.target.value)
+                            }
+                            aria-label="No Tanda Terima"
+                            className="w-full px-2 py-1 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                          />
+                        ) : (
+                          <div>
+                            <span className="font-mono font-medium text-slate-900">
+                              {row.noTandaTerima}
+                            </span>
+                            <span className="block text-[11px] font-mono tabular-nums text-slate-400">
+                              {formatDateDDMMYYYY(row.tglTandaTerima)}
+                            </span>
+                          </div>
+                        )}
+                      </td>
+
+                      {/* 3. No rekap */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums text-slate-700">
+                        {row.noRekap}
+                      </td>
+
+                      {/* 4. No Faktur */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
+                        <div className="font-mono tabular-nums font-medium text-slate-900">
+                          {row.noFaktur}
+                        </div>
+                        {row.tglFaktur && (
+                          <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                            Faktur: {formatDateDDMMYYYY(row.tglFaktur)}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* 5. Nama Toko */}
+                      <td className="px-3 py-2 border-r border-slate-200">
+                        <div className="font-medium text-slate-900">{row.namaToko}</div>
+                        {row.area && row.area !== '-' && (
+                          <div className="text-[11px] text-slate-500">{row.area}</div>
+                        )}
+                      </td>
+
+                      {/* 6. Jumlah Faktur */}
+                      <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums text-slate-800">
+                        {formatNominal(row.jumlahFaktur)}
+                      </td>
+
+                      {/* 7. Jumlah Manual */}
+                      <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums">
+                        {isEditing ? (
+                          <input
+                            type="number"
+                            min={0}
+                            value={row.jumlahManual}
+                            onChange={(e) =>
+                              handleDraftChange(
+                                row.id,
+                                'jumlahManual',
+                                Math.max(0, Number(e.target.value) || 0)
+                              )
+                            }
+                            aria-label="Jumlah Manual"
+                            className="w-full px-2 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                          />
+                        ) : (
+                          <span className="font-medium text-slate-900">
+                            {formatNominal(row.jumlahManual)}
+                          </span>
+                        )}
+                      </td>
+
+                      {/* 8. Selisih */}
+                      <td
+                        className={`px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-medium ${
+                          selisih !== 0 ? 'text-amber-700' : 'text-slate-600'
+                        }`}
+                      >
+                        {formatNominal(selisih)}
+                      </td>
+
+                      {/* 9. Keterangan */}
+                      <td className="px-3 py-2">
+                        {isEditing ? (
+                          <input
+                            type="text"
+                            value={row.keterangan}
+                            onChange={(e) =>
+                              handleDraftChange(row.id, 'keterangan', e.target.value)
+                            }
+                            placeholder="Catatan selisih..."
+                            aria-label="Keterangan"
+                            className="w-full px-2 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                          />
+                        ) : (
+                          <span className="text-slate-700">{row.keterangan || '-'}</span>
+                        )}
+                      </td>
+
+                      {/* Delete column in Edit mode */}
+                      {isEditing && (
+                        <td className="px-2 py-2 text-center border-l border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteDraftRow(row.id)}
+                            aria-label={`Hapus tanda terima faktur ${row.noFaktur}`}
+                            title="Hapus baris"
+                            className="inline-flex items-center justify-center w-7 h-7 rounded text-slate-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+
+            {/* Baris Total untuk Jumlah Faktur, Jumlah Manual, dan Selisih */}
+            <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300">
+              <tr className="text-xs sm:text-sm font-bold text-slate-900">
+                <td colSpan={5} className="px-3 py-2.5 text-right border-r border-slate-200">
+                  Total ({filteredItems.length} Baris)
+                </td>
+                <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                  {formatNominal(totals.jumlahFaktur)}
+                </td>
+                <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                  {formatNominal(totals.jumlahManual)}
+                </td>
+                <td
+                  className={`px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap ${
+                    totals.selisih !== 0 ? 'text-amber-700' : 'text-slate-900'
+                  }`}
+                >
+                  {formatNominal(totals.selisih)}
+                </td>
+                <td className="px-3 py-2.5" />
+                {isEditing && <td className="border-l border-slate-200" />}
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+
+        {/* Pagination */}
+        <TablePagination
+          totalItems={filteredItems.length}
+          currentPage={currentPage}
+          pageSize={pageSize}
+          onPageChange={setCurrentPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setCurrentPage(1);
+          }}
+        />
+      </div>
+
+      {/* 4. Panel / Drawer Form ADD (Kanan) */}
+      <AddTandaTerimaDrawer
+        open={showAddDrawer}
+        existingItems={items}
+        onClose={() => setShowAddDrawer(false)}
+        onSave={handleSaveNewTandaTerima}
+      />
+
+      {/* 5. Modal Import Excel/CSV */}
+      {showImportModal && (
+        <ImportTandaTerimaModal
+          onClose={() => setShowImportModal(false)}
+          onImport={handleImportTandaTerima}
+        />
+      )}
+    </div>
+  );
+}

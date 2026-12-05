@@ -1,0 +1,1215 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  FileSpreadsheet,
+  Lock,
+  Pencil,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import { SearchableCombobox } from '../../components/SearchableCombobox';
+import { SignedNumberInput } from '../../components/SignedNumberInput';
+import {
+  PageSizeOption,
+  paginateItems,
+  TablePagination,
+} from '../../components/TablePagination';
+import { loadMasterKas } from '../../data/masterDataStorage';
+import {
+  loadSetoranPengantaranFromStorage,
+  saveSetoranPengantaranToStorage,
+} from '../../data/setoranPengantaranStorage';
+import {
+  computeSetoranSaldo,
+  SetoranNumericField,
+  SetoranPengantaranItem,
+} from '../../types/setoranPengantaran';
+import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
+import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+
+const NUMERIC_COLUMNS: { key: SetoranNumericField; label: string }[] = [
+  { key: 'pending', label: 'Pending' },
+  { key: 'retur', label: 'Retur' },
+  { key: 'kredit', label: 'Kredit' },
+  { key: 'tunai', label: 'Tunai' },
+  { key: 'transfer', label: 'Transfer' },
+  { key: 'cek', label: 'Cek' },
+  { key: 'aje', label: 'Aje' },
+];
+
+export function LaporanSetoranPengantaranModule() {
+  const [allStoredItems, setAllStoredItems] = useState<SetoranPengantaranItem[]>(() =>
+    loadSetoranPengantaranFromStorage()
+  );
+  const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
+
+  // 6 Filter fields in exact vertical order
+  const [tglSetorStart, setTglSetorStart] = useState<string>('');
+  const [tglSetorEnd, setTglSetorEnd] = useState<string>('');
+  const [tglMuatStart, setTglMuatStart] = useState<string>('');
+  const [tglMuatEnd, setTglMuatEnd] = useState<string>('');
+  const [selectedPic, setSelectedPic] = useState<string>('');
+  const [selectedDTeam, setSelectedDTeam] = useState<string>('');
+  const [selectedRit, setSelectedRit] = useState<string>('');
+  const [selectedDivisi, setSelectedDivisi] = useState<string>('');
+
+  // Table state — strictly hidden until user clicks Search
+  const [hasSearched, setHasSearched] = useState<boolean>(false);
+  const [rows, setRows] = useState<SetoranPengantaranItem[]>([]);
+  const [isEditing, setIsEditing] = useState<boolean>(false);
+  const [draftRows, setDraftRows] = useState<SetoranPengantaranItem[]>([]);
+  const [deletedDeliveryIds, setDeletedDeliveryIds] = useState<string[]>([]);
+  const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+
+  // Pagination (default 10 rows per page)
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageSize, setPageSize] = useState<PageSizeOption>(10);
+
+  // Snapshot of applied filter metadata for Excel Export header
+  const [appliedMeta, setAppliedMeta] = useState({
+    tglSetorStart: '',
+    tglSetorEnd: '',
+    tglMuatStart: '',
+    tglMuatEnd: '',
+    pic: '',
+    dTeam: '',
+    rit: '',
+    divisi: '',
+  });
+
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const triggerNotice = (message: string) => {
+    setNotice(message);
+    window.setTimeout(() => {
+      setNotice((current) => (current === message ? null : current));
+    }, 3400);
+  };
+
+  // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor / Tgl Muat & pilihan induk
+  const { picOptions, dTeamOptions, ritOptions, divisiOptions } = useMemo(() => {
+    const dateMatched = allStoredItems.filter((item) => {
+      if (tglSetorStart && item.tglSetor < tglSetorStart) return false;
+      if (tglSetorEnd && item.tglSetor > tglSetorEnd) return false;
+      if (tglMuatStart && item.tglMuat < tglMuatStart) return false;
+      if (tglMuatEnd && item.tglMuat > tglMuatEnd) return false;
+      return true;
+    });
+
+    const picSet = new Set<string>();
+    dateMatched.forEach((item) => {
+      if (item.pic?.trim()) picSet.add(item.pic.trim());
+    });
+    const pics = Array.from(picSet).sort((a, b) => a.localeCompare(b, 'id'));
+
+    const activePic =
+      selectedPic && pics.some((p) => p.toLowerCase() === selectedPic.trim().toLowerCase())
+        ? selectedPic.trim().toLowerCase()
+        : '';
+
+    const picMatched = activePic
+      ? dateMatched.filter((item) => item.pic.trim().toLowerCase() === activePic)
+      : dateMatched;
+
+    const dTeamSet = new Set<string>();
+    picMatched.forEach((item) => {
+      if (item.dTeam?.trim()) dTeamSet.add(item.dTeam.trim());
+    });
+    const dTeams = Array.from(dTeamSet).sort((a, b) => a.localeCompare(b, 'id'));
+
+    const activeDTeam =
+      selectedDTeam && dTeams.some((d) => d.toLowerCase() === selectedDTeam.trim().toLowerCase())
+        ? selectedDTeam.trim().toLowerCase()
+        : '';
+
+    const dTeamMatched = activeDTeam
+      ? picMatched.filter((item) => item.dTeam.trim().toLowerCase() === activeDTeam)
+      : picMatched;
+
+    const ritSet = new Set<string>();
+    dTeamMatched.forEach((item) => {
+      if (item.rit?.trim()) ritSet.add(item.rit.trim());
+    });
+    const rits = Array.from(ritSet).sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+
+    const activeRit =
+      selectedRit && rits.some((r) => r.toLowerCase() === selectedRit.trim().toLowerCase())
+        ? selectedRit.trim().toLowerCase()
+        : '';
+
+    const ritMatched = activeRit
+      ? dTeamMatched.filter((item) => item.rit.trim().toLowerCase() === activeRit)
+      : dTeamMatched;
+
+    const divisiSet = new Set<string>();
+    ritMatched.forEach((item) => {
+      if (item.divisi?.trim()) divisiSet.add(item.divisi.trim());
+    });
+    const divisis = Array.from(divisiSet).sort((a, b) => a.localeCompare(b, 'id'));
+
+    return {
+      picOptions: pics,
+      dTeamOptions: dTeams,
+      ritOptions: rits,
+      divisiOptions: divisis,
+    };
+  }, [
+    allStoredItems,
+    tglSetorStart,
+    tglSetorEnd,
+    tglMuatStart,
+    tglMuatEnd,
+    selectedPic,
+    selectedDTeam,
+    selectedRit,
+  ]);
+
+  // Auto-reset filter anak jika nilainya tidak lagi tersedia pada periode / induk baru
+  useEffect(() => {
+    if (
+      selectedPic &&
+      !picOptions.some((p) => p.toLowerCase() === selectedPic.trim().toLowerCase())
+    ) {
+      setSelectedPic('');
+    }
+  }, [picOptions, selectedPic]);
+
+  useEffect(() => {
+    if (
+      selectedDTeam &&
+      !dTeamOptions.some((d) => d.toLowerCase() === selectedDTeam.trim().toLowerCase())
+    ) {
+      setSelectedDTeam('');
+    }
+  }, [dTeamOptions, selectedDTeam]);
+
+  useEffect(() => {
+    if (
+      selectedRit &&
+      !ritOptions.some((r) => r.toLowerCase() === selectedRit.trim().toLowerCase())
+    ) {
+      setSelectedRit('');
+    }
+  }, [ritOptions, selectedRit]);
+
+  useEffect(() => {
+    if (
+      selectedDivisi &&
+      !divisiOptions.some((v) => v.toLowerCase() === selectedDivisi.trim().toLowerCase())
+    ) {
+      setSelectedDivisi('');
+    }
+  }, [divisiOptions, selectedDivisi]);
+
+  const hasAnyFilterValue = Boolean(
+    tglSetorStart ||
+      tglSetorEnd ||
+      tglMuatStart ||
+      tglMuatEnd ||
+      selectedPic ||
+      selectedDTeam ||
+      selectedRit ||
+      selectedDivisi
+  );
+
+  const handleResetFilters = () => {
+    setTglSetorStart('');
+    setTglSetorEnd('');
+    setTglMuatStart('');
+    setTglMuatEnd('');
+    setSelectedPic('');
+    setSelectedDTeam('');
+    setSelectedRit('');
+    setSelectedDivisi('');
+  };
+
+  const handleSearch = () => {
+    const latestData = loadSetoranPengantaranFromStorage();
+    setAllStoredItems(latestData);
+
+    const filtered = latestData.filter((row) => {
+      if (tglSetorStart && row.tglSetor < tglSetorStart) return false;
+      if (tglSetorEnd && row.tglSetor > tglSetorEnd) return false;
+      if (tglMuatStart && row.tglMuat < tglMuatStart) return false;
+      if (tglMuatEnd && row.tglMuat > tglMuatEnd) return false;
+      if (selectedPic && row.pic.trim().toLowerCase() !== selectedPic.trim().toLowerCase()) {
+        return false;
+      }
+      if (selectedDTeam && row.dTeam.trim().toLowerCase() !== selectedDTeam.trim().toLowerCase()) {
+        return false;
+      }
+      if (selectedRit && row.rit.trim().toLowerCase() !== selectedRit.trim().toLowerCase()) {
+        return false;
+      }
+      if (
+        selectedDivisi &&
+        row.divisi.trim().toLowerCase() !== selectedDivisi.trim().toLowerCase()
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    // Sort newest Tgl Setor first, then Tgl Muat, then No Faktur
+    const sorted = [...filtered].sort((a, b) => {
+      const cmpSetor = (b.tglSetor || '').localeCompare(a.tglSetor || '');
+      if (cmpSetor !== 0) return cmpSetor;
+      const cmpMuat = (b.tglMuat || '').localeCompare(a.tglMuat || '');
+      if (cmpMuat !== 0) return cmpMuat;
+      return a.noFaktur.localeCompare(b.noFaktur, 'id', { numeric: true });
+    });
+
+    setIsEditing(false);
+    setDraftRows([]);
+    setDeletedDeliveryIds([]);
+    setSmartTunaiIds(new Set());
+    setRows(sorted);
+    setAppliedMeta({
+      tglSetorStart,
+      tglSetorEnd,
+      tglMuatStart,
+      tglMuatEnd,
+      pic: selectedPic,
+      dTeam: selectedDTeam,
+      rit: selectedRit,
+      divisi: selectedDivisi,
+    });
+    setCurrentPage(1);
+    setHasSearched(true);
+  };
+
+  const activeRows = isEditing ? draftRows : rows;
+
+  const paginatedRows = useMemo(
+    () => paginateItems(activeRows, currentPage, pageSize),
+    [activeRows, currentPage, pageSize]
+  );
+
+  const totals = useMemo(() => {
+    const acc = {
+      jumlah: 0,
+      pending: 0,
+      retur: 0,
+      kredit: 0,
+      tunai: 0,
+      transfer: 0,
+      cek: 0,
+      aje: 0,
+      saldo: 0,
+    };
+
+    activeRows.forEach((row) => {
+      acc.jumlah += Number(row.jumlah) || 0;
+      acc.pending += Number(row.pending) || 0;
+      acc.retur += Number(row.retur) || 0;
+      acc.kredit += Number(row.kredit) || 0;
+      acc.tunai += Number(row.tunai) || 0;
+      acc.transfer += Number(row.transfer) || 0;
+      acc.cek += Number(row.cek) || 0;
+      acc.aje += Number(row.aje) || 0;
+      acc.saldo += computeSetoranSaldo(row);
+    });
+
+    return acc;
+  }, [activeRows]);
+
+  const handleStartEdit = () => {
+    if (!hasSearched || rows.length === 0) return;
+    setMasterKas(loadMasterKas());
+    setDraftRows(rows.map((r) => ({ ...r })));
+    setDeletedDeliveryIds([]);
+    setSmartTunaiIds(new Set());
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setDraftRows([]);
+    setDeletedDeliveryIds([]);
+    setSmartTunaiIds(new Set());
+    setIsEditing(false);
+  };
+
+  const handleSaveEdit = () => {
+    const sanitized: SetoranPengantaranItem[] = draftRows.map((row) => ({
+      ...row,
+      pending: Math.max(0, Math.round(Number(row.pending) || 0)),
+      retur: Math.max(0, Math.round(Number(row.retur) || 0)),
+      kredit: Math.max(0, Math.round(Number(row.kredit) || 0)),
+      tunai: Math.max(0, Math.round(Number(row.tunai) || 0)),
+      transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
+      cek: Math.max(0, Math.round(Number(row.cek) || 0)),
+      aje: Math.round(Number(row.aje) || 0),
+      kas: row.kas.trim(),
+      ketPending: row.ketPending.trim(),
+    }));
+
+    // Merge updates & explicit deletions cleanly without disturbing records outside active filter
+    const deletedSet = new Set(deletedDeliveryIds);
+    const updatedByDeliveryId = new Map<string, SetoranPengantaranItem>();
+    sanitized.forEach((item) => {
+      updatedByDeliveryId.set(item.deliveryId, item);
+    });
+
+    const latestStored = loadSetoranPengantaranFromStorage();
+    const merged: SetoranPengantaranItem[] = [];
+    latestStored.forEach((existing) => {
+      if (deletedSet.has(existing.deliveryId)) return;
+      const replacement = updatedByDeliveryId.get(existing.deliveryId);
+      if (replacement) {
+        merged.push(replacement);
+        updatedByDeliveryId.delete(existing.deliveryId);
+      } else {
+        merged.push(existing);
+      }
+    });
+    // Append any remaining items if not matched
+    updatedByDeliveryId.forEach((item) => merged.push(item));
+
+    saveSetoranPengantaranToStorage(merged);
+    setAllStoredItems(merged);
+    setRows(sanitized);
+    setDraftRows([]);
+    setDeletedDeliveryIds([]);
+    setSmartTunaiIds(new Set());
+    setIsEditing(false);
+
+    const deletedMsg =
+      deletedSet.size > 0 ? ` (${deletedSet.size} baris dihapus)` : '';
+    triggerNotice(
+      `Perubahan Laporan Setoran Pengantaran berhasil disimpan ke penyimpanan${deletedMsg}.`
+    );
+  };
+
+  const handleNumericChange = (
+    deliveryId: string,
+    field: SetoranNumericField,
+    rawValue: string
+  ) => {
+    const parsed = Math.round(Number(rawValue) || 0);
+    const num = field === 'aje' ? parsed : Math.max(0, parsed);
+
+    if (field === 'tunai') {
+      setSmartTunaiIds((prev) => {
+        if (!prev.has(deliveryId)) return prev;
+        const next = new Set(prev);
+        next.delete(deliveryId);
+        return next;
+      });
+    }
+
+    const isExceptionField =
+      field === 'pending' ||
+      field === 'retur' ||
+      field === 'kredit' ||
+      field === 'transfer' ||
+      field === 'cek';
+    const isSmartRow = smartTunaiIds.has(deliveryId);
+
+    setDraftRows((prev) =>
+      prev.map((row) => {
+        if (row.deliveryId !== deliveryId) return row;
+        const nextRow: SetoranPengantaranItem = { ...row, [field]: num };
+
+        if (isExceptionField) {
+          const oldVal = Number(row[field]) || 0;
+          const oldTunai = Number(row.tunai) || 0;
+          const oldSaldo = computeSetoranSaldo(row);
+
+          if (isSmartRow) {
+            const otherSum =
+              (Number(nextRow.pending) || 0) +
+              (Number(nextRow.retur) || 0) +
+              (Number(nextRow.kredit) || 0) +
+              (Number(nextRow.transfer) || 0) +
+              (Number(nextRow.cek) || 0) +
+              (Number(nextRow.aje) || 0);
+            nextRow.tunai = Math.max(0, (Number(row.jumlah) || 0) - otherSum);
+          } else if (oldSaldo === 0 && oldTunai > 0 && num > oldVal) {
+            nextRow.tunai = Math.max(0, oldTunai - (num - oldVal));
+          }
+        }
+
+        return nextRow;
+      })
+    );
+  };
+
+  const handleAutoFillSaldo = (deliveryId: string, targetField: 'tunai' | 'kredit') => {
+    if (!isEditing) return;
+    if (targetField === 'tunai') {
+      setSmartTunaiIds((prev) => {
+        const next = new Set(prev);
+        next.add(deliveryId);
+        return next;
+      });
+    }
+    setDraftRows((prev) =>
+      prev.map((row) => {
+        if (row.deliveryId !== deliveryId) return row;
+        const currentSaldo = computeSetoranSaldo(row);
+        const nextVal = Math.max(0, (Number(row[targetField]) || 0) + currentSaldo);
+        return { ...row, [targetField]: nextVal };
+      })
+    );
+  };
+
+  const handleBulkSetAllTunai = () => {
+    if (!isEditing || draftRows.length === 0) return;
+    let filledCount = 0;
+    const nextSmart = new Set(smartTunaiIds);
+
+    const updated = draftRows.map((row) => {
+      const currentSaldo = computeSetoranSaldo(row);
+      if (currentSaldo > 0) {
+        filledCount += 1;
+        nextSmart.add(row.deliveryId);
+        return {
+          ...row,
+          tunai: Math.max(0, (Number(row.tunai) || 0) + currentSaldo),
+        };
+      }
+      if ((Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
+        nextSmart.add(row.deliveryId);
+      }
+      return row;
+    });
+
+    setSmartTunaiIds(nextSmart);
+    setDraftRows(updated);
+    triggerNotice(
+      filledCount > 0
+        ? `${filledCount} faktur otomatis diisi lunas Tunai (Saldo = 0). Edit kolom pengecualian jika ada Transfer/Kredit/Pending/Retur.`
+        : 'Seluruh faktur pada hasil pencarian ini sudah tidak memiliki sisa Saldo.'
+    );
+  };
+
+  const handleBulkResetZero = () => {
+    if (!isEditing || draftRows.length === 0) return;
+    setSmartTunaiIds(new Set());
+    setDraftRows((prev) =>
+      prev.map((row) => ({
+        ...row,
+        pending: 0,
+        retur: 0,
+        kredit: 0,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+      }))
+    );
+    triggerNotice(`Seluruh nominal pelunasan (${draftRows.length} faktur) direset ke 0.`);
+  };
+
+  const handleTextFieldChange = (
+    deliveryId: string,
+    field: 'kas' | 'ketPending',
+    value: string
+  ) => {
+    setDraftRows((prev) =>
+      prev.map((row) => (row.deliveryId === deliveryId ? { ...row, [field]: value } : row))
+    );
+  };
+
+  // Determine if all draft rows currently share the exact same Kas value
+  const bulkKasValue = useMemo(() => {
+    if (!isEditing || draftRows.length === 0) return '';
+    const firstKas = (draftRows[0].kas || '').trim();
+    if (!firstKas) return '';
+    const allSame = draftRows.every((row) => (row.kas || '').trim() === firstKas);
+    return allSame ? firstKas : '';
+  }, [isEditing, draftRows]);
+
+  const handleBulkSetKas = (selectedKas: string) => {
+    if (!isEditing || !selectedKas) return;
+    setDraftRows((prev) => prev.map((row) => ({ ...row, kas: selectedKas })));
+    triggerNotice(`Kas untuk seluruh ${draftRows.length} faktur diisi menjadi "${selectedKas}".`);
+  };
+
+  const handleDeleteDraftRow = (deliveryId: string) => {
+    setDraftRows((prev) => prev.filter((row) => row.deliveryId !== deliveryId));
+    setDeletedDeliveryIds((prev) =>
+      prev.includes(deliveryId) ? prev : [...prev, deliveryId]
+    );
+    setSmartTunaiIds((prev) => {
+      if (!prev.has(deliveryId)) return prev;
+      const next = new Set(prev);
+      next.delete(deliveryId);
+      return next;
+    });
+  };
+
+  const handleExportExcel = () => {
+    if (!hasSearched || activeRows.length === 0) return;
+    exportLaporanSetoranPengantaranToExcel(activeRows, appliedMeta);
+    triggerNotice(`${activeRows.length} data Laporan Setoran Pengantaran berhasil diexport ke Excel.`);
+  };
+
+  const canExport = hasSearched && activeRows.length > 0;
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* 1. Judul Halaman + Tombol Export di kanan atas */}
+      <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 tracking-tight">
+            Laporan Setoran Pengantaran
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+            {hasSearched ? (
+              <>
+                {activeRows.length} faktur ditemukan
+                <span aria-hidden="true" className="mx-1.5">·</span>
+                Jumlah Rp {formatNominal(totals.jumlah)}
+                <span aria-hidden="true" className="mx-1.5">·</span>
+                <span
+                  className={
+                    totals.saldo === 0
+                      ? 'text-emerald-700 font-medium'
+                      : 'text-red-700 font-medium'
+                  }
+                >
+                  Saldo Rp {formatNominal(totals.saldo)}
+                </span>
+              </>
+            ) : (
+              <>
+                Sumber: Setoran Pengantaran ({allStoredItems.length} transaksi tersimpan) · Atur filter lalu klik Search
+              </>
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          {notice && (
+            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+              <Check className="w-4 h-4 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            disabled={!canExport}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 disabled:border-slate-200 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            Export
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5 overflow-hidden">
+        {/* 2. Form Filter Pencarian (6 baris berurutan ke bawah) */}
+        <div className="relative z-20 border border-slate-200 rounded-md bg-slate-50/50 p-4 shrink-0">
+          <div className="max-w-2xl space-y-2">
+            {/* 1. Tgl Setor (rentang Tanggal Awal S/d Tanggal Akhir) */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lsp-tgl-setor-start"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Tgl Setor
+              </label>
+              <div className="sm:col-span-9 flex flex-wrap items-center gap-2">
+                <input
+                  id="lsp-tgl-setor-start"
+                  type="date"
+                  value={tglSetorStart}
+                  onChange={(e) => setTglSetorStart(e.target.value)}
+                  aria-label="Tanggal Awal Setor"
+                  className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                />
+                <span className="text-xs font-medium text-slate-500 whitespace-nowrap">S/d</span>
+                <input
+                  id="lsp-tgl-setor-end"
+                  type="date"
+                  value={tglSetorEnd}
+                  onChange={(e) => setTglSetorEnd(e.target.value)}
+                  aria-label="Tanggal Akhir Setor"
+                  className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                />
+              </div>
+            </div>
+
+            {/* 2. Tgl Muat (rentang Tanggal Awal S/d Tanggal Akhir) */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lsp-tgl-muat-start"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Tgl Muat
+              </label>
+              <div className="sm:col-span-9 flex flex-wrap items-center gap-2">
+                <input
+                  id="lsp-tgl-muat-start"
+                  type="date"
+                  value={tglMuatStart}
+                  onChange={(e) => setTglMuatStart(e.target.value)}
+                  aria-label="Tanggal Awal Muat"
+                  className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                />
+                <span className="text-xs font-medium text-slate-500 whitespace-nowrap">S/d</span>
+                <input
+                  id="lsp-tgl-muat-end"
+                  type="date"
+                  value={tglMuatEnd}
+                  onChange={(e) => setTglMuatEnd(e.target.value)}
+                  aria-label="Tanggal Akhir Muat"
+                  className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                />
+              </div>
+            </div>
+
+            {/* 3. PIC */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lsp-pic"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                PIC
+              </label>
+              <div className="sm:col-span-9">
+                <SearchableCombobox
+                  id="lsp-pic"
+                  value={selectedPic}
+                  options={picOptions}
+                  onChange={setSelectedPic}
+                  allLabel="Semua PIC"
+                  ariaLabel="Filter PIC"
+                  className="w-full sm:w-72"
+                  emptyMessage="Tidak ada PIC pada rentang tanggal ini"
+                />
+              </div>
+            </div>
+
+            {/* 4. D Team */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lsp-dteam"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                D Team
+              </label>
+              <div className="sm:col-span-9">
+                <SearchableCombobox
+                  id="lsp-dteam"
+                  value={selectedDTeam}
+                  options={dTeamOptions}
+                  onChange={setSelectedDTeam}
+                  allLabel="Semua D Team"
+                  ariaLabel="Filter D Team"
+                  className="w-full sm:w-72"
+                  emptyMessage="Tidak ada D Team pada filter ini"
+                />
+              </div>
+            </div>
+
+            {/* 5. Rit */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lsp-rit"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Rit
+              </label>
+              <div className="sm:col-span-9">
+                <SearchableCombobox
+                  id="lsp-rit"
+                  value={selectedRit}
+                  options={ritOptions}
+                  onChange={setSelectedRit}
+                  allLabel="Semua Rit"
+                  ariaLabel="Filter Rit"
+                  className="w-full sm:w-72"
+                  emptyMessage="Tidak ada Rit pada filter ini"
+                />
+              </div>
+            </div>
+
+            {/* 6. Divisi */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lsp-divisi"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Divisi
+              </label>
+              <div className="sm:col-span-9">
+                <SearchableCombobox
+                  id="lsp-divisi"
+                  value={selectedDivisi}
+                  options={divisiOptions}
+                  onChange={setSelectedDivisi}
+                  allLabel="Semua Divisi"
+                  ariaLabel="Filter Divisi"
+                  className="w-full sm:w-72"
+                  emptyMessage="Tidak ada Divisi pada filter ini"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Baris Tombol Aksi (Search di kiri, Edit | Save di kanan) */}
+        <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleSearch}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Search className="w-4 h-4" />
+              Search
+            </button>
+
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              disabled={!hasAnyFilterValue}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Filter
+            </button>
+
+            {hasSearched && (
+              <span className="text-xs text-slate-500">
+                {isEditing ? (
+                  <span className="text-amber-800 font-medium">
+                    Mode Edit aktif — koreksi nominal, Kas, Ket Pending, atau hapus baris, lalu klik Save.
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 text-slate-400" />
+                    Tabel terkunci (read-only)
+                  </span>
+                )}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isEditing ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleBulkSetAllTunai}
+                  disabled={draftRows.length === 0}
+                  title="Isi otomatis sisa Saldo ke kolom Tunai untuk seluruh faktur hasil pencarian"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  Set Semua Tunai
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBulkResetZero}
+                  disabled={draftRows.length === 0}
+                  title="Kembalikan seluruh nominal pelunasan ke 0"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset 0
+                </button>
+                <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-blue-50/75 border border-blue-200 rounded-md">
+                  <label
+                    htmlFor="lsp-bulk-kas"
+                    className="text-xs font-semibold text-blue-900 whitespace-nowrap"
+                  >
+                    Set Semua Kas
+                  </label>
+                  <select
+                    id="lsp-bulk-kas"
+                    value={bulkKasValue}
+                    onChange={(e) => handleBulkSetKas(e.target.value)}
+                    aria-label="Set Semua Kas untuk seluruh faktur hasil pencarian"
+                    className="px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 cursor-pointer"
+                  >
+                    <option value="">-- Pilih Kas --</option>
+                    {bulkKasValue && !masterKas.includes(bulkKasValue) && (
+                      <option value={bulkKasValue}>{bulkKasValue}</option>
+                    )}
+                    {masterKas.map((kasOpt) => (
+                      <option key={kasOpt} value={kasOpt}>
+                        {kasOpt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleCancelEdit}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Save
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStartEdit}
+                disabled={!hasSearched || rows.length === 0}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 4. Tabel Laporan Setoran Pengantaran (15 Kolom — tidak tampil sebelum Search diklik) */}
+        {!hasSearched ? (
+          <div className="flex-1 min-h-[180px] border border-dashed border-slate-300 rounded-md bg-slate-50/60 flex items-center justify-center p-8 text-center">
+            <div className="max-w-md">
+              <p className="text-sm font-semibold text-slate-800 mb-1">
+                Laporan Setoran Pengantaran Belum Ditampilkan
+              </p>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Atur filter <strong>Tgl Setor</strong>, <strong>Tgl Muat</strong>, <strong>PIC</strong>, <strong>D Team</strong>, <strong>Rit</strong>, dan <strong>Divisi</strong> di atas (atau kosongkan untuk menampilkan semua data), lalu klik tombol <strong>Search</strong>.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex-1 min-h-0 border border-slate-300 rounded-md overflow-auto bg-white">
+              <table className="w-full text-xs border-collapse min-w-[1680px]">
+                <thead className="sticky top-0 z-10 border-b border-slate-300">
+                  <tr className="font-semibold">
+                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-24">
+                      Divisi
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
+                      No Rekap
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-36">
+                      No Faktur
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[160px]">
+                      Nama Toko
+                    </th>
+                    <th className="px-2.5 py-2.5 text-right bg-slate-100 text-slate-700 border-r border-slate-300 whitespace-nowrap w-28">
+                      Jumlah
+                    </th>
+                    {NUMERIC_COLUMNS.map((col) => (
+                      <th
+                        key={col.key}
+                        className="px-2.5 py-2.5 text-right bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28"
+                      >
+                        {col.label}
+                      </th>
+                    ))}
+                    <th className="px-2.5 py-2.5 text-right bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
+                      Saldo
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
+                      Kas
+                    </th>
+                    {/* Kolom 15: Ket Pending (Header Kuning) */}
+                    <th className="px-2.5 py-2.5 text-left bg-amber-200/85 text-amber-950 border-r border-amber-300/90 whitespace-nowrap w-48">
+                      Ket Pending
+                    </th>
+                    {isEditing && (
+                      <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 whitespace-nowrap w-14">
+                        Hapus
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+
+                <tbody className="divide-y divide-slate-200">
+                  {activeRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={isEditing ? 16 : 15}
+                        className="px-6 py-12 text-center text-slate-500"
+                      >
+                        <p className="text-sm font-medium text-slate-700 mb-1">
+                          Tidak ada data Setoran Pengantaran yang cocok dengan filter tersebut.
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          Pastikan transaksi sudah disimpan melalui menu <strong>Setoran Pengantaran</strong> atau ubah kriteria filter di atas.
+                        </p>
+                      </td>
+                    </tr>
+                  ) : (
+                    paginatedRows.map((row, idx) => {
+                      const saldo = computeSetoranSaldo(row);
+
+                      return (
+                        <tr
+                          key={row.deliveryId}
+                          className={`${
+                            isEditing
+                              ? 'bg-amber-50/15'
+                              : idx % 2 === 1
+                                ? 'bg-slate-50/50 hover:bg-blue-50/35'
+                                : 'bg-white hover:bg-blue-50/35'
+                          } transition-colors`}
+                        >
+                          {/* 1. Divisi */}
+                          <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap text-slate-800">
+                            {row.divisi}
+                          </td>
+
+                          {/* 2. No Rekap */}
+                          <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums text-slate-700">
+                            {row.noRekap}
+                          </td>
+
+                          {/* 3. No Faktur */}
+                          <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap">
+                            <div className="font-mono tabular-nums font-medium text-slate-900">
+                              {row.noFaktur}
+                            </div>
+                            <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                              Setor {formatDateDDMMYYYY(row.tglSetor)} · {row.pic}
+                            </div>
+                          </td>
+
+                          {/* 4. Nama Toko */}
+                          <td className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900">
+                            {row.namaToko}
+                          </td>
+
+                          {/* 5. Jumlah */}
+                          <td className="px-2.5 py-2 border-r border-slate-300 text-right whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
+                            {formatNominal(row.jumlah)}
+                          </td>
+
+                          {/* 6-12. Pending, Retur, Kredit, Tunai, Transfer, Cek, Aje */}
+                          {NUMERIC_COLUMNS.map((col) => {
+                            const canAutoFill = col.key === 'tunai' || col.key === 'kredit';
+                            const val = Number(row[col.key]) || 0;
+
+                            return (
+                              <td
+                                key={col.key}
+                                onDoubleClick={
+                                  canAutoFill && isEditing
+                                    ? () =>
+                                        handleAutoFillSaldo(
+                                          row.deliveryId,
+                                          col.key as 'tunai' | 'kredit'
+                                        )
+                                    : undefined
+                                }
+                                title={
+                                  canAutoFill && isEditing
+                                    ? 'Double-click untuk otomatis mengisi sisa Saldo'
+                                    : undefined
+                                }
+                                className="px-1.5 py-1.5 border-r border-slate-200 text-right font-mono tabular-nums"
+                              >
+                                {isEditing ? (
+                                  col.key === 'aje' ? (
+                                    <SignedNumberInput
+                                      value={val}
+                                      onChange={(nextNum) =>
+                                        handleNumericChange(
+                                          row.deliveryId,
+                                          'aje',
+                                          String(nextNum)
+                                        )
+                                      }
+                                      ariaLabel={`${col.label} untuk ${row.noFaktur}`}
+                                      className="w-full px-1.5 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 focus:border-blue-600"
+                                    />
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      value={val}
+                                      onChange={(e) =>
+                                        handleNumericChange(row.deliveryId, col.key, e.target.value)
+                                      }
+                                      onDoubleClick={
+                                        canAutoFill
+                                          ? (e) => {
+                                              e.stopPropagation();
+                                              handleAutoFillSaldo(
+                                                row.deliveryId,
+                                                col.key as 'tunai' | 'kredit'
+                                              );
+                                            }
+                                          : undefined
+                                      }
+                                      aria-label={`${col.label} untuk ${row.noFaktur}`}
+                                      className="w-full px-1.5 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 focus:border-blue-600"
+                                    />
+                                  )
+                                ) : (
+                                  <span
+                                    className={`px-1 ${
+                                      val < 0
+                                        ? 'text-red-700 font-medium'
+                                        : val > 0
+                                          ? 'text-slate-900 font-medium'
+                                          : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {formatNominal(val)}
+                                  </span>
+                                )}
+                              </td>
+                            );
+                          })}
+
+                          {/* 13. Saldo */}
+                          <td
+                            className={`px-2.5 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-bold ${
+                              saldo === 0 ? 'text-emerald-700' : 'text-red-700'
+                            }`}
+                          >
+                            {formatNominal(saldo)}
+                          </td>
+
+                          {/* 14. Kas */}
+                          <td className="px-2 py-1.5 border-r border-slate-200 whitespace-nowrap">
+                            {isEditing ? (
+                              <select
+                                value={row.kas}
+                                onChange={(e) =>
+                                  handleTextFieldChange(row.deliveryId, 'kas', e.target.value)
+                                }
+                                aria-label={`Kas untuk ${row.noFaktur}`}
+                                className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                              >
+                                <option value="">-- Kas --</option>
+                                {row.kas && !masterKas.includes(row.kas) && (
+                                  <option value={row.kas}>{row.kas}</option>
+                                )}
+                                {masterKas.map((kasOpt) => (
+                                  <option key={kasOpt} value={kasOpt}>
+                                    {kasOpt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="text-slate-800">{row.kas || '-'}</span>
+                            )}
+                          </td>
+
+                          {/* 15. Ket Pending (Header Kuning) */}
+                          <td
+                            className={`px-2 py-1.5 ${
+                              isEditing ? 'bg-amber-50/50 border-r border-slate-200' : ''
+                            }`}
+                          >
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                value={row.ketPending}
+                                onChange={(e) =>
+                                  handleTextFieldChange(
+                                    row.deliveryId,
+                                    'ketPending',
+                                    e.target.value
+                                  )
+                                }
+                                placeholder="Keterangan pending..."
+                                aria-label={`Ket Pending untuk ${row.noFaktur}`}
+                                className="w-full px-2 py-1 text-xs text-slate-900 bg-white border border-amber-300 rounded placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                              />
+                            ) : (
+                              <span className="text-slate-700">{row.ketPending || '-'}</span>
+                            )}
+                          </td>
+
+                          {/* Hapus (Mode Edit) */}
+                          {isEditing && (
+                            <td className="px-2 py-1.5 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteDraftRow(row.deliveryId)}
+                                aria-label={`Hapus setoran faktur ${row.noFaktur}`}
+                                title="Hapus baris"
+                                className="inline-flex items-center justify-center w-7 h-7 rounded text-slate-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+
+                {/* Baris Total Akumulasi Seluruh Hasil Filter */}
+                <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
+                  <tr>
+                    <td colSpan={4} className="px-2.5 py-2.5 text-right border-r border-slate-200">
+                      Total ({activeRows.length} Faktur)
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.jumlah)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.pending)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.retur)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.kredit)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.tunai)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.transfer)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.cek)}
+                    </td>
+                    <td className="px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                      {formatNominal(totals.aje)}
+                    </td>
+                    <td
+                      className={`px-2.5 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap ${
+                        totals.saldo === 0 ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {formatNominal(totals.saldo)}
+                    </td>
+                    <td colSpan={isEditing ? 3 : 2} className="px-2.5 py-2.5" />
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+
+            {/* Kontrol Pagination (default 10 data) */}
+            <TablePagination
+              totalItems={activeRows.length}
+              currentPage={currentPage}
+              pageSize={pageSize}
+              onPageChange={setCurrentPage}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
