@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   FileSpreadsheet,
+  Filter,
   Link2,
   Lock,
   Maximize2,
@@ -119,6 +120,8 @@ export function SetoranDetailPanel({
   const [localNotice, setLocalNotice] = useState<string | null>(null);
   const [showAddKanvasModal, setShowAddKanvasModal] = useState<boolean>(false);
   const [showImportKanvasModal, setShowImportKanvasModal] = useState<boolean>(false);
+  const [filterDivisi, setFilterDivisi] = useState<string>('');
+  const [filterSearch, setFilterSearch] = useState<string>('');
 
   // Reset right panel cleanly ONLY when a different muatan / PIC is clicked on the left
   useEffect(() => {
@@ -138,6 +141,8 @@ export function SetoranDetailPanel({
     setLocalNotice(null);
     setShowAddKanvasModal(false);
     setShowImportKanvasModal(false);
+    setFilterDivisi('');
+    setFilterSearch('');
     setMasterKas(loadMasterKas());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedMuatan.groupKey]);
@@ -405,6 +410,57 @@ export function SetoranDetailPanel({
 
   const activeRows = isEditing ? draftRows : rows;
 
+  const availableDivisiOptions = useMemo(() => {
+    const unique = new Set<string>();
+    activeRows.forEach((row) => {
+      const div = (row.divisi || '').trim();
+      if (div && div !== '-') {
+        unique.add(div);
+      }
+    });
+    return Array.from(unique).sort((a, b) => a.localeCompare(b, 'id-ID'));
+  }, [activeRows]);
+
+  useEffect(() => {
+    if (filterDivisi && !availableDivisiOptions.includes(filterDivisi)) {
+      setFilterDivisi('');
+    }
+  }, [filterDivisi, availableDivisiOptions]);
+
+  const isTableFiltered = filterDivisi !== '' || filterSearch.trim() !== '';
+
+  const visibleRows = useMemo(() => {
+    const normalizedQuery = filterSearch.trim().toLowerCase();
+    return activeRows.filter((row) => {
+      if (filterDivisi && (row.divisi || '').trim() !== filterDivisi) {
+        return false;
+      }
+      if (normalizedQuery) {
+        const namaToko = (row.namaToko || '').toLowerCase();
+        const noFaktur = (row.noFaktur || '').toLowerCase();
+        const noRekap = (row.noRekap || '').toLowerCase();
+        if (
+          !namaToko.includes(normalizedQuery) &&
+          !noFaktur.includes(normalizedQuery) &&
+          !noRekap.includes(normalizedQuery)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [activeRows, filterDivisi, filterSearch]);
+
+  const visibleDeliveryIdSet = useMemo(
+    () => new Set(visibleRows.map((r) => r.deliveryId)),
+    [visibleRows]
+  );
+
+  const handleResetTableFilters = () => {
+    setFilterDivisi('');
+    setFilterSearch('');
+  };
+
   const totals = useMemo(() => {
     const acc = {
       jumlah: 0,
@@ -417,7 +473,7 @@ export function SetoranDetailPanel({
       aje: 0,
       saldo: 0,
     };
-    activeRows.forEach((row) => {
+    visibleRows.forEach((row) => {
       acc.jumlah += Number(row.jumlah) || 0;
       acc.pending += Number(row.pending) || 0;
       acc.retur += Number(row.retur) || 0;
@@ -429,7 +485,7 @@ export function SetoranDetailPanel({
       acc.saldo += computeSetoranSaldo(row);
     });
     return acc;
-  }, [activeRows]);
+  }, [visibleRows]);
 
   const handleStartEdit = () => {
     if (!hasSearched || rows.length === 0) return;
@@ -637,12 +693,15 @@ export function SetoranDetailPanel({
   };
 
   const handleBulkSetAllTunai = () => {
-    if (!isEditing || draftRows.length === 0) return;
+    if (!isEditing || visibleRows.length === 0) return;
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
     const modifiedIds = new Set<string>();
 
     const updated = draftRows.map((row) => {
+      if (!visibleDeliveryIdSet.has(row.deliveryId)) {
+        return row;
+      }
       const meta = deliveryMetaById[row.deliveryId];
       if (isFakturMenyusulDelivery(meta) || isMergedDelivery(meta)) {
         return row;
@@ -672,29 +731,41 @@ export function SetoranDetailPanel({
     }
     setSmartTunaiIds(nextSmart);
     setDraftRows(updated);
+    const scopeLabel = isTableFiltered ? ' pada filter aktif' : '';
     triggerLocalNotice(
       filledCount > 0
-        ? `${filledCount} faktur otomatis diisi lunas Tunai (Saldo = 0). Edit kolom pengecualian jika ada Transfer/Kredit/Pending/Retur.`
-        : 'Seluruh faktur pada muatan ini sudah tidak memiliki sisa Saldo.'
+        ? `${filledCount} faktur${scopeLabel} otomatis diisi lunas Tunai (Saldo = 0). Edit kolom pengecualian jika ada Transfer/Kredit/Pending/Retur.`
+        : `Seluruh faktur${scopeLabel} sudah tidak memiliki sisa Saldo.`
     );
   };
 
   const handleBulkResetZero = () => {
-    if (!isEditing || draftRows.length === 0) return;
-    setSmartTunaiIds(new Set());
+    if (!isEditing || visibleRows.length === 0) return;
+    setSmartTunaiIds((prev) => {
+      const next = new Set(prev);
+      visibleDeliveryIdSet.forEach((id) => next.delete(id));
+      return next;
+    });
     setDraftRows((prev) =>
-      prev.map((row) => ({
-        ...row,
-        pending: 0,
-        retur: 0,
-        kredit: 0,
-        tunai: 0,
-        transfer: 0,
-        cek: 0,
-        aje: 0,
-      }))
+      prev.map((row) =>
+        visibleDeliveryIdSet.has(row.deliveryId)
+          ? {
+              ...row,
+              pending: 0,
+              retur: 0,
+              kredit: 0,
+              tunai: 0,
+              transfer: 0,
+              cek: 0,
+              aje: 0,
+            }
+          : row
+      )
     );
-    triggerLocalNotice(`Seluruh nominal pelunasan (${draftRows.length} faktur) direset ke 0.`);
+    const scopeLabel = isTableFiltered ? ' pada filter aktif' : '';
+    triggerLocalNotice(
+      `Nominal pelunasan (${visibleRows.length} faktur${scopeLabel}) direset ke 0.`
+    );
   };
 
   const handleTextFieldChange = (
@@ -709,25 +780,26 @@ export function SetoranDetailPanel({
   };
 
   const bulkKasValue = useMemo(() => {
-    if (!isEditing || draftRows.length === 0) return '';
-    const firstKas = (draftRows[0].kas || '').trim();
+    if (!isEditing || visibleRows.length === 0) return '';
+    const firstKas = (visibleRows[0].kas || '').trim();
     if (!firstKas) return '';
-    const allSame = draftRows.every((row) => (row.kas || '').trim() === firstKas);
+    const allSame = visibleRows.every((row) => (row.kas || '').trim() === firstKas);
     return allSame ? firstKas : '';
-  }, [isEditing, draftRows]);
+  }, [isEditing, visibleRows]);
 
   const handleBulkSetKas = (selectedKas: string) => {
-    if (!isEditing || !selectedKas) return;
-    const hasEmptyKasRows = draftRows.some((row) => !(row.kas || '').trim());
+    if (!isEditing || !selectedKas || visibleRows.length === 0) return;
+    const hasEmptyKasRows = visibleRows.some((row) => !(row.kas || '').trim());
     const hasPreservedSavedKas =
       selectedMuatan.isKanvas &&
       hasEmptyKasRows &&
-      draftRows.some((row) => savedRowIds.has(row.deliveryId) && (row.kas || '').trim() !== '');
+      visibleRows.some((row) => savedRowIds.has(row.deliveryId) && (row.kas || '').trim() !== '');
 
     if (hasPreservedSavedKas) {
       let filledCount = 0;
       setDraftRows((prev) =>
         prev.map((row) => {
+          if (!visibleDeliveryIdSet.has(row.deliveryId)) return row;
           if (savedRowIds.has(row.deliveryId) && (row.kas || '').trim() !== '') {
             return row;
           }
@@ -741,22 +813,33 @@ export function SetoranDetailPanel({
       return;
     }
 
-    setResetDeliveryIds(new Set());
-    setDraftRows((prev) => prev.map((row) => ({ ...row, kas: selectedKas })));
-    triggerLocalNotice(`Kas seluruh ${draftRows.length} faktur diisi menjadi "${selectedKas}".`);
+    setResetDeliveryIds((prev) => {
+      const next = new Set(prev);
+      visibleDeliveryIdSet.forEach((id) => next.delete(id));
+      return next;
+    });
+    setDraftRows((prev) =>
+      prev.map((row) =>
+        visibleDeliveryIdSet.has(row.deliveryId) ? { ...row, kas: selectedKas } : row
+      )
+    );
+    const scopeLabel = isTableFiltered ? ' pada filter aktif' : '';
+    triggerLocalNotice(
+      `Kas ${visibleRows.length} faktur${scopeLabel} diisi menjadi "${selectedKas}".`
+    );
   };
 
   const handleExportDetail = () => {
-    if (!hasSearched || activeRows.length === 0) return;
-    exportSetoranPengantaranToExcel(activeRows, {
+    if (!hasSearched || visibleRows.length === 0) return;
+    exportSetoranPengantaranToExcel(visibleRows, {
       tglSetor: tglSetor || getTodayISO(),
       tglMuat: selectedMuatan.tglMuat,
       pic: selectedMuatan.pic,
       dTeam: selectedMuatan.dTeam,
       rit: selectedMuatan.rit,
-      divisi: selectedMuatan.divisi,
+      divisi: filterDivisi || selectedMuatan.divisi,
     });
-    triggerLocalNotice(`${activeRows.length} rincian faktur diexport ke Excel.`);
+    triggerLocalNotice(`${visibleRows.length} rincian faktur diexport ke Excel.`);
   };
 
   return (
@@ -927,6 +1010,79 @@ export function SetoranDetailPanel({
               </>
             )}
 
+            {hasSearched && activeRows.length > 0 && (
+              <>
+                {/* 1. Dropdown Filter Divisi */}
+                <div className="relative inline-flex items-center">
+                  <Filter
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <select
+                    value={filterDivisi}
+                    onChange={(e) => setFilterDivisi(e.target.value)}
+                    aria-label="Filter Divisi pada tabel pelunasan"
+                    title="Saring berdasarkan Divisi"
+                    className={`pl-7 pr-6 py-1.5 text-xs font-medium rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer ${
+                      filterDivisi
+                        ? 'bg-blue-50 border-blue-400 text-blue-900 font-semibold'
+                        : 'bg-white border-slate-300 text-slate-700 hover:border-slate-400'
+                    }`}
+                  >
+                    <option value="">Semua Divisi</option>
+                    {availableDivisiOptions.map((divOpt) => (
+                      <option key={divOpt} value={divOpt}>
+                        {divOpt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* 2. Kotak Pencarian Nama Toko / No Faktur / No Rekap */}
+                <div className="relative inline-flex items-center">
+                  <Search
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={filterSearch}
+                    onChange={(e) => setFilterSearch(e.target.value)}
+                    placeholder="Cari Nama Toko / No Faktur..."
+                    aria-label="Cari Nama Toko, No Faktur, atau No Rekap"
+                    className={`w-48 sm:w-56 pl-7 pr-7 py-1.5 text-xs rounded-md border placeholder:text-slate-400 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-600 ${
+                      filterSearch.trim()
+                        ? 'bg-blue-50/70 border-blue-400 text-slate-900 font-medium'
+                        : 'bg-white border-slate-300 text-slate-800 hover:border-slate-400'
+                    }`}
+                  />
+                  {filterSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterSearch('')}
+                      aria-label="Hapus teks pencarian"
+                      title="Hapus pencarian"
+                      className="absolute right-1.5 inline-flex items-center justify-center w-5 h-5 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* 3. Tombol Reset Filter (muncul otomatis saat ada filter aktif) */}
+                {isTableFiltered && (
+                  <button
+                    type="button"
+                    onClick={handleResetTableFilters}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset Filter
+                  </button>
+                )}
+              </>
+            )}
+
             {hasSearched && (
               <span className="text-xs text-slate-500">
                 {isEditing ? (
@@ -950,8 +1106,12 @@ export function SetoranDetailPanel({
                 <button
                   type="button"
                   onClick={handleBulkSetAllTunai}
-                  disabled={draftRows.length === 0}
-                  title="Isi otomatis sisa Saldo ke kolom Tunai untuk seluruh faktur"
+                  disabled={visibleRows.length === 0}
+                  title={
+                    isTableFiltered
+                      ? 'Isi otomatis sisa Saldo ke kolom Tunai untuk faktur yang sedang tampil'
+                      : 'Isi otomatis sisa Saldo ke kolom Tunai untuk seluruh faktur'
+                  }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Zap className="w-3.5 h-3.5" />
@@ -960,8 +1120,12 @@ export function SetoranDetailPanel({
                 <button
                   type="button"
                   onClick={handleBulkResetZero}
-                  disabled={draftRows.length === 0}
-                  title="Kembalikan seluruh nominal pelunasan ke 0"
+                  disabled={visibleRows.length === 0}
+                  title={
+                    isTableFiltered
+                      ? 'Kembalikan nominal pelunasan faktur yang sedang tampil ke 0'
+                      : 'Kembalikan seluruh nominal pelunasan ke 0'
+                  }
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -978,7 +1142,7 @@ export function SetoranDetailPanel({
                     id="detail-bulk-kas"
                     value={bulkKasValue}
                     onChange={(e) => handleBulkSetKas(e.target.value)}
-                    aria-label="Set Semua Kas untuk seluruh faktur muatan ini"
+                    aria-label="Set Semua Kas untuk faktur yang ditampilkan"
                     className="px-2 py-0.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
                   >
                     <option value="">-- Pilih Kas --</option>
@@ -998,7 +1162,7 @@ export function SetoranDetailPanel({
             <button
               type="button"
               onClick={handleExportDetail}
-              disabled={!hasSearched || activeRows.length === 0}
+              disabled={!hasSearched || visibleRows.length === 0}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 disabled:border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -1137,8 +1301,32 @@ export function SetoranDetailPanel({
                         : 'Tidak ditemukan rincian faktur Delivery untuk kelompok muatan ini.'}
                     </td>
                   </tr>
+                ) : visibleRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={isEditing ? 17 : 16}
+                      className="px-6 py-10 text-center text-slate-500"
+                    >
+                      <div className="flex flex-col items-center gap-2">
+                        <span>
+                          Tidak ada faktur yang cocok dengan filter{' '}
+                          {filterDivisi ? `Divisi "${filterDivisi}"` : ''}
+                          {filterDivisi && filterSearch.trim() ? ' dan ' : ''}
+                          {filterSearch.trim() ? `pencarian "${filterSearch.trim()}"` : ''}.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleResetTableFilters}
+                          className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-300 rounded-md transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Reset Filter
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
                 ) : (
-                  activeRows.map((row, idx) => {
+                  visibleRows.map((row, idx) => {
                     const saldo = computeSetoranSaldo(row);
                     const meta = deliveryMetaById[row.deliveryId];
                     const isMenyusul = isFakturMenyusulDelivery(meta);
@@ -1462,7 +1650,16 @@ export function SetoranDetailPanel({
               <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
                 <tr>
                   <td colSpan={4} className="px-2.5 py-2.5 text-right border-r border-slate-200">
-                    Total ({activeRows.length} Faktur)
+                    {isTableFiltered ? (
+                      <span>
+                        Total{' '}
+                        <span className="font-semibold text-blue-800">
+                          (Menampilkan {visibleRows.length} dari {activeRows.length} faktur)
+                        </span>
+                      </span>
+                    ) : (
+                      <span>Total ({activeRows.length} Faktur)</span>
+                    )}
                   </td>
                   <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">
                     {formatNominal(totals.jumlah)}
