@@ -10,8 +10,12 @@ import {
   Search,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react';
+import {
+  BulkSetTargetDropdown,
+  BulkSettlementTarget,
+  PENAGIHAN_BULK_OPTIONS,
+} from '../../components/BulkSetTargetDropdown';
 import { SearchableCombobox } from '../../components/SearchableCombobox';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import {
@@ -34,7 +38,7 @@ import {
   SetoranPenagihanItem,
 } from '../../types/setoranPenagihan';
 import { exportSetoranPenagihanToExcel } from '../../utils/excelExports';
-import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { AddSetoranPenagihanDrawer } from './AddSetoranPenagihanDrawer';
 
 const YELLOW_SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }[] = [
@@ -384,8 +388,39 @@ export function SetoranPenagihanModule() {
     );
   };
 
-  const handleBulkSetAllTunai = () => {
+  const getBulkAllocationPreview = () => {
+    let eligibleCount = 0;
+    let totalSaldo = 0;
+
+    filteredItems.forEach((row) => {
+      const targetTotal = getPenagihanTagihanNominal(row);
+      const sisa = targetTotal - computePelunasanTotal(row);
+      if (sisa > 0) {
+        eligibleCount += 1;
+        totalSaldo += sisa;
+      }
+    });
+
+    const todayIso = getTodayISO();
+    const defaultKas = bulkKasValue || masterKas[0] || '';
+    return {
+      eligibleCount,
+      totalSaldo,
+      defaultKas,
+      defaultDateLabel: formatDateDDMMYYYY(todayIso),
+    };
+  };
+
+  const handleBulkAllocateTarget = (target: BulkSettlementTarget) => {
     if (!isEditing || filteredItems.length === 0) return;
+    if (target !== 'tunai' && target !== 'transfer' && target !== 'cek' && target !== 'aje') {
+      return;
+    }
+
+    const targetField: PenagihanSettlementField = target;
+    const isCashTarget = target === 'tunai' || target === 'transfer' || target === 'cek';
+    const fallbackDate = getTodayISO();
+    const defaultKas = bulkKasValue || masterKas[0] || '';
     const visibleIds = new Set(filteredItems.map((row) => row.id));
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
@@ -394,30 +429,51 @@ export function SetoranPenagihanModule() {
       if (!visibleIds.has(row.id)) return row;
       const targetTotal = getPenagihanTagihanNominal(row);
       const currentSaldo = targetTotal - computePelunasanTotal(row);
-      if (currentSaldo > 0) {
-        filledCount += 1;
-        nextSmart.add(row.id);
-        const nextTunai = Math.max(0, (Number(row.tunai) || 0) + currentSaldo);
-        const nextRow = { ...row, tunai: nextTunai };
-        const jumlahDisetor = computePelunasanTotal(nextRow);
-        return {
-          ...nextRow,
-          jumlahDisetor,
-          saldoAkhir: targetTotal - jumlahDisetor,
-        };
+      if (currentSaldo <= 0) {
+        if (target === 'tunai' && (Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
+          nextSmart.add(row.id);
+        }
+        return row;
       }
-      if ((Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
+
+      filledCount += 1;
+      if (target === 'tunai') {
         nextSmart.add(row.id);
       }
-      return row;
+
+      const nextTargetVal =
+        targetField === 'aje'
+          ? (Number(row.aje) || 0) + currentSaldo
+          : Math.max(0, (Number(row[targetField]) || 0) + currentSaldo);
+
+      const nextRow: SetoranPenagihanItem = {
+        ...row,
+        [targetField]: nextTargetVal,
+      };
+
+      if (isCashTarget) {
+        nextRow.tglSetor = row.tglSetor?.trim() || fallbackDate;
+        nextRow.kas = row.kas?.trim() || defaultKas;
+      }
+
+      const jumlahDisetor = computePelunasanTotal(nextRow);
+      return {
+        ...nextRow,
+        jumlahDisetor,
+        saldoAkhir: targetTotal - jumlahDisetor,
+      };
     });
 
     setSmartTunaiIds(nextSmart);
     setDraftItems(updated);
+
+    const optLabel =
+      PENAGIHAN_BULK_OPTIONS.find((o) => o.key === target)?.shortLabel ?? target;
+    const scopeLabel = hasActiveFilter ? ' pada filter aktif' : '';
     triggerNotice(
       filledCount > 0
-        ? `${filledCount} faktur penagihan otomatis diisi lunas Tunai (Sisa Saldo = 0).`
-        : 'Seluruh faktur penagihan yang tampil sudah lunas (Sisa Saldo = 0).'
+        ? `Draft diperbarui: ${filledCount} faktur penagihan${scopeLabel} dialokasikan ke ${optLabel} (Saldo = 0). Klik Save untuk menyimpan permanen.`
+        : `Seluruh faktur penagihan${scopeLabel} sudah tidak memiliki sisa Saldo.`
     );
   };
 
@@ -680,16 +736,6 @@ export function SetoranPenagihanModule() {
               <>
                 <button
                   type="button"
-                  onClick={handleBulkSetAllTunai}
-                  disabled={filteredItems.length === 0}
-                  title="Isi otomatis kolom Tunai = Sisa Tagihan untuk seluruh faktur yang tampil"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  Set Semua Tunai
-                </button>
-                <button
-                  type="button"
                   onClick={handleBulkResetZero}
                   disabled={filteredItems.length === 0}
                   title="Kembalikan seluruh nominal pelunasan yang tampil ke 0"
@@ -720,6 +766,14 @@ export function SetoranPenagihanModule() {
                     ))}
                   </select>
                 </div>
+                <BulkSetTargetDropdown
+                  options={PENAGIHAN_BULK_OPTIONS}
+                  isFiltered={hasActiveFilter}
+                  disabled={filteredItems.length === 0}
+                  getPreview={getBulkAllocationPreview}
+                  onEmptyNotice={triggerNotice}
+                  onConfirmApply={handleBulkAllocateTarget}
+                />
                 <button
                   type="button"
                   onClick={handleCancelEdit}

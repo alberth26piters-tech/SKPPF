@@ -15,8 +15,12 @@ import {
   Trash2,
   Upload,
   X,
-  Zap,
 } from 'lucide-react';
+import {
+  BulkSetTargetDropdown,
+  BulkSettlementTarget,
+  PENGANTARAN_BULK_OPTIONS,
+} from '../../components/BulkSetTargetDropdown';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterKas } from '../../data/masterDataStorage';
@@ -505,24 +509,35 @@ export function SetoranDetailPanel({
 
   const handleSaveEdit = () => {
     const fallbackDate = tglSetor || getTodayISO();
-    const sanitized: SetoranPengantaranItem[] = draftRows.map((row) => ({
-      ...row,
-      // Strictly preserve each row's individual Tgl Setor (so Day-1 saved rows never get overwritten by Day-2 date)
-      tglSetor: row.tglSetor?.trim() || fallbackDate,
-      tglMuat: row.tglMuat || selectedMuatan.tglMuat,
-      pic: row.pic || selectedMuatan.pic,
-      dTeam: row.dTeam || selectedMuatan.dTeam,
-      rit: row.rit || selectedMuatan.rit,
-      pending: Math.max(0, Math.round(Number(row.pending) || 0)),
-      retur: Math.max(0, Math.round(Number(row.retur) || 0)),
-      kredit: Math.max(0, Math.round(Number(row.kredit) || 0)),
-      tunai: Math.max(0, Math.round(Number(row.tunai) || 0)),
-      transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
-      cek: Math.max(0, Math.round(Number(row.cek) || 0)),
-      aje: Math.round(Number(row.aje) || 0),
-      kas: row.kas.trim(),
-      ketPending: row.ketPending.trim(),
-    }));
+    const sanitized: SetoranPengantaranItem[] = draftRows.map((row) => {
+      const pending = Math.max(0, Math.round(Number(row.pending) || 0));
+      const retur = Math.max(0, Math.round(Number(row.retur) || 0));
+      const kredit = Math.max(0, Math.round(Number(row.kredit) || 0));
+      const tunai = Math.max(0, Math.round(Number(row.tunai) || 0));
+      const transfer = Math.max(0, Math.round(Number(row.transfer) || 0));
+      const cek = Math.max(0, Math.round(Number(row.cek) || 0));
+      const aje = Math.round(Number(row.aje) || 0);
+      const hasCashDeposit = tunai > 0 || transfer > 0 || cek > 0;
+
+      return {
+        ...row,
+        // Preserve individual Tgl Setor; keep empty (-) for non-cash Kredit/Pending rows if intentionally blank
+        tglSetor: row.tglSetor?.trim() || (hasCashDeposit ? fallbackDate : ''),
+        tglMuat: row.tglMuat || selectedMuatan.tglMuat,
+        pic: row.pic || selectedMuatan.pic,
+        dTeam: row.dTeam || selectedMuatan.dTeam,
+        rit: row.rit || selectedMuatan.rit,
+        pending,
+        retur,
+        kredit,
+        tunai,
+        transfer,
+        cek,
+        aje,
+        kas: row.kas.trim(),
+        ketPending: row.ketPending.trim(),
+      };
+    });
 
     // Persist rows that have any settlement activity OR were already saved (and not explicitly reset to 0).
     // Completely empty unsaved rows (e.g. future Kanvas invoices not settled yet) stay unpersisted until filled.
@@ -692,8 +707,38 @@ export function SetoranDetailPanel({
     );
   };
 
-  const handleBulkSetAllTunai = () => {
+  const getBulkAllocationPreview = () => {
+    let eligibleCount = 0;
+    let totalSaldo = 0;
+
+    visibleRows.forEach((row) => {
+      const meta = deliveryMetaById[row.deliveryId];
+      if (isFakturMenyusulDelivery(meta) || isMergedDelivery(meta)) return;
+      const sisa = computeSetoranSaldo(row);
+      if (sisa > 0) {
+        eligibleCount += 1;
+        totalSaldo += sisa;
+      }
+    });
+
+    const resolvedDate = tglSetor || getTodayISO();
+    const defaultKas = bulkKasValue || masterKas[0] || '';
+    return {
+      eligibleCount,
+      totalSaldo,
+      defaultKas,
+      defaultDateLabel: formatDateDDMMYYYY(resolvedDate),
+    };
+  };
+
+  const handleBulkAllocateTarget = (target: BulkSettlementTarget) => {
     if (!isEditing || visibleRows.length === 0) return;
+    const targetField = target as SetoranNumericField;
+    const isCashTarget = target === 'tunai' || target === 'transfer' || target === 'cek';
+    const isDeferredTarget = target === 'kredit' || target === 'pending';
+    const fallbackDate = tglSetor || getTodayISO();
+    const defaultKas = bulkKasValue || masterKas[0] || '';
+
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
     const modifiedIds = new Set<string>();
@@ -707,19 +752,39 @@ export function SetoranDetailPanel({
         return row;
       }
       const currentSaldo = computeSetoranSaldo(row);
-      if (currentSaldo > 0) {
-        filledCount += 1;
-        nextSmart.add(row.deliveryId);
-        modifiedIds.add(row.deliveryId);
-        return {
-          ...row,
-          tunai: Math.max(0, (Number(row.tunai) || 0) + currentSaldo),
-        };
+      if (currentSaldo <= 0) {
+        if (target === 'tunai' && (Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
+          nextSmart.add(row.deliveryId);
+        }
+        return row;
       }
-      if ((Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
+
+      filledCount += 1;
+      modifiedIds.add(row.deliveryId);
+      if (target === 'tunai') {
         nextSmart.add(row.deliveryId);
       }
-      return row;
+
+      const nextRow: SetoranPengantaranItem = {
+        ...row,
+        [targetField]: Math.max(0, (Number(row[targetField]) || 0) + currentSaldo),
+      };
+
+      if (isCashTarget) {
+        nextRow.tglSetor = row.tglSetor?.trim() || fallbackDate;
+        nextRow.kas = row.kas?.trim() || defaultKas;
+      } else if (isDeferredTarget) {
+        const hasCashPayment =
+          (Number(row.tunai) || 0) > 0 ||
+          (Number(row.transfer) || 0) > 0 ||
+          (Number(row.cek) || 0) > 0;
+        if (!hasCashPayment) {
+          nextRow.tglSetor = '';
+          nextRow.kas = '';
+        }
+      }
+
+      return nextRow;
     });
 
     if (modifiedIds.size > 0) {
@@ -731,10 +796,13 @@ export function SetoranDetailPanel({
     }
     setSmartTunaiIds(nextSmart);
     setDraftRows(updated);
+
+    const optLabel =
+      PENGANTARAN_BULK_OPTIONS.find((o) => o.key === target)?.shortLabel ?? target;
     const scopeLabel = isTableFiltered ? ' pada filter aktif' : '';
     triggerLocalNotice(
       filledCount > 0
-        ? `${filledCount} faktur${scopeLabel} otomatis diisi lunas Tunai (Saldo = 0). Edit kolom pengecualian jika ada Transfer/Kredit/Pending/Retur.`
+        ? `Draft diperbarui: ${filledCount} faktur${scopeLabel} dialokasikan ke ${optLabel} (Saldo = 0). Klik Save untuk menyimpan permanen.`
         : `Seluruh faktur${scopeLabel} sudah tidak memiliki sisa Saldo.`
     );
   };
@@ -1105,20 +1173,6 @@ export function SetoranDetailPanel({
               <>
                 <button
                   type="button"
-                  onClick={handleBulkSetAllTunai}
-                  disabled={visibleRows.length === 0}
-                  title={
-                    isTableFiltered
-                      ? 'Isi otomatis sisa Saldo ke kolom Tunai untuk faktur yang sedang tampil'
-                      : 'Isi otomatis sisa Saldo ke kolom Tunai untuk seluruh faktur'
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  Set Semua Tunai
-                </button>
-                <button
-                  type="button"
                   onClick={handleBulkResetZero}
                   disabled={visibleRows.length === 0}
                   title={
@@ -1171,6 +1225,14 @@ export function SetoranDetailPanel({
 
             {isEditing ? (
               <>
+                <BulkSetTargetDropdown
+                  options={PENGANTARAN_BULK_OPTIONS}
+                  isFiltered={isTableFiltered}
+                  disabled={visibleRows.length === 0}
+                  getPreview={getBulkAllocationPreview}
+                  onEmptyNotice={triggerLocalNotice}
+                  onConfirmApply={handleBulkAllocateTarget}
+                />
                 <button
                   type="button"
                   onClick={handleCancelEdit}
