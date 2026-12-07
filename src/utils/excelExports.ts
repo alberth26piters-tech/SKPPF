@@ -14,10 +14,103 @@ import {
   getPenagihanTagihanNominal,
   SetoranPenagihanItem,
 } from '../types/setoranPenagihan';
-import { formatDateDDMMYYYY, getTodayISO } from './format';
+import { TandaTerimaItem } from '../types/tandaTerima';
+import { formatDateDDMMYYYY, formatNominal, getTodayISO, toCleanNumber } from './format';
 import { LaporanLKRow } from './laporanLK';
 import { LaporanSetoranKasResult } from './laporanSetoranKas';
 import { SetoranMuatanSummary } from './setoranMuatan';
+
+export interface ReturFullExportRow {
+  tglRetur: string;
+  divisi: string;
+  noRekap: string;
+  noFaktur: string;
+  namaToko: string;
+  area: string;
+  jumlah: number;
+  keterangan: string;
+}
+
+/**
+ * Standard SheetJS worksheet post-processor:
+ * 1. Ensures every numeric cell is stored as pure numeric type (`t: 'n'`, `typeof v === 'number'`)
+ *    normalized via `toCleanNumber(val)`.
+ * 2. Applies standard XML/Excel number format `z: '#,##0'` (or `'#,##0.00'` for decimal values)
+ *    so Excel automatically renders thousand/decimal separators matching the user's regional
+ *    Excel settings (Indonesian dot `1.250.000` or US comma `1,250,000`) and supports `SUM()`.
+ * 3. Automatically expands column widths (`!cols`) based on formatted number length so large
+ *    nominal totals never collapse into `###`.
+ */
+export function applyExcelNumberFormatAndCols(
+  ws: XLSX.WorkSheet,
+  baseCols?: XLSX.ColInfo[]
+): XLSX.WorkSheet {
+  const ref = ws['!ref'];
+  if (!ref) {
+    if (baseCols) ws['!cols'] = baseCols;
+    return ws;
+  }
+
+  const range = XLSX.utils.decode_range(ref);
+  const colCount = range.e.c + 1;
+  const colWidths: number[] = Array.from({ length: colCount }, (_, idx) => {
+    const base = baseCols?.[idx]?.wch;
+    return typeof base === 'number' && base > 0 ? base : 12;
+  });
+
+  // Detect table header row (first row with >= 2 populated cells) so banner title rows in col A
+  // don't artificially stretch column A.
+  let tableHeaderRow = 0;
+  for (let r = range.s.r; r <= range.e.r; r += 1) {
+    let populatedCols = 0;
+    for (let c = range.s.c; c <= range.e.c; c += 1) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      if (cell && cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== '') {
+        populatedCols += 1;
+      }
+    }
+    if (populatedCols >= 2) {
+      tableHeaderRow = r;
+      break;
+    }
+  }
+
+  for (let r = range.s.r; r <= range.e.r; r += 1) {
+    for (let c = range.s.c; c <= range.e.c; c += 1) {
+      const addr = XLSX.utils.encode_cell({ r, c });
+      const cell = ws[addr];
+      if (!cell || cell.v === undefined || cell.v === null) continue;
+
+      if (cell.t === 'n' || typeof cell.v === 'number') {
+        const cleanVal = toCleanNumber(cell.v);
+        const hasFraction = Math.abs(cleanVal % 1) > 1e-6;
+        cell.t = 'n';
+        cell.v = cleanVal;
+        cell.z = hasFraction ? '#,##0.00' : '#,##0';
+        delete cell.w;
+
+        const formattedText = hasFraction
+          ? `${formatNominal(Math.trunc(cleanVal))},00`
+          : formatNominal(cleanVal);
+        // Add generous padding so bold total cells never render as ### in Excel
+        const requiredWidth = Math.max(14, formattedText.length + 5);
+        if (requiredWidth > colWidths[c]) {
+          colWidths[c] = requiredWidth;
+        }
+      } else if (r >= tableHeaderRow) {
+        const textLen = String(cell.v).trim().length;
+        if (r === tableHeaderRow) {
+          colWidths[c] = Math.max(colWidths[c], textLen + 4);
+        } else if (c > 0 && textLen + 3 > colWidths[c]) {
+          colWidths[c] = Math.min(48, textLen + 3);
+        }
+      }
+    }
+  }
+
+  ws['!cols'] = colWidths.map((wch) => ({ wch: Math.max(8, Math.min(wch, 60)) }));
+  return ws;
+}
 
 function getCompanyName(): string {
   try {
@@ -42,7 +135,7 @@ export function exportPenjualanToExcel(
   rows: PenjualanItem[],
   meta: { searchQuery: string; startDate: string; endDate: string }
 ): void {
-  const totalJumlah = rows.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0);
+  const totalJumlah = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
   const filterInfo = [
     `Periode: ${formatPeriodeLabel(meta.startDate, meta.endDate)}`,
     meta.searchQuery.trim() ? `Pencarian: ${meta.searchQuery.trim()}` : 'Pencarian: Semua',
@@ -62,13 +155,13 @@ export function exportPenjualanToExcel(
       r.noFaktur,
       r.namaToko,
       r.area,
-      Number(r.jumlah) || 0,
+      toCleanNumber(r.jumlah),
     ]),
-    ['', '', '', '', '', '', `Total (${rows.length} Faktur)`, totalJumlah],
+    ['', '', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah)],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 12 },
     { wch: 15 },
     { wch: 14 },
@@ -76,19 +169,164 @@ export function exportPenjualanToExcel(
     { wch: 18 },
     { wch: 28 },
     { wch: 18 },
-    { wch: 16 },
-  ];
+    { wch: 18 },
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Penjualan');
   XLSX.writeFile(wb, `Export_Penjualan_${getTodayISO()}.xlsx`);
 }
 
+export function exportReturFullToExcel(
+  rows: ReturFullExportRow[],
+  meta: { searchQuery: string }
+): void {
+  const totalJumlah = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
+  const filterInfo = meta.searchQuery.trim()
+    ? `Pencarian: ${meta.searchQuery.trim()} | Total Faktur: ${rows.length}`
+    : `Pencarian: Semua | Total Faktur: ${rows.length}`;
+
+  const sheetData: (string | number)[][] = [
+    [getCompanyName()],
+    ['DATA RETUR FULL (SKPPF)'],
+    [filterInfo],
+    [],
+    [
+      'Tgl Retur',
+      'Divisi',
+      'No Rekap',
+      'No Faktur',
+      'Nama Toko',
+      'Area',
+      'Jumlah',
+      'Keterangan',
+    ],
+    ...rows.map((r) => [
+      r.tglRetur ? formatDateDDMMYYYY(r.tglRetur) : '-',
+      r.divisi,
+      r.noRekap,
+      r.noFaktur,
+      r.namaToko,
+      r.area || '-',
+      toCleanNumber(r.jumlah),
+      r.keterangan || '',
+    ]),
+    ['', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah), ''],
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet(sheetData);
+  applyExcelNumberFormatAndCols(ws, [
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 26 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 28 },
+  ]);
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Retur Full');
+  XLSX.writeFile(wb, `Export_Retur_Full_${getTodayISO()}.xlsx`);
+}
+
+export function exportTandaTerimaToExcel(
+  rows: TandaTerimaItem[],
+  meta: { searchQuery: string; startDate: string; endDate: string }
+): void {
+  const totals = rows.reduce(
+    (acc, r) => {
+      const jf = toCleanNumber(r.jumlahFaktur);
+      const jm = toCleanNumber(r.jumlahManual);
+      acc.jumlahFaktur += jf;
+      acc.jumlahManual += jm;
+      acc.selisih += jf - jm;
+      return acc;
+    },
+    { jumlahFaktur: 0, jumlahManual: 0, selisih: 0 }
+  );
+
+  const filterInfo = [
+    `Periode Tgl Tanda Terima: ${formatPeriodeLabel(meta.startDate, meta.endDate)}`,
+    meta.searchQuery.trim() ? `Pencarian: ${meta.searchQuery.trim()}` : 'Pencarian: Semua',
+  ].join(' | ');
+
+  const sheetData: (string | number)[][] = [
+    [getCompanyName()],
+    ['DATA TANDA TERIMA / NOTA MANUAL (SKPPF)'],
+    [filterInfo],
+    [],
+    [
+      'Divisi',
+      'Tgl Tanda Terima',
+      'No Tanda Terima',
+      'No Rekap',
+      'No Faktur',
+      'Nama Toko',
+      'Area',
+      'Jumlah Faktur',
+      'Jumlah Manual',
+      'Selisih',
+      'Keterangan',
+    ],
+    ...rows.map((r) => {
+      const jf = toCleanNumber(r.jumlahFaktur);
+      const jm = toCleanNumber(r.jumlahManual);
+      return [
+        r.divisi,
+        r.tglTandaTerima ? formatDateDDMMYYYY(r.tglTandaTerima) : '-',
+        r.noTandaTerima,
+        r.noRekap,
+        r.noFaktur,
+        r.namaToko,
+        r.area || '-',
+        jf,
+        jm,
+        jf - jm,
+        r.keterangan || '',
+      ];
+    }),
+    [
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `Total (${rows.length} Faktur)`,
+      toCleanNumber(totals.jumlahFaktur),
+      toCleanNumber(totals.jumlahManual),
+      toCleanNumber(totals.selisih),
+      '',
+    ],
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet(sheetData);
+  applyExcelNumberFormatAndCols(ws, [
+    { wch: 14 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 26 },
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 18 },
+    { wch: 16 },
+    { wch: 28 },
+  ]);
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Tanda Terima');
+  XLSX.writeFile(wb, `Export_Tanda_Terima_${getTodayISO()}.xlsx`);
+}
+
 export function exportDeliveryToExcel(
   rows: DeliveryItem[],
   meta: { searchQuery: string; startDate: string; endDate: string; ritFilter: string }
 ): void {
-  const totalJumlah = rows.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0);
+  const totalJumlah = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
   const filterInfo = [
     `Periode Tgl Muat: ${formatPeriodeLabel(meta.startDate, meta.endDate)}`,
     `Rit: ${meta.ritFilter || 'Semua Rit'}`,
@@ -123,14 +361,14 @@ export function exportDeliveryToExcel(
       r.noFaktur,
       r.namaToko,
       r.area,
-      Number(r.jumlah) || 0,
+      toCleanNumber(r.jumlah),
       r.keterangan || '',
     ]),
-    ['', '', '', '', '', '', '', '', `Total (${rows.length} Faktur)`, totalJumlah, ''],
+    ['', '', '', '', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah), ''],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 13 },
     { wch: 10 },
     { wch: 13 },
@@ -140,9 +378,9 @@ export function exportDeliveryToExcel(
     { wch: 18 },
     { wch: 26 },
     { wch: 16 },
-    { wch: 16 },
+    { wch: 18 },
     { wch: 24 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Delivery');
@@ -162,15 +400,15 @@ export function exportSetoranPengantaranToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
-      acc.jumlah += Number(r.jumlah) || 0;
-      acc.pending += Number(r.pending) || 0;
-      acc.retur += Number(r.retur) || 0;
-      acc.kredit += Number(r.kredit) || 0;
-      acc.tunai += Number(r.tunai) || 0;
-      acc.transfer += Number(r.transfer) || 0;
-      acc.cek += Number(r.cek) || 0;
-      acc.aje += Number(r.aje) || 0;
-      acc.saldo += computeSetoranSaldo(r);
+      acc.jumlah += toCleanNumber(r.jumlah);
+      acc.pending += toCleanNumber(r.pending);
+      acc.retur += toCleanNumber(r.retur);
+      acc.kredit += toCleanNumber(r.kredit);
+      acc.tunai += toCleanNumber(r.tunai);
+      acc.transfer += toCleanNumber(r.transfer);
+      acc.cek += toCleanNumber(r.cek);
+      acc.aje += toCleanNumber(r.aje);
+      acc.saldo += toCleanNumber(computeSetoranSaldo(r));
       return acc;
     },
     {
@@ -217,15 +455,15 @@ export function exportSetoranPengantaranToExcel(
       r.noRekap,
       r.noFaktur,
       r.namaToko,
-      Number(r.jumlah) || 0,
-      Number(r.pending) || 0,
-      Number(r.retur) || 0,
-      Number(r.kredit) || 0,
-      Number(r.tunai) || 0,
-      Number(r.transfer) || 0,
-      Number(r.cek) || 0,
-      Number(r.aje) || 0,
-      computeSetoranSaldo(r),
+      toCleanNumber(r.jumlah),
+      toCleanNumber(r.pending),
+      toCleanNumber(r.retur),
+      toCleanNumber(r.kredit),
+      toCleanNumber(r.tunai),
+      toCleanNumber(r.transfer),
+      toCleanNumber(r.cek),
+      toCleanNumber(r.aje),
+      toCleanNumber(computeSetoranSaldo(r)),
       r.kas || '',
       r.ketPending || '',
     ]),
@@ -234,38 +472,38 @@ export function exportSetoranPengantaranToExcel(
       '',
       '',
       `Total (${rows.length} Faktur)`,
-      totals.jumlah,
-      totals.pending,
-      totals.retur,
-      totals.kredit,
-      totals.tunai,
-      totals.transfer,
-      totals.cek,
-      totals.aje,
-      totals.saldo,
+      toCleanNumber(totals.jumlah),
+      toCleanNumber(totals.pending),
+      toCleanNumber(totals.retur),
+      toCleanNumber(totals.kredit),
+      toCleanNumber(totals.tunai),
+      toCleanNumber(totals.transfer),
+      toCleanNumber(totals.cek),
+      toCleanNumber(totals.aje),
+      toCleanNumber(totals.saldo),
       '',
       '',
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
     { wch: 16 },
     { wch: 18 },
     { wch: 26 },
+    { wch: 16 },
     { wch: 15 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
     { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 16 },
     { wch: 12 },
     { wch: 24 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Setoran Pengantaran');
@@ -278,15 +516,15 @@ export function exportSetoranPenagihanToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
-      const jumlahTagihan = getPenagihanTagihanNominal(r);
-      const disetor = computePelunasanTotal(r);
+      const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
+      const disetor = toCleanNumber(computePelunasanTotal(r));
       const saldo = jumlahTagihan - disetor;
       acc.jumlahTagihan += jumlahTagihan;
-      acc.retur += Number(r.retur) || 0;
-      acc.tunai += Number(r.tunai) || 0;
-      acc.transfer += Number(r.transfer) || 0;
-      acc.cek += Number(r.cek) || 0;
-      acc.aje += Number(r.aje) || 0;
+      acc.retur += toCleanNumber(r.retur);
+      acc.tunai += toCleanNumber(r.tunai);
+      acc.transfer += toCleanNumber(r.transfer);
+      acc.cek += toCleanNumber(r.cek);
+      acc.aje += toCleanNumber(r.aje);
       acc.saldo += saldo;
       return acc;
     },
@@ -320,8 +558,8 @@ export function exportSetoranPenagihanToExcel(
       'Keterangan',
     ],
     ...rows.map((r) => {
-      const jumlahTagihan = getPenagihanTagihanNominal(r);
-      const disetor = computePelunasanTotal(r);
+      const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
+      const disetor = toCleanNumber(computePelunasanTotal(r));
       const saldo = jumlahTagihan - disetor;
       return [
         r.divisi,
@@ -330,11 +568,11 @@ export function exportSetoranPenagihanToExcel(
         r.noFaktur,
         r.namaToko,
         jumlahTagihan,
-        Number(r.retur) || 0,
-        Number(r.tunai) || 0,
-        Number(r.transfer) || 0,
-        Number(r.cek) || 0,
-        Number(r.aje) || 0,
+        toCleanNumber(r.retur),
+        toCleanNumber(r.tunai),
+        toCleanNumber(r.transfer),
+        toCleanNumber(r.cek),
+        toCleanNumber(r.aje),
         saldo,
         r.kas || '',
         r.keterangan || '',
@@ -346,35 +584,35 @@ export function exportSetoranPenagihanToExcel(
       '',
       '',
       `Total (${rows.length} Faktur)`,
-      totals.jumlahTagihan,
-      totals.retur,
-      totals.tunai,
-      totals.transfer,
-      totals.cek,
-      totals.aje,
-      totals.saldo,
+      toCleanNumber(totals.jumlahTagihan),
+      toCleanNumber(totals.retur),
+      toCleanNumber(totals.tunai),
+      toCleanNumber(totals.transfer),
+      toCleanNumber(totals.cek),
+      toCleanNumber(totals.aje),
+      toCleanNumber(totals.saldo),
       '',
       '',
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
     { wch: 14 },
     { wch: 18 },
     { wch: 18 },
     { wch: 26 },
+    { wch: 17 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
     { wch: 16 },
     { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
     { wch: 24 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Setoran Penagihan');
@@ -396,15 +634,15 @@ export function exportLaporanSetoranPengantaranToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
-      acc.jumlah += Number(r.jumlah) || 0;
-      acc.pending += Number(r.pending) || 0;
-      acc.retur += Number(r.retur) || 0;
-      acc.kredit += Number(r.kredit) || 0;
-      acc.tunai += Number(r.tunai) || 0;
-      acc.transfer += Number(r.transfer) || 0;
-      acc.cek += Number(r.cek) || 0;
-      acc.aje += Number(r.aje) || 0;
-      acc.saldo += computeSetoranSaldo(r);
+      acc.jumlah += toCleanNumber(r.jumlah);
+      acc.pending += toCleanNumber(r.pending);
+      acc.retur += toCleanNumber(r.retur);
+      acc.kredit += toCleanNumber(r.kredit);
+      acc.tunai += toCleanNumber(r.tunai);
+      acc.transfer += toCleanNumber(r.transfer);
+      acc.cek += toCleanNumber(r.cek);
+      acc.aje += toCleanNumber(r.aje);
+      acc.saldo += toCleanNumber(computeSetoranSaldo(r));
       return acc;
     },
     {
@@ -451,15 +689,15 @@ export function exportLaporanSetoranPengantaranToExcel(
       r.noRekap,
       r.noFaktur,
       r.namaToko,
-      Number(r.jumlah) || 0,
-      Number(r.pending) || 0,
-      Number(r.retur) || 0,
-      Number(r.kredit) || 0,
-      Number(r.tunai) || 0,
-      Number(r.transfer) || 0,
-      Number(r.cek) || 0,
-      Number(r.aje) || 0,
-      computeSetoranSaldo(r),
+      toCleanNumber(r.jumlah),
+      toCleanNumber(r.pending),
+      toCleanNumber(r.retur),
+      toCleanNumber(r.kredit),
+      toCleanNumber(r.tunai),
+      toCleanNumber(r.transfer),
+      toCleanNumber(r.cek),
+      toCleanNumber(r.aje),
+      toCleanNumber(computeSetoranSaldo(r)),
       r.kas || '',
       r.ketPending || '',
     ]),
@@ -468,38 +706,38 @@ export function exportLaporanSetoranPengantaranToExcel(
       '',
       '',
       `Total (${rows.length} Faktur)`,
-      totals.jumlah,
-      totals.pending,
-      totals.retur,
-      totals.kredit,
-      totals.tunai,
-      totals.transfer,
-      totals.cek,
-      totals.aje,
-      totals.saldo,
+      toCleanNumber(totals.jumlah),
+      toCleanNumber(totals.pending),
+      toCleanNumber(totals.retur),
+      toCleanNumber(totals.kredit),
+      toCleanNumber(totals.tunai),
+      toCleanNumber(totals.transfer),
+      toCleanNumber(totals.cek),
+      toCleanNumber(totals.aje),
+      toCleanNumber(totals.saldo),
       '',
       '',
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
     { wch: 16 },
     { wch: 18 },
     { wch: 26 },
+    { wch: 16 },
     { wch: 15 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
     { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 16 },
     { wch: 12 },
     { wch: 26 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Lap Setoran Pengantaran');
@@ -518,15 +756,15 @@ export function exportLaporanSetoranPenagihanToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
-      const jumlahTagihan = Number(r.sisaSebelumSetor) || 0;
-      const disetor = computePelunasanTotal(r);
+      const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
+      const disetor = toCleanNumber(computePelunasanTotal(r));
       const saldo = jumlahTagihan - disetor;
       acc.jumlahTagihan += jumlahTagihan;
-      acc.retur += Number(r.retur) || 0;
-      acc.tunai += Number(r.tunai) || 0;
-      acc.transfer += Number(r.transfer) || 0;
-      acc.cek += Number(r.cek) || 0;
-      acc.aje += Number(r.aje) || 0;
+      acc.retur += toCleanNumber(r.retur);
+      acc.tunai += toCleanNumber(r.tunai);
+      acc.transfer += toCleanNumber(r.transfer);
+      acc.cek += toCleanNumber(r.cek);
+      acc.aje += toCleanNumber(r.aje);
       acc.saldo += saldo;
       return acc;
     },
@@ -561,8 +799,8 @@ export function exportLaporanSetoranPenagihanToExcel(
       'Kas',
     ],
     ...rows.map((r) => {
-      const jumlahTagihan = Number(r.sisaSebelumSetor) || 0;
-      const disetor = computePelunasanTotal(r);
+      const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
+      const disetor = toCleanNumber(computePelunasanTotal(r));
       const saldo = jumlahTagihan - disetor;
       return [
         formatDateDDMMYYYY(r.tglSetor),
@@ -571,11 +809,11 @@ export function exportLaporanSetoranPenagihanToExcel(
         r.noFaktur,
         r.namaToko,
         jumlahTagihan,
-        Number(r.retur) || 0,
-        Number(r.tunai) || 0,
-        Number(r.transfer) || 0,
-        Number(r.cek) || 0,
-        Number(r.aje) || 0,
+        toCleanNumber(r.retur),
+        toCleanNumber(r.tunai),
+        toCleanNumber(r.transfer),
+        toCleanNumber(r.cek),
+        toCleanNumber(r.aje),
         saldo,
         r.kas || '',
       ];
@@ -586,33 +824,33 @@ export function exportLaporanSetoranPenagihanToExcel(
       '',
       '',
       `Total (${rows.length} Faktur)`,
-      totals.jumlahTagihan,
-      totals.retur,
-      totals.tunai,
-      totals.transfer,
-      totals.cek,
-      totals.aje,
-      totals.saldo,
+      toCleanNumber(totals.jumlahTagihan),
+      toCleanNumber(totals.retur),
+      toCleanNumber(totals.tunai),
+      toCleanNumber(totals.transfer),
+      toCleanNumber(totals.cek),
+      toCleanNumber(totals.aje),
+      toCleanNumber(totals.saldo),
       '',
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 13 },
     { wch: 18 },
     { wch: 14 },
     { wch: 18 },
     { wch: 26 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
+    { wch: 17 },
     { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 16 },
     { wch: 12 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Lap Setoran Penagihan');
@@ -631,7 +869,7 @@ export function exportLaporanLKToExcel(
     status: string;
   }
 ): void {
-  const totalJumlah = rows.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0);
+  const totalJumlah = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
 
   const filterLine1 = [
     `Poso/MW: ${meta.posoMw || 'Semua Wilayah'}`,
@@ -674,14 +912,14 @@ export function exportLaporanLKToExcel(
       r.noFaktur,
       r.namaToko,
       r.area,
-      Number(r.jumlah) || 0,
+      toCleanNumber(r.jumlah),
       r.status,
     ]),
-    ['', '', '', '', '', '', '', '', `Total (${rows.length} Faktur)`, totalJumlah, ''],
+    ['', '', '', '', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah), ''],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 12 },
     { wch: 14 },
     { wch: 13 },
@@ -691,9 +929,9 @@ export function exportLaporanLKToExcel(
     { wch: 18 },
     { wch: 26 },
     { wch: 16 },
-    { wch: 16 },
+    { wch: 18 },
     { wch: 28 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Laporan LK');
@@ -719,44 +957,49 @@ export function exportLaporanSetoranKasToExcel(
     [
       'PENJ. TUNAI',
       '(+)',
-      `Setoran Pengantaran (Tunai + Transfer) — ${result.pengantaranRows.length} transaksi`,
-      result.penjTunai,
+      `Setoran Pengantaran (Tunai + Transfer) + Penerimaan Lainnya (Tunai + Transfer) — ${result.pengantaranRows.length + result.penerimaanLainnyaRows.length} transaksi`,
+      toCleanNumber(result.penjTunai),
     ],
     [
       'PIUTANG',
       '(+)',
-      `Setoran Penagihan (Tunai + Transfer)${result.penerimaanLainnyaTotal > 0 ? ' + Penerimaan Lainnya' : ''} — ${result.penagihanRows.length + result.penerimaanLainnyaRows.length} transaksi`,
-      result.piutang,
+      `Setoran Penagihan (Tunai + Transfer) — ${result.penagihanRows.length} transaksi`,
+      toCleanNumber(result.piutang),
     ],
     [
       'TRANSFER',
       '(-)',
-      'Total Transfer gabungan Setoran Pengantaran + Setoran Penagihan (masuk bank)',
-      result.transfer,
+      'Total Transfer gabungan Setoran Pengantaran + Setoran Penagihan + Penerimaan Lainnya',
+      toCleanNumber(result.transfer),
     ],
     [
       'PENGELUARAN',
       '(-)',
       `Total Pengeluaran kas — ${result.pengeluaranRows.length} transaksi`,
-      result.pengeluaran,
+      toCleanNumber(result.pengeluaran),
     ],
     [
       'CEK',
       '(+)',
       'Total Cek gabungan Setoran Pengantaran + Setoran Penagihan',
-      result.cek,
+      toCleanNumber(result.cek),
     ],
     [],
     [
       'Total',
       '(=)',
-      'PENJ. TUNAI + PIUTANG - TRANSFER - PENGELUARAN + CEK',
-      result.totalNetto,
+      '(PENJ. TUNAI + PIUTANG) - TRANSFER - PENGELUARAN + CEK',
+      toCleanNumber(result.totalNetto),
     ],
   ];
 
   const wsSummary = XLSX.utils.aoa_to_sheet(summarySheetData);
-  wsSummary['!cols'] = [{ wch: 18 }, { wch: 10 }, { wch: 56 }, { wch: 18 }];
+  applyExcelNumberFormatAndCols(wsSummary, [
+    { wch: 18 },
+    { wch: 10 },
+    { wch: 56 },
+    { wch: 20 },
+  ]);
   XLSX.utils.book_append_sheet(wb, wsSummary, 'Rekap Setoran Kas');
 
   // Sheet 2: Rincian Setoran Pengantaran
@@ -779,20 +1022,25 @@ export function exportLaporanSetoranKasToExcel(
       'Cek',
       'Tunai + Transfer',
     ],
-    ...result.pengantaranRows.map((r, idx) => [
-      idx + 1,
-      formatDateDDMMYYYY(r.tglSetor),
-      r.divisi,
-      r.pic,
-      r.noRekap,
-      r.noFaktur,
-      r.namaToko,
-      r.kas || '-',
-      Number(r.tunai) || 0,
-      Number(r.transfer) || 0,
-      Number(r.cek) || 0,
-      (Number(r.tunai) || 0) + (Number(r.transfer) || 0),
-    ]),
+    ...result.pengantaranRows.map((r, idx) => {
+      const tunai = toCleanNumber(r.tunai);
+      const transfer = toCleanNumber(r.transfer);
+      const cek = toCleanNumber(r.cek);
+      return [
+        idx + 1,
+        formatDateDDMMYYYY(r.tglSetor),
+        r.divisi,
+        r.pic,
+        r.noRekap,
+        r.noFaktur,
+        r.namaToko,
+        r.kas || '-',
+        tunai,
+        transfer,
+        cek,
+        tunai + transfer,
+      ];
+    }),
     [
       '',
       '',
@@ -802,14 +1050,14 @@ export function exportLaporanSetoranKasToExcel(
       '',
       `Total (${result.pengantaranRows.length} Transaksi)`,
       '',
-      result.pengantaranTunai,
-      result.pengantaranTransfer,
-      result.pengantaranCek,
-      result.penjTunai,
+      toCleanNumber(result.pengantaranTunai),
+      toCleanNumber(result.pengantaranTransfer),
+      toCleanNumber(result.pengantaranCek),
+      toCleanNumber(result.pengantaranTunai) + toCleanNumber(result.pengantaranTransfer),
     ],
   ];
   const wsPengantaran = XLSX.utils.aoa_to_sheet(pengantaranSheetData);
-  wsPengantaran['!cols'] = [
+  applyExcelNumberFormatAndCols(wsPengantaran, [
     { wch: 6 },
     { wch: 13 },
     { wch: 14 },
@@ -818,11 +1066,11 @@ export function exportLaporanSetoranKasToExcel(
     { wch: 18 },
     { wch: 26 },
     { wch: 10 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 16 },
     { wch: 18 },
-  ];
+  ]);
   XLSX.utils.book_append_sheet(wb, wsPengantaran, 'Rincian Pengantaran');
 
   // Sheet 3: Rincian Setoran Penagihan
@@ -844,19 +1092,24 @@ export function exportLaporanSetoranKasToExcel(
       'Cek',
       'Tunai + Transfer',
     ],
-    ...result.penagihanRows.map((r, idx) => [
-      idx + 1,
-      formatDateDDMMYYYY(r.tglSetor),
-      r.divisi,
-      r.pic,
-      r.noFaktur,
-      r.namaToko,
-      r.kas || '-',
-      Number(r.tunai) || 0,
-      Number(r.transfer) || 0,
-      Number(r.cek) || 0,
-      (Number(r.tunai) || 0) + (Number(r.transfer) || 0),
-    ]),
+    ...result.penagihanRows.map((r, idx) => {
+      const tunai = toCleanNumber(r.tunai);
+      const transfer = toCleanNumber(r.transfer);
+      const cek = toCleanNumber(r.cek);
+      return [
+        idx + 1,
+        formatDateDDMMYYYY(r.tglSetor),
+        r.divisi,
+        r.pic,
+        r.noFaktur,
+        r.namaToko,
+        r.kas || '-',
+        tunai,
+        transfer,
+        cek,
+        tunai + transfer,
+      ];
+    }),
     [
       '',
       '',
@@ -865,14 +1118,14 @@ export function exportLaporanSetoranKasToExcel(
       '',
       `Total (${result.penagihanRows.length} Transaksi)`,
       '',
-      result.penagihanTunai,
-      result.penagihanTransfer,
-      result.penagihanCek,
-      result.penagihanTunai + result.penagihanTransfer,
+      toCleanNumber(result.penagihanTunai),
+      toCleanNumber(result.penagihanTransfer),
+      toCleanNumber(result.penagihanCek),
+      toCleanNumber(result.penagihanTunai) + toCleanNumber(result.penagihanTransfer),
     ],
   ];
   const wsPenagihan = XLSX.utils.aoa_to_sheet(penagihanSheetData);
-  wsPenagihan['!cols'] = [
+  applyExcelNumberFormatAndCols(wsPenagihan, [
     { wch: 6 },
     { wch: 13 },
     { wch: 14 },
@@ -880,11 +1133,11 @@ export function exportLaporanSetoranKasToExcel(
     { wch: 18 },
     { wch: 26 },
     { wch: 10 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 16 },
     { wch: 18 },
-  ];
+  ]);
   XLSX.utils.book_append_sheet(wb, wsPenagihan, 'Rincian Penagihan');
 
   // Sheet 4: Penerimaan Lainnya
@@ -898,31 +1151,31 @@ export function exportLaporanSetoranKasToExcel(
       idx + 1,
       formatDateDDMMYYYY(r.tglSetor),
       r.keterangan || '-',
-      Number(r.tunai) || 0,
-      Number(r.transfer) || 0,
-      Number(r.cek) || 0,
+      toCleanNumber(r.tunai),
+      toCleanNumber(r.transfer),
+      toCleanNumber(r.cek),
       r.kas || '-',
     ]),
     [
       '',
       '',
       `Total Penerimaan Lainnya (${result.penerimaanLainnyaRows.length} Transaksi)`,
-      result.penerimaanLainnyaTunai,
-      result.penerimaanLainnyaTransfer,
-      result.penerimaanLainnyaCek,
+      toCleanNumber(result.penerimaanLainnyaTunai),
+      toCleanNumber(result.penerimaanLainnyaTransfer),
+      toCleanNumber(result.penerimaanLainnyaCek),
       '',
     ],
   ];
   const wsPenerimaan = XLSX.utils.aoa_to_sheet(penerimaanSheetData);
-  wsPenerimaan['!cols'] = [
+  applyExcelNumberFormatAndCols(wsPenerimaan, [
     { wch: 6 },
     { wch: 13 },
     { wch: 36 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
+    { wch: 16 },
+    { wch: 16 },
+    { wch: 16 },
     { wch: 12 },
-  ];
+  ]);
   XLSX.utils.book_append_sheet(wb, wsPenerimaan, 'Penerimaan Lainnya');
 
   // Sheet 5: Pengeluaran
@@ -936,25 +1189,25 @@ export function exportLaporanSetoranKasToExcel(
       idx + 1,
       formatDateDDMMYYYY(r.tglSetor),
       r.keterangan || '-',
-      Number(r.jumlah) || 0,
+      toCleanNumber(r.jumlah),
       r.kas || '-',
     ]),
     [
       '',
       '',
       `Total Pengeluaran (${result.pengeluaranRows.length} Transaksi)`,
-      result.pengeluaran,
+      toCleanNumber(result.pengeluaran),
       '',
     ],
   ];
   const wsPengeluaran = XLSX.utils.aoa_to_sheet(pengeluaranSheetData);
-  wsPengeluaran['!cols'] = [
+  applyExcelNumberFormatAndCols(wsPengeluaran, [
     { wch: 6 },
     { wch: 13 },
     { wch: 40 },
-    { wch: 16 },
+    { wch: 18 },
     { wch: 12 },
-  ];
+  ]);
   XLSX.utils.book_append_sheet(wb, wsPengeluaran, 'Pengeluaran');
 
   const safeKas = (meta.kas || 'Semua_Kas').replace(/[^a-zA-Z0-9_-]+/g, '_');
@@ -968,9 +1221,9 @@ export function exportPenerimaanLainnyaToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
-      acc.tunai += Number(r.tunai) || 0;
-      acc.transfer += Number(r.transfer) || 0;
-      acc.cek += Number(r.cek) || 0;
+      acc.tunai += toCleanNumber(r.tunai);
+      acc.transfer += toCleanNumber(r.transfer);
+      acc.cek += toCleanNumber(r.cek);
       return acc;
     },
     { tunai: 0, transfer: 0, cek: 0 }
@@ -990,23 +1243,30 @@ export function exportPenerimaanLainnyaToExcel(
     ...rows.map((r) => [
       formatDateDDMMYYYY(r.tglSetor),
       r.keterangan,
-      Number(r.tunai) || 0,
-      Number(r.transfer) || 0,
-      Number(r.cek) || 0,
+      toCleanNumber(r.tunai),
+      toCleanNumber(r.transfer),
+      toCleanNumber(r.cek),
       r.kas || '',
     ]),
-    ['', `Total (${rows.length} Transaksi)`, totals.tunai, totals.transfer, totals.cek, ''],
+    [
+      '',
+      `Total (${rows.length} Transaksi)`,
+      toCleanNumber(totals.tunai),
+      toCleanNumber(totals.transfer),
+      toCleanNumber(totals.cek),
+      '',
+    ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
     { wch: 38 },
     { wch: 16 },
     { wch: 16 },
     { wch: 16 },
     { wch: 12 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Penerimaan Lainnya');
@@ -1017,7 +1277,7 @@ export function exportPengeluaranToExcel(
   rows: PengeluaranItem[],
   meta: { searchQuery: string; startDate: string; endDate: string }
 ): void {
-  const totalJumlah = rows.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0);
+  const totalJumlah = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
 
   const filterInfo = [
     `Periode Tgl Setor: ${formatPeriodeLabel(meta.startDate, meta.endDate)}`,
@@ -1033,14 +1293,19 @@ export function exportPengeluaranToExcel(
     ...rows.map((r) => [
       formatDateDDMMYYYY(r.tglSetor),
       r.keterangan,
-      Number(r.jumlah) || 0,
+      toCleanNumber(r.jumlah),
       r.kas || '',
     ]),
-    ['', `Total Pengeluaran (${rows.length} Transaksi)`, totalJumlah, ''],
+    ['', `Total Pengeluaran (${rows.length} Transaksi)`, toCleanNumber(totalJumlah), ''],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [{ wch: 14 }, { wch: 42 }, { wch: 18 }, { wch: 12 }];
+  applyExcelNumberFormatAndCols(ws, [
+    { wch: 14 },
+    { wch: 42 },
+    { wch: 18 },
+    { wch: 12 },
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Pengeluaran');
@@ -1085,7 +1350,7 @@ export function exportAuditNomorLoncatToExcel(
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 6 },
     { wch: 13 },
     { wch: 16 },
@@ -1094,7 +1359,7 @@ export function exportAuditNomorLoncatToExcel(
     { wch: 24 },
     { wch: 20 },
     { wch: 36 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Audit Nomor Loncat');
@@ -1115,15 +1380,15 @@ export function exportSetoranMuatanPreviewToExcel(
 ): void {
   const totals = rows.reduce(
     (acc, r) => {
-      acc.totalMuatan += r.totalMuatan;
-      acc.pending += r.pending;
-      acc.retur += r.retur;
-      acc.kredit += r.kredit;
-      acc.tunai += r.tunai;
-      acc.transfer += r.transfer;
-      acc.cek += r.cek;
-      acc.aje += r.aje;
-      acc.saldo += r.saldo;
+      acc.totalMuatan += toCleanNumber(r.totalMuatan);
+      acc.pending += toCleanNumber(r.pending);
+      acc.retur += toCleanNumber(r.retur);
+      acc.kredit += toCleanNumber(r.kredit);
+      acc.tunai += toCleanNumber(r.tunai);
+      acc.transfer += toCleanNumber(r.transfer);
+      acc.cek += toCleanNumber(r.cek);
+      acc.aje += toCleanNumber(r.aje);
+      acc.saldo += toCleanNumber(r.saldo);
       return acc;
     },
     {
@@ -1171,15 +1436,15 @@ export function exportSetoranMuatanPreviewToExcel(
       r.dTeam,
       r.rit,
       r.divisi,
-      r.totalMuatan,
-      r.pending,
-      r.retur,
-      r.kredit,
-      r.tunai,
-      r.transfer,
-      r.cek,
-      r.aje,
-      r.saldo,
+      toCleanNumber(r.totalMuatan),
+      toCleanNumber(r.pending),
+      toCleanNumber(r.retur),
+      toCleanNumber(r.kredit),
+      toCleanNumber(r.tunai),
+      toCleanNumber(r.transfer),
+      toCleanNumber(r.cek),
+      toCleanNumber(r.aje),
+      toCleanNumber(r.saldo),
       r.status,
     ]),
     [
@@ -1188,37 +1453,37 @@ export function exportSetoranMuatanPreviewToExcel(
       '',
       '',
       `Total (${rows.length} Muatan)`,
-      totals.totalMuatan,
-      totals.pending,
-      totals.retur,
-      totals.kredit,
-      totals.tunai,
-      totals.transfer,
-      totals.cek,
-      totals.aje,
-      totals.saldo,
+      toCleanNumber(totals.totalMuatan),
+      toCleanNumber(totals.pending),
+      toCleanNumber(totals.retur),
+      toCleanNumber(totals.kredit),
+      toCleanNumber(totals.tunai),
+      toCleanNumber(totals.transfer),
+      toCleanNumber(totals.cek),
+      toCleanNumber(totals.aje),
+      toCleanNumber(totals.saldo),
       '',
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 13 },
     { wch: 18 },
     { wch: 16 },
     { wch: 10 },
     { wch: 14 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 16 },
+    { wch: 17 },
     { wch: 15 },
-  ];
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 17 },
+    { wch: 15 },
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Preview Muatan');
@@ -1228,12 +1493,13 @@ export function exportSetoranMuatanPreviewToExcel(
 export function exportOverdueDeliveryToExcel(rows: OverdueDeliveryItem[]): void {
   const totals = rows.reduce(
     (acc, r) => {
-      acc.totalMuatan += r.totalMuatan;
-      acc.sudahDisetor += r.sudahDisetor;
-      acc.sisaBelumSetor += r.sisaBelumSetor;
+      acc.invoiceCount += toCleanNumber(r.invoiceCount);
+      acc.totalMuatan += toCleanNumber(r.totalMuatan);
+      acc.sudahDisetor += toCleanNumber(r.sudahDisetor);
+      acc.sisaBelumSetor += toCleanNumber(r.sisaBelumSetor);
       return acc;
     },
-    { totalMuatan: 0, sudahDisetor: 0, sisaBelumSetor: 0 }
+    { invoiceCount: 0, totalMuatan: 0, sudahDisetor: 0, sisaBelumSetor: 0 }
   );
 
   const sheetData: (string | number)[][] = [
@@ -1257,15 +1523,15 @@ export function exportOverdueDeliveryToExcel(rows: OverdueDeliveryItem[]): void 
     ...rows.map((r, idx) => [
       idx + 1,
       r.tglMuat ? formatDateDDMMYYYY(r.tglMuat) : '-',
-      `${r.umurHari} Hari`,
+      toCleanNumber(r.umurHari),
       r.pic,
       r.dTeam,
       r.rit,
       r.divisi,
-      r.invoiceCount,
-      r.totalMuatan,
-      r.sudahDisetor,
-      r.sisaBelumSetor,
+      toCleanNumber(r.invoiceCount),
+      toCleanNumber(r.totalMuatan),
+      toCleanNumber(r.sudahDisetor),
+      toCleanNumber(r.sisaBelumSetor),
     ]),
     [
       '',
@@ -1274,28 +1540,28 @@ export function exportOverdueDeliveryToExcel(rows: OverdueDeliveryItem[]): void 
       '',
       '',
       '',
-      '',
       `Total (${rows.length} Muatan)`,
-      totals.totalMuatan,
-      totals.sudahDisetor,
-      totals.sisaBelumSetor,
+      toCleanNumber(totals.invoiceCount),
+      toCleanNumber(totals.totalMuatan),
+      toCleanNumber(totals.sudahDisetor),
+      toCleanNumber(totals.sisaBelumSetor),
     ],
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 6 },
     { wch: 13 },
     { wch: 13 },
     { wch: 18 },
     { wch: 16 },
     { wch: 10 },
-    { wch: 14 },
-    { wch: 15 },
-    { wch: 16 },
-    { wch: 16 },
     { wch: 18 },
-  ];
+    { wch: 15 },
+    { wch: 17 },
+    { wch: 17 },
+    { wch: 18 },
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Pengantaran > 6 Hari');
@@ -1342,16 +1608,16 @@ export function exportKpiDTeamToExcel(
     ...summary.rows.map((r, idx) => [
       idx + 1,
       r.dTeam,
-      r.totalRit,
-      r.totalFakturCount,
-      r.totalFakturNominal,
-      r.suksesCount,
-      r.suksesNominal,
-      r.pendingCount,
-      r.pendingNominal,
-      r.returCount,
-      r.returNominal,
-      r.belumSetorCount,
+      toCleanNumber(r.totalRit),
+      toCleanNumber(r.totalFakturCount),
+      toCleanNumber(r.totalFakturNominal),
+      toCleanNumber(r.suksesCount),
+      toCleanNumber(r.suksesNominal),
+      toCleanNumber(r.pendingCount),
+      toCleanNumber(r.pendingNominal),
+      toCleanNumber(r.returCount),
+      toCleanNumber(r.returNominal),
+      toCleanNumber(r.belumSetorCount),
       fmtPct(r.persenSuksesNota),
       fmtPct(r.persenSuksesNominal),
       fmtDays(r.avgHariSetor),
@@ -1359,16 +1625,16 @@ export function exportKpiDTeamToExcel(
     [
       '',
       `Total / Rata-rata (${summary.totalDTeam} D Team)`,
-      summary.totalRit,
-      summary.totalFakturCount,
-      summary.totalFakturNominal,
-      summary.totalSuksesCount,
-      summary.totalSuksesNominal,
-      summary.totalPendingCount,
-      summary.totalPendingNominal,
-      summary.totalReturCount,
-      summary.totalReturNominal,
-      summary.totalBelumSetorCount,
+      toCleanNumber(summary.totalRit),
+      toCleanNumber(summary.totalFakturCount),
+      toCleanNumber(summary.totalFakturNominal),
+      toCleanNumber(summary.totalSuksesCount),
+      toCleanNumber(summary.totalSuksesNominal),
+      toCleanNumber(summary.totalPendingCount),
+      toCleanNumber(summary.totalPendingNominal),
+      toCleanNumber(summary.totalReturCount),
+      toCleanNumber(summary.totalReturNominal),
+      toCleanNumber(summary.totalBelumSetorCount),
       fmtPct(summary.overallPersenSuksesNota),
       fmtPct(summary.overallPersenSuksesNominal),
       fmtDays(summary.overallAvgHariSetor),
@@ -1376,7 +1642,7 @@ export function exportKpiDTeamToExcel(
   ];
 
   const ws1 = XLSX.utils.aoa_to_sheet(sheet1);
-  ws1['!cols'] = [
+  applyExcelNumberFormatAndCols(ws1, [
     { wch: 10 },
     { wch: 20 },
     { wch: 11 },
@@ -1392,11 +1658,19 @@ export function exportKpiDTeamToExcel(
     { wch: 14 },
     { wch: 15 },
     { wch: 18 },
-  ];
+  ]);
 
   // Sheet 2: Rincian Faktur Pending per D Team
   const pendingRows = summary.rows.flatMap((team) =>
     team.pendingDetails.map((det) => ({ dTeam: team.dTeam, ...det }))
+  );
+  const totalPendingFaktur = pendingRows.reduce(
+    (s, p) => s + toCleanNumber(p.jumlahFaktur),
+    0
+  );
+  const totalPendingNominal = pendingRows.reduce(
+    (s, p) => s + toCleanNumber(p.nominalPending),
+    0
   );
 
   const sheet2: (string | number)[][] = [
@@ -1428,14 +1702,28 @@ export function exportKpiDTeamToExcel(
       p.noRekap,
       p.noFaktur,
       p.namaToko,
-      p.jumlahFaktur,
-      p.nominalPending,
+      toCleanNumber(p.jumlahFaktur),
+      toCleanNumber(p.nominalPending),
       p.ketPending || '-',
     ]),
+    [
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `Total (${pendingRows.length} Faktur Pending)`,
+      toCleanNumber(totalPendingFaktur),
+      toCleanNumber(totalPendingNominal),
+      '',
+    ],
   ];
 
   const ws2 = XLSX.utils.aoa_to_sheet(sheet2);
-  ws2['!cols'] = [
+  applyExcelNumberFormatAndCols(ws2, [
     { wch: 18 },
     { wch: 13 },
     { wch: 13 },
@@ -1445,17 +1733,13 @@ export function exportKpiDTeamToExcel(
     { wch: 14 },
     { wch: 16 },
     { wch: 24 },
-    { wch: 16 },
-    { wch: 16 },
+    { wch: 18 },
+    { wch: 18 },
     { wch: 30 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws1, 'KPI Performa D Team');
   XLSX.utils.book_append_sheet(wb, ws2, 'Rincian Pending D Team');
   XLSX.writeFile(wb, `KPI_Performa_D_Team_${getTodayISO()}.xlsx`);
 }
-
-
-
-

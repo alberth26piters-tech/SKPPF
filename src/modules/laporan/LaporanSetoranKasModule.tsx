@@ -139,16 +139,16 @@ export function LaporanSetoranKasModule() {
       key: 'penj-tunai',
       label: 'PENJ. TUNAI',
       amount: summary.penjTunai,
-      targetTab: 'pengantaran' as DetailTabKey,
+      targetTab:
+        summary.pengantaranRows.length === 0 && summary.penerimaanLainnyaRows.length > 0
+          ? ('penerimaan-lainnya' as DetailTabKey)
+          : ('pengantaran' as DetailTabKey),
     },
     {
       key: 'piutang',
       label: 'PIUTANG',
       amount: summary.piutang,
-      targetTab:
-        summary.penagihanRows.length === 0 && summary.penerimaanLainnyaRows.length > 0
-          ? ('penerimaan-lainnya' as DetailTabKey)
-          : ('penagihan' as DetailTabKey),
+      targetTab: 'penagihan' as DetailTabKey,
     },
     {
       key: 'transfer',
@@ -178,9 +178,7 @@ export function LaporanSetoranKasModule() {
           ? ('pengantaran' as DetailTabKey)
           : summary.penagihanCek > 0
             ? ('penagihan' as DetailTabKey)
-            : summary.penerimaanLainnyaCek > 0
-              ? ('penerimaan-lainnya' as DetailTabKey)
-              : ('pengantaran' as DetailTabKey),
+            : ('pengantaran' as DetailTabKey),
     },
   ];
 
@@ -558,7 +556,7 @@ export function LaporanSetoranKasModule() {
                       {formatNominal(summary.pengantaranCek)}
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                      {formatNominal(summary.penjTunai)}
+                      {formatNominal(summary.pengantaranTunai + summary.pengantaranTransfer)}
                     </td>
                   </tr>
                 </tfoot>

@@ -4,7 +4,8 @@ import { loadTandaTerimaFromStorage } from '../data/tandaTerimaStorage';
 import { DeliveryItem } from '../types/delivery';
 import { PenjualanItem } from '../types/penjualan';
 import { TandaTerimaItem } from '../types/tandaTerima';
-import { generateId, getTodayISO } from './format';
+import { applyExcelNumberFormatAndCols } from './excelExports';
+import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface DeliveryParseResult {
   items: DeliveryItem[];
@@ -85,7 +86,7 @@ export function downloadDeliveryTemplate(): void {
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  worksheet['!cols'] = [
+  applyExcelNumberFormatAndCols(worksheet, [
     { wch: 13 }, // Tgl Muat
     { wch: 18 }, // PIC
     { wch: 18 }, // D Team
@@ -97,7 +98,7 @@ export function downloadDeliveryTemplate(): void {
     { wch: 26 }, // Nama Toko
     { wch: 16 }, // Area
     { wch: 16 }, // Jumlah
-  ];
+  ]);
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Delivery');
@@ -164,29 +165,7 @@ function parseExcelDateToISO(raw: unknown, fallbackToday: boolean): string {
 }
 
 function parseNominal(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.max(0, Math.round(raw));
-  }
-  const str = String(raw ?? '').trim();
-  if (!str) return 0;
-
-  const cleaned = str.replace(/rp\.?/gi, '').replace(/\s+/g, '');
-
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
-    const withoutDots = cleaned.replace(/\./g, '').replace(',', '.');
-    const num = Number(withoutDots);
-    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
-  }
-
-  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
-    const withoutCommas = cleaned.replace(/,/g, '');
-    const num = Number(withoutCommas);
-    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
-  }
-
-  const numericOnly = cleaned.replace(/[^0-9.-]/g, '');
-  const parsed = Number(numericOnly);
-  return Number.isFinite(parsed) ? Math.max(0, Math.round(parsed)) : 0;
+  return Math.max(0, Math.round(toCleanNumber(raw)));
 }
 
 /**

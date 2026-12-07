@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { OpeningKreditItem, OpeningPendingItem } from '../data/openingBalanceStorage';
-import { generateId, getTodayISO } from './format';
+import { applyExcelNumberFormatAndCols } from './excelExports';
+import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface OpeningPendingParseResult {
   items: OpeningPendingItem[];
@@ -115,30 +116,7 @@ function parseExcelDateToISO(raw: unknown, fallbackToday: boolean): string {
 }
 
 function parseNominalNumber(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.max(0, Math.round(raw));
-  }
-  if (raw === null || raw === undefined) return 0;
-  const cleaned = String(raw)
-    .replace(/rp/gi, '')
-    .replace(/\s+/g, '')
-    .trim();
-  if (!cleaned) return 0;
-
-  // Handle Indonesian formatted thousands e.g. "1.250.000" or "1.250.000,00"
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
-    const num = Number(cleaned.replace(/\./g, '').replace(',', '.'));
-    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
-  }
-  // Handle US formatted thousands e.g. "1,250,000" or "1,250,000.00"
-  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
-    const num = Number(cleaned.replace(/,/g, ''));
-    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
-  }
-
-  const digits = cleaned.replace(/[^0-9.-]/g, '');
-  const num = Number(digits);
-  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+  return Math.max(0, Math.round(toCleanNumber(raw)));
 }
 
 function readSheetRows(file: File): Promise<unknown[][]> {
@@ -218,7 +196,7 @@ export function downloadFakturPendingTemplate(): void {
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  worksheet['!cols'] = [
+  applyExcelNumberFormatAndCols(worksheet, [
     { wch: 11 }, // Poso/MW
     { wch: 14 }, // Divisi
     { wch: 13 }, // Tgl Faktur
@@ -230,7 +208,7 @@ export function downloadFakturPendingTemplate(): void {
     { wch: 30 }, // Keterangan Pending
     { wch: 26 }, // Keterangan Barang
     { wch: 20 }, // Ket Jumlah Pending
-  ];
+  ]);
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Faktur Pending');
@@ -445,7 +423,7 @@ export function downloadListKreditTemplate(): void {
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  worksheet['!cols'] = [
+  applyExcelNumberFormatAndCols(worksheet, [
     { wch: 13 }, // Tgl Kredit
     { wch: 18 }, // PIC
     { wch: 11 }, // Poso/MW
@@ -456,7 +434,7 @@ export function downloadListKreditTemplate(): void {
     { wch: 16 }, // Area
     { wch: 15 }, // Jumlah
     { wch: 30 }, // Keterangan
-  ];
+  ]);
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Template List Kredit');

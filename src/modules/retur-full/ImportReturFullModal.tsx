@@ -6,7 +6,8 @@ import {
   findUnregisteredDivisi,
 } from '../../data/masterDataStorage';
 import { ImportMode } from '../../types/importHistory';
-import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
+import { applyExcelNumberFormatAndCols } from '../../utils/excelExports';
+import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO, toCleanNumber } from '../../utils/format';
 import type { ReturFullRecord } from './ReturFullModule';
 
 const RETUR_FULL_HEADERS = [
@@ -34,7 +35,7 @@ export function downloadReturFullTemplate(): void {
     },
   ];
   const ws = XLSX.utils.json_to_sheet(sampleRows, { header: RETUR_FULL_HEADERS });
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
     { wch: 16 },
     { wch: 16 },
@@ -43,7 +44,7 @@ export function downloadReturFullTemplate(): void {
     { wch: 16 },
     { wch: 15 },
     { wch: 28 },
-  ];
+  ]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Template Retur Full');
   XLSX.writeFile(wb, 'Template_Import_Retur_Full.xlsx');
@@ -76,14 +77,7 @@ function parseExcelDate(raw: unknown): string {
 }
 
 function parseNominal(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, Math.round(raw));
-  const cleaned = String(raw ?? '')
-    .replace(/rp\.?/gi, '')
-    .replace(/\s+/g, '')
-    .replace(/\./g, '')
-    .replace(/,/g, '.');
-  const num = Number(cleaned);
-  return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
+  return Math.max(0, Math.round(toCleanNumber(raw)));
 }
 
 async function parseReturFullFile(file: File): Promise<{ items: ReturFullRecord[]; skipped: number }> {

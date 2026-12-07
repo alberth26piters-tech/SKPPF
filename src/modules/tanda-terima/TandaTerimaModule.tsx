@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   Check,
   Download,
+  FileSpreadsheet,
   Lock,
   Pencil,
   Plus,
@@ -23,6 +24,7 @@ import {
   saveTandaTerimaToStorage,
 } from '../../data/tandaTerimaStorage';
 import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../../types/tandaTerima';
+import { exportTandaTerimaToExcel } from '../../utils/excelExports';
 import { downloadTandaTerimaTemplate } from '../../utils/excelTandaTerima';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { AddTandaTerimaDrawer } from './AddTandaTerimaDrawer';
@@ -235,6 +237,11 @@ export function TandaTerimaModule() {
     );
   };
 
+  const handleExportExcel = () => {
+    exportTandaTerimaToExcel(filteredItems, { searchQuery, startDate, endDate });
+    triggerNotice(`${filteredItems.length} baris Tanda Terima berhasil diekspor ke Excel (.xlsx).`);
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-full">
       {/* 1. Judul Halaman */}
@@ -264,7 +271,7 @@ export function TandaTerimaModule() {
 
       {/* Workspace Body */}
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
-        {/* 2. Baris Tombol Aksi Utama (ADD Tanda Terima, Import, Template Excel) */}
+        {/* 2. Baris Tombol Aksi Utama (ADD Tanda Terima, Import, Export Excel, Template Excel) */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -287,8 +294,18 @@ export function TandaTerimaModule() {
 
             <button
               type="button"
+              onClick={handleExportExcel}
+              disabled={filteredItems.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 disabled:cursor-not-allowed border border-emerald-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Export Excel
+            </button>
+
+            <button
+              type="button"
               onClick={downloadTandaTerimaTemplate}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               Template Excel

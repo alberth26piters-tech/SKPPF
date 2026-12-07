@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
-import { generateId, getTodayISO } from './format';
+import { applyExcelNumberFormatAndCols } from './excelExports';
+import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface KanvasFakturParseResult {
   items: PenjualanItem[];
@@ -37,14 +38,14 @@ export function downloadKanvasFakturTemplate(kanvasCode?: string, defaultPosoMw 
   ];
 
   const ws = XLSX.utils.aoa_to_sheet(sampleRows);
-  ws['!cols'] = [
+  applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
     { wch: 18 },
     { wch: 28 },
     { wch: 18 },
     { wch: 16 },
     { wch: 12 },
-  ];
+  ]);
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Faktur Kanvas');
@@ -116,29 +117,7 @@ function parseExcelDateToISO(raw: unknown): string {
 }
 
 function parseNominal(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.max(0, Math.round(raw));
-  }
-  const str = String(raw ?? '').trim();
-  if (!str) return 0;
-
-  const cleaned = str.replace(/rp\.?/gi, '').replace(/\s+/g, '');
-
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
-    const withoutDots = cleaned.replace(/\./g, '').replace(',', '.');
-    const num = Number(withoutDots);
-    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
-  }
-
-  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
-    const withoutCommas = cleaned.replace(/,/g, '');
-    const num = Number(withoutCommas);
-    return Number.isFinite(num) ? Math.max(0, Math.round(num)) : 0;
-  }
-
-  const numericOnly = cleaned.replace(/[^0-9.-]/g, '');
-  const parsed = Number(numericOnly);
-  return Number.isFinite(parsed) ? Math.max(0, Math.round(parsed)) : 0;
+  return Math.max(0, Math.round(toCleanNumber(raw)));
 }
 
 /**

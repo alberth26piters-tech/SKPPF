@@ -1,6 +1,8 @@
 import * as XLSX from 'xlsx';
 import { FakturPendingRow } from '../types/fakturPending';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
+import { applyExcelNumberFormatAndCols } from './excelExports';
+import { toCleanNumber } from './format';
 
 export interface FakturPendingExportMeta {
   divisi: string;
@@ -19,7 +21,7 @@ export function exportFakturPendingToExcel(
     // fallback default
   }
 
-  const totalPending = rows.reduce((sum, r) => sum + (Number(r.jumlahPending) || 0), 0);
+  const totalPending = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlahPending), 0);
 
   const sheetData: (string | number)[][] = [
     [companyName],
@@ -42,27 +44,27 @@ export function exportFakturPendingToExcel(
       r.noFaktur,
       r.namaToko,
       r.area,
-      Number(r.jumlahPending) || 0,
+      toCleanNumber(r.jumlahPending),
       r.keteranganPending || '',
       r.keteranganBarang || '',
       r.ketJumlahPending || '',
       r.status,
     ]),
-    ['', '', '', 'Total Pending', totalPending, '', '', '', ''],
+    ['', '', '', `Total Pending (${rows.length} Faktur)`, toCleanNumber(totalPending), '', '', '', ''],
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(sheetData);
-  worksheet['!cols'] = [
+  applyExcelNumberFormatAndCols(worksheet, [
     { wch: 14 },
     { wch: 18 },
     { wch: 26 },
-    { wch: 16 },
-    { wch: 16 },
+    { wch: 24 },
+    { wch: 18 },
     { wch: 24 },
     { wch: 26 },
     { wch: 22 },
     { wch: 15 },
-  ];
+  ]);
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Faktur Pending');

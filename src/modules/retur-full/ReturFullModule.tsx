@@ -1,9 +1,10 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Check, Download, Plus, RotateCcw, Search, Trash2, Upload, X } from 'lucide-react';
+import { Check, Download, FileSpreadsheet, Plus, RotateCcw, Search, Trash2, Upload, X } from 'lucide-react';
 import { recordModuleImportBatch } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { ImportMode } from '../../types/importHistory';
+import { exportReturFullToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { RETUR_FULL_STORAGE_KEY } from '../../utils/laporanLK';
 import { notifySkppfStorageChange } from '../../services/firestoreSync';
@@ -248,6 +249,11 @@ export function ReturFullModule() {
     );
   };
 
+  const handleExportExcel = () => {
+    exportReturFullToExcel(filteredList, { searchQuery });
+    triggerNotice(`${filteredList.length} baris Retur Full berhasil diekspor ke Excel (.xlsx).`);
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-full">
       <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
@@ -267,6 +273,16 @@ export function ReturFullModule() {
               <span>{notice}</span>
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            disabled={filteredList.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Export Excel
+          </button>
 
           <button
             type="button"

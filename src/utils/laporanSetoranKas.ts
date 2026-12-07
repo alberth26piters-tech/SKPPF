@@ -5,6 +5,7 @@ import {
 } from '../types/kasTransaksi';
 import { SetoranPenagihanItem } from '../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
+import { toCleanNumber } from './format';
 
 export interface LaporanSetoranKasResult {
   // 5 Main Summary Lines
@@ -13,7 +14,7 @@ export interface LaporanSetoranKasResult {
   transfer: number;
   pengeluaran: number;
   cek: number;
-  // Final Netto Total: PENJ. TUNAI + PIUTANG - TRANSFER - PENGELUARAN + CEK
+  // Final Netto Total: (PENJ. TUNAI + PIUTANG) - TRANSFER - PENGELUARAN + CEK
   totalNetto: number;
 
   // Granular Breakdowns for Audit Clarity
@@ -35,16 +36,36 @@ export interface LaporanSetoranKasResult {
   pengeluaranRows: PengeluaranItem[];
 }
 
+function normalizeDateKey(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+
+  // ISO YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss...
+  const isoPrefix = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
+  if (isoPrefix) {
+    return `${isoPrefix[1]}-${isoPrefix[2].padStart(2, '0')}-${isoPrefix[3].padStart(2, '0')}`;
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+
+  return s;
+}
+
 function matchesFilter(
   rowDate: string,
   rowKas: string,
   selectedDate: string,
   selectedKas: string
 ): boolean {
-  if (selectedDate && rowDate.trim() !== selectedDate.trim()) {
+  const targetDate = normalizeDateKey(selectedDate);
+  if (targetDate && normalizeDateKey(rowDate) !== targetDate) {
     return false;
   }
-  if (selectedKas) {
+  if (selectedKas.trim()) {
     return rowKas.trim().toLowerCase() === selectedKas.trim().toLowerCase();
   }
   return true;
@@ -72,9 +93,9 @@ export function computeLaporanSetoranKas(params: {
     if (!matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas)) {
       return false;
     }
-    const tunai = Number(row.tunai) || 0;
-    const transfer = Number(row.transfer) || 0;
-    const cek = Number(row.cek) || 0;
+    const tunai = toCleanNumber(row.tunai);
+    const transfer = toCleanNumber(row.transfer);
+    const cek = toCleanNumber(row.cek);
     return tunai > 0 || transfer > 0 || cek > 0;
   });
 
@@ -83,9 +104,9 @@ export function computeLaporanSetoranKas(params: {
     if (!matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas)) {
       return false;
     }
-    const tunai = Number(row.tunai) || 0;
-    const transfer = Number(row.transfer) || 0;
-    const cek = Number(row.cek) || 0;
+    const tunai = toCleanNumber(row.tunai);
+    const transfer = toCleanNumber(row.transfer);
+    const cek = toCleanNumber(row.cek);
     return tunai > 0 || transfer > 0 || cek > 0;
   });
 
@@ -100,48 +121,51 @@ export function computeLaporanSetoranKas(params: {
   const pengeluaranRows = pengeluaranList.filter(
     (row) =>
       matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas) &&
-      (Number(row.jumlah) || 0) > 0
+      toCleanNumber(row.jumlah) > 0
   );
 
   // Compute component sums
-  const pengantaranTunai = pengantaranRows.reduce((sum, r) => sum + (Number(r.tunai) || 0), 0);
-  const pengantaranTransfer = pengantaranRows.reduce((sum, r) => sum + (Number(r.transfer) || 0), 0);
-  const pengantaranCek = pengantaranRows.reduce((sum, r) => sum + (Number(r.cek) || 0), 0);
+  const pengantaranTunai = pengantaranRows.reduce((sum, r) => sum + toCleanNumber(r.tunai), 0);
+  const pengantaranTransfer = pengantaranRows.reduce(
+    (sum, r) => sum + toCleanNumber(r.transfer),
+    0
+  );
+  const pengantaranCek = pengantaranRows.reduce((sum, r) => sum + toCleanNumber(r.cek), 0);
 
-  const penagihanTunai = penagihanRows.reduce((sum, r) => sum + (Number(r.tunai) || 0), 0);
-  const penagihanTransfer = penagihanRows.reduce((sum, r) => sum + (Number(r.transfer) || 0), 0);
-  const penagihanCek = penagihanRows.reduce((sum, r) => sum + (Number(r.cek) || 0), 0);
+  const penagihanTunai = penagihanRows.reduce((sum, r) => sum + toCleanNumber(r.tunai), 0);
+  const penagihanTransfer = penagihanRows.reduce((sum, r) => sum + toCleanNumber(r.transfer), 0);
+  const penagihanCek = penagihanRows.reduce((sum, r) => sum + toCleanNumber(r.cek), 0);
 
   const penerimaanLainnyaTunai = penerimaanLainnyaRows.reduce(
-    (sum, r) => sum + (Number(r.tunai) || 0),
+    (sum, r) => sum + toCleanNumber(r.tunai),
     0
   );
   const penerimaanLainnyaTransfer = penerimaanLainnyaRows.reduce(
-    (sum, r) => sum + (Number(r.transfer) || 0),
+    (sum, r) => sum + toCleanNumber(r.transfer),
     0
   );
   const penerimaanLainnyaCek = penerimaanLainnyaRows.reduce(
-    (sum, r) => sum + (Number(r.cek) || 0),
+    (sum, r) => sum + toCleanNumber(r.cek),
     0
   );
   const penerimaanLainnyaTotal =
     penerimaanLainnyaTunai + penerimaanLainnyaTransfer + penerimaanLainnyaCek;
 
-  // 5 Summary Lines according to SKPPF accounting rules:
-  // - PENJ. TUNAI = Tunai + Transfer (Setoran Pengantaran)
-  // - PIUTANG     = Tunai + Transfer (Setoran Penagihan) + Tunai + Transfer (Penerimaan Lainnya)
-  // - TRANSFER    = Transfer (Pengantaran + Penagihan + Penerimaan Lainnya)
-  // - PENGELUARAN = Jumlah (Pengeluaran)
-  // - CEK         = Cek (Pengantaran + Penagihan + Penerimaan Lainnya)
-  const penjTunai = pengantaranTunai + pengantaranTransfer;
-  const piutang =
-    penagihanTunai + penagihanTransfer + penerimaanLainnyaTunai + penerimaanLainnyaTransfer;
+  // 5 Summary Lines according to SKPPF operational accounting formulas:
+  // 1. PENJ. TUNAI = Tunai(Pengantaran) + Transfer(Pengantaran) + Tunai(Penerimaan Lainnya) + Transfer(Penerimaan Lainnya)
+  // 2. PIUTANG     = Tunai(Penagihan) + Transfer(Penagihan)
+  // 3. TRANSFER    = Transfer(Pengantaran) + Transfer(Penagihan) + Transfer(Penerimaan Lainnya)
+  // 4. PENGELUARAN = Jumlah(Pengeluaran)
+  // 5. CEK         = Cek(Pengantaran) + Cek(Penagihan)
+  const penjTunai =
+    pengantaranTunai + pengantaranTransfer + penerimaanLainnyaTunai + penerimaanLainnyaTransfer;
+  const piutang = penagihanTunai + penagihanTransfer;
   const transfer = pengantaranTransfer + penagihanTransfer + penerimaanLainnyaTransfer;
-  const pengeluaran = pengeluaranRows.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0);
-  const cek = pengantaranCek + penagihanCek + penerimaanLainnyaCek;
+  const pengeluaran = pengeluaranRows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
+  const cek = pengantaranCek + penagihanCek;
 
   // Exact Netto Formula:
-  // Total = PENJ. TUNAI + PIUTANG - TRANSFER - PENGELUARAN + CEK
+  // Total = (PENJ. TUNAI + PIUTANG) - TRANSFER - PENGELUARAN + CEK
   const totalNetto = penjTunai + piutang - transfer - pengeluaran + cek;
 
   return {
@@ -182,37 +206,41 @@ export function findLatestTransactionDate(params: {
   const dates: string[] = [];
 
   const kasMatches = (rowKas: string) =>
-    !kas || rowKas.trim().toLowerCase() === kas.trim().toLowerCase();
+    !kas.trim() || rowKas.trim().toLowerCase() === kas.trim().toLowerCase();
 
   setoranPengantaran.forEach((r) => {
+    const normDate = normalizeDateKey(r.tglSetor);
     if (
-      r.tglSetor &&
+      normDate &&
       kasMatches(r.kas || '') &&
-      ((Number(r.tunai) || 0) > 0 || (Number(r.transfer) || 0) > 0 || (Number(r.cek) || 0) > 0)
+      (toCleanNumber(r.tunai) > 0 || toCleanNumber(r.transfer) > 0 || toCleanNumber(r.cek) > 0)
     ) {
-      dates.push(r.tglSetor.trim());
+      dates.push(normDate);
     }
   });
 
   setoranPenagihan.forEach((r) => {
+    const normDate = normalizeDateKey(r.tglSetor);
     if (
-      r.tglSetor &&
+      normDate &&
       kasMatches(r.kas || '') &&
-      ((Number(r.tunai) || 0) > 0 || (Number(r.transfer) || 0) > 0 || (Number(r.cek) || 0) > 0)
+      (toCleanNumber(r.tunai) > 0 || toCleanNumber(r.transfer) > 0 || toCleanNumber(r.cek) > 0)
     ) {
-      dates.push(r.tglSetor.trim());
+      dates.push(normDate);
     }
   });
 
   penerimaanLainnya.forEach((r) => {
-    if (r.tglSetor && kasMatches(r.kas || '') && computePenerimaanLainnyaRowTotal(r) > 0) {
-      dates.push(r.tglSetor.trim());
+    const normDate = normalizeDateKey(r.tglSetor);
+    if (normDate && kasMatches(r.kas || '') && computePenerimaanLainnyaRowTotal(r) > 0) {
+      dates.push(normDate);
     }
   });
 
   pengeluaranList.forEach((r) => {
-    if (r.tglSetor && kasMatches(r.kas || '') && (Number(r.jumlah) || 0) > 0) {
-      dates.push(r.tglSetor.trim());
+    const normDate = normalizeDateKey(r.tglSetor);
+    if (normDate && kasMatches(r.kas || '') && toCleanNumber(r.jumlah) > 0) {
+      dates.push(normDate);
     }
   });
 

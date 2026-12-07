@@ -1,7 +1,8 @@
 import * as XLSX from 'xlsx';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
-import { formatDateDDMMYYYY } from './format';
+import { applyExcelNumberFormatAndCols } from './excelExports';
+import { formatDateDDMMYYYY, toCleanNumber } from './format';
 
 export interface ListKreditExportMeta {
   startDate: string;
@@ -32,7 +33,7 @@ export function exportListKreditToExcel(
           ? `Sampai ${formatDateDDMMYYYY(meta.endDate)}`
           : 'Semua Periode';
 
-  const totalKredit = rows.reduce((sum, r) => sum + (Number(r.kredit) || 0), 0);
+  const totalKredit = rows.reduce((sum, r) => sum + toCleanNumber(r.kredit), 0);
 
   const sheetData: (string | number)[][] = [
     [companyName],
@@ -45,21 +46,21 @@ export function exportListKreditToExcel(
       r.noRekap,
       r.noFaktur,
       r.namaToko,
-      Number(r.kredit) || 0,
+      toCleanNumber(r.kredit),
       r.ketPending || '',
     ]),
-    ['', '', '', 'Total Kredit', totalKredit, ''],
+    ['', '', '', `Total Kredit (${rows.length} Faktur)`, toCleanNumber(totalKredit), ''],
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(sheetData);
-  worksheet['!cols'] = [
+  applyExcelNumberFormatAndCols(worksheet, [
     { wch: 16 },
     { wch: 18 },
     { wch: 20 },
     { wch: 28 },
     { wch: 18 },
     { wch: 28 },
-  ];
+  ]);
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'List Kredit');

@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
-import { generateId, getTodayISO } from './format';
+import { applyExcelNumberFormatAndCols } from './excelExports';
+import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface ParseResult {
   items: PenjualanItem[];
@@ -31,7 +32,7 @@ export function downloadPenjualanTemplate(): void {
   ];
 
   const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  worksheet['!cols'] = [
+  applyExcelNumberFormatAndCols(worksheet, [
     { wch: 12 },
     { wch: 15 },
     { wch: 14 },
@@ -40,7 +41,7 @@ export function downloadPenjualanTemplate(): void {
     { wch: 26 },
     { wch: 18 },
     { wch: 16 },
-  ];
+  ]);
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Penjualan');
@@ -114,32 +115,7 @@ function parseExcelDateToISO(raw: unknown): string {
 }
 
 function parseNominal(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return Math.round(raw);
-  }
-  const str = String(raw ?? '').trim();
-  if (!str) return 0;
-
-  // Strip currency prefix and whitespace
-  const cleaned = str.replace(/rp\.?/gi, '').replace(/\s+/g, '');
-
-  // If format is Indonesian thousand dots like "4.250.000" or "4.250.000,00"
-  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
-    const withoutDots = cleaned.replace(/\./g, '').replace(',', '.');
-    const num = Number(withoutDots);
-    return Number.isFinite(num) ? Math.round(num) : 0;
-  }
-
-  // If format uses commas for thousands like "4,250,000"
-  if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(cleaned)) {
-    const withoutCommas = cleaned.replace(/,/g, '');
-    const num = Number(withoutCommas);
-    return Number.isFinite(num) ? Math.round(num) : 0;
-  }
-
-  const numericOnly = cleaned.replace(/[^0-9.-]/g, '');
-  const parsed = Number(numericOnly);
-  return Number.isFinite(parsed) ? Math.round(parsed) : 0;
+  return Math.max(0, Math.round(toCleanNumber(raw)));
 }
 
 /**
