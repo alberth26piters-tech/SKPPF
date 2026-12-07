@@ -10,6 +10,7 @@ export type MenuKey =
   | 'list-kredit'
   | 'penerimaan-lainnya'
   | 'pengeluaran'
+  | 'laporan-pemuatan'
   | 'laporan-setoran-pengantaran'
   | 'laporan-setoran-penagihan'
   | 'laporan-lk'
@@ -64,6 +65,11 @@ export const NAVIGATION_ITEMS: NavItem[] = [
     label: 'Laporan',
     isGroup: true,
     children: [
+      {
+        key: 'laporan-pemuatan',
+        label: 'Laporan Pemuatan',
+        pageTitle: 'Laporan - Laporan Pemuatan',
+      },
       {
         key: 'laporan-setoran-pengantaran',
         label: 'Laporan Setoran Pengantaran',

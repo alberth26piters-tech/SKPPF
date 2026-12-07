@@ -1743,3 +1743,111 @@ export function exportKpiDTeamToExcel(
   XLSX.utils.book_append_sheet(wb, ws2, 'Rincian Pending D Team');
   XLSX.writeFile(wb, `KPI_Performa_D_Team_${getTodayISO()}.xlsx`);
 }
+
+export interface LaporanPemuatanExportRow {
+  tglMuat: string;
+  divisi: string;
+  pic: string;
+  dTeamDisplay: string;
+  noRekap: string;
+  noFaktur: string;
+  namaToko: string;
+  area: string;
+  jumlah: number;
+  keterangan: string;
+}
+
+export function exportLaporanPemuatanToExcel(
+  rows: LaporanPemuatanExportRow[],
+  meta: {
+    tglMuatStart: string;
+    tglMuatEnd: string;
+    divisi: string;
+    pic: string;
+    dTeam: string;
+    area: string;
+    searchQuery: string;
+  }
+): void {
+  const totalJumlah = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
+
+  const filterParts: string[] = [];
+  if (meta.tglMuatStart || meta.tglMuatEnd) {
+    filterParts.push(
+      `Tgl Muat: ${meta.tglMuatStart ? formatDateDDMMYYYY(meta.tglMuatStart) : 'Awal'} s/d ${
+        meta.tglMuatEnd ? formatDateDDMMYYYY(meta.tglMuatEnd) : 'Akhir'
+      }`
+    );
+  }
+  if (meta.divisi) filterParts.push(`Divisi: ${meta.divisi}`);
+  if (meta.pic) filterParts.push(`PIC: ${meta.pic}`);
+  if (meta.dTeam) filterParts.push(`D Team: ${meta.dTeam}`);
+  if (meta.area) filterParts.push(`Area: ${meta.area}`);
+  if (meta.searchQuery.trim()) filterParts.push(`Pencarian: "${meta.searchQuery.trim()}"`);
+
+  const sheetData: (string | number)[][] = [
+    [getCompanyName()],
+    ['LAPORAN PEMUATAN / DELIVERY (SKPPF)'],
+    [filterParts.length > 0 ? filterParts.join(' | ') : 'Semua Data Pemuatan'],
+    [],
+    [
+      'Tgl Muat',
+      'Divisi',
+      'PIC',
+      'D Team',
+      'No Rekap',
+      'No Faktur',
+      'Nama Toko',
+      'Area',
+      'Jumlah',
+      'Keterangan',
+    ],
+    ...rows.map((r) => [
+      r.tglMuat ? formatDateDDMMYYYY(r.tglMuat) : '-',
+      r.divisi || '-',
+      r.pic || '-',
+      r.dTeamDisplay || '-',
+      r.noRekap || '-',
+      r.noFaktur || '-',
+      r.namaToko || '-',
+      r.area || '-',
+      toCleanNumber(r.jumlah),
+      r.keterangan || '-',
+    ]),
+    [
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `Total (${rows.length} faktur)`,
+      toCleanNumber(totalJumlah),
+      '',
+    ],
+  ];
+
+  const ws = XLSX.utils.aoa_to_sheet(sheetData);
+  applyExcelNumberFormatAndCols(ws, [
+    { wch: 13 }, // Tgl Muat
+    { wch: 15 }, // Divisi
+    { wch: 18 }, // PIC
+    { wch: 24 }, // D Team
+    { wch: 16 }, // No Rekap
+    { wch: 18 }, // No Faktur
+    { wch: 28 }, // Nama Toko
+    { wch: 18 }, // Area
+    { wch: 18 }, // Jumlah
+    { wch: 30 }, // Keterangan
+  ]);
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Laporan Pemuatan');
+
+  const today = getTodayISO();
+  const startLabel = meta.tglMuatStart ? meta.tglMuatStart.replace(/[^0-9-]/g, '') : 'Semua';
+  const endLabel = meta.tglMuatEnd ? meta.tglMuatEnd.replace(/[^0-9-]/g, '') : today;
+  XLSX.writeFile(wb, `Laporan_Pemuatan_${startLabel}_${endLabel}.xlsx`);
+}
+

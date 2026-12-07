@@ -15,6 +15,7 @@ import {
   FileText,
   FileUp,
   LayoutDashboard,
+  Package,
   PackageCheck,
   ReceiptText,
   RotateCcw,
@@ -62,6 +63,8 @@ function getMenuIcon(key: MenuKey | ParentGroupKey, isActive: boolean) {
       return <Clock className={iconClass} />;
     case 'list-kredit':
       return <CreditCard className={iconClass} />;
+    case 'laporan-pemuatan':
+      return <Package className={iconClass} />;
     case 'laporan-setoran-pengantaran':
       return <ClipboardList className={iconClass} />;
     case 'laporan-setoran-penagihan':

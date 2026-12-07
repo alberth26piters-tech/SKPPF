@@ -6,6 +6,7 @@ import { DeliveryModule } from './modules/delivery/DeliveryModule';
 import { ImportModule } from './modules/import/ImportModule';
 import { FakturPendingModule } from './modules/laporan/FakturPendingModule';
 import { LaporanLKModule } from './modules/laporan/LaporanLKModule';
+import { LaporanPemuatanModule } from './modules/laporan/LaporanPemuatanModule';
 import { LaporanSetoranKasModule } from './modules/laporan/LaporanSetoranKasModule';
 import { LaporanSetoranPenagihanModule } from './modules/laporan/LaporanSetoranPenagihanModule';
 import { LaporanSetoranPengantaranModule } from './modules/laporan/LaporanSetoranPengantaranModule';
@@ -155,6 +156,8 @@ export default function App() {
         return <PenerimaanLainnyaModule />;
       case 'pengeluaran':
         return <PengeluaranModule />;
+      case 'laporan-pemuatan':
+        return <LaporanPemuatanModule />;
       case 'laporan-setoran-pengantaran':
         return <LaporanSetoranPengantaranModule />;
       case 'laporan-setoran-penagihan':
