@@ -1,7 +1,10 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, FileClock, Plus, Save, Search, Trash2, Truck, X } from 'lucide-react';
+import { loadFakturPendingStatusMap } from '../../data/fakturPendingStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
+import { loadOpeningPendingItems, OpeningPendingItem } from '../../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import {
   DeliveryItem,
@@ -9,8 +12,20 @@ import {
   isKanvasParentDelivery,
   RIT_SUGGESTIONS,
 } from '../../types/delivery';
+import { FakturPendingStatusRecord } from '../../types/fakturPending';
 import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
+import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
 import { TandaTerimaItem } from '../../types/tandaTerima';
+import {
+  buildDeliveryAvailabilityContext,
+  DELIVERY_IN_PROGRESS_LABEL,
+  DELIVERY_RELOAD_IN_PROGRESS_LABEL,
+  loadReturFullLookup,
+  makeTTFakturKey,
+  normSyncKey,
+  PendingDeliveryCandidate,
+  ReturFullLookup,
+} from '../../utils/deliveryPendingSync';
 import { generateFakturMenyusulCode } from '../../utils/fakturMenyusulSync';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
 import { getLinkedPenjualanForKanvas, normalizeKanvasCode } from '../../utils/kanvasSync';
@@ -23,7 +38,8 @@ interface AddDeliveryDrawerProps {
   onSave: (newItems: DeliveryItem[]) => void;
 }
 
-type SuggestionType = 'tanda_terima' | 'rekap' | 'faktur';
+type SuggestionType = 'pending' | 'tanda_terima' | 'rekap' | 'faktur';
+type SearchScopeFilter = 'all' | 'pending';
 
 interface StagedDeliveryRow {
   tempId: string;
@@ -39,6 +55,9 @@ interface StagedDeliveryRow {
   penjualanId?: string;
   noTandaTerima?: string;
   tandaTerimaId?: string;
+  reloadedFromDeliveryId?: string;
+  isPendingReload?: boolean;
+  isSaldoAwal?: boolean;
 }
 
 interface StagedFakturMenyusulRow {
@@ -61,6 +80,7 @@ interface SearchSuggestion {
   rows: Omit<StagedDeliveryRow, 'tempId'>[];
   matchText: string;
   exactCode: string;
+  isSaldoAwal?: boolean;
 }
 
 interface InlineFeedback {
@@ -76,10 +96,20 @@ export function AddDeliveryDrawer({
 }: AddDeliveryDrawerProps) {
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
   const [tandaTerimaList, setTandaTerimaList] = useState<TandaTerimaItem[]>([]);
+  const [setoranList, setSetoranList] = useState<SetoranPengantaranItem[]>([]);
+  const [openingPendingList, setOpeningPendingList] = useState<OpeningPendingItem[]>([]);
+  const [pendingStatusMap, setPendingStatusMap] = useState<
+    Record<string, FakturPendingStatusRecord>
+  >({});
+  const [returFull, setReturFull] = useState<ReturFullLookup>(() => ({
+    byFaktur: new Set(),
+    byPenjualanId: new Set(),
+  }));
   const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
 
   // Mode: 'reguler' (tarik faktur) vs 'kanvas' (1 baris induk lintas hari)
   const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>('reguler');
+  const [searchScope, setSearchScope] = useState<SearchScopeFilter>('all');
 
   // Header Muatan fields
   const [tglMuat, setTglMuat] = useState<string>(getTodayISO());
@@ -118,14 +148,19 @@ export function AddDeliveryDrawer({
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Load fresh Penjualan, Tanda Terima & Master Divisi each time drawer opens
+  // Load fresh Penjualan, Tanda Terima, Setoran, Opening Pending, Retur Full & Master Divisi each time drawer opens
   useEffect(() => {
     if (!open) return;
     const divs = loadMasterDivisi();
     setPenjualanList(loadPenjualanFromStorage());
     setTandaTerimaList(loadTandaTerimaFromStorage());
+    setSetoranList(loadSetoranPengantaranFromStorage());
+    setOpeningPendingList(loadOpeningPendingItems());
+    setPendingStatusMap(loadFakturPendingStatusMap());
+    setReturFull(loadReturFullLookup());
     setMasterDivisi(divs);
     setDeliveryMode('reguler');
+    setSearchScope('all');
     setTglMuat(getTodayISO());
     setRit('Rit 1');
     setPic('');
@@ -283,11 +318,90 @@ export function AddDeliveryDrawer({
     [penjualanList, tandaTerimaList]
   );
 
-  // Build unified multi-source autocomplete index (Tanda Terima + No Rekap + No Faktur satuan)
+  // Strict availability context: blocks active/settled/retur invoices & opens all Pending (incl. Saldo Awal)
+  const availability = useMemo(
+    () =>
+      buildDeliveryAvailabilityContext({
+        deliveries: existingItems,
+        setoranList,
+        penjualanList,
+        tandaTerimaList,
+        openingPendingList,
+        pendingStatusMap,
+        returFull,
+      }),
+    [
+      existingItems,
+      setoranList,
+      penjualanList,
+      tandaTerimaList,
+      openingPendingList,
+      pendingStatusMap,
+      returFull,
+    ]
+  );
+
+  // Build unified multi-source autocomplete index:
+  // Pending (incl. Saldo Awal) + Tanda Terima (eligible only) + No Rekap (eligible + pending) + No Faktur satuan
   const allSuggestions = useMemo<SearchSuggestion[]>(() => {
     const results: SearchSuggestion[] = [];
 
-    // 1. Category A: Nomor Tanda Terima (from skppf_tanda_terima — strictly pulls Jumlah Manual)
+    const pendingToStagedRow = (
+      cand: PendingDeliveryCandidate
+    ): Omit<StagedDeliveryRow, 'tempId'> => ({
+      posoMw: cand.posoMw || '-',
+      divisi: cand.divisi || '-',
+      noRekap: cand.noRekap || '-',
+      noFaktur: cand.noFaktur,
+      namaToko: cand.namaToko || '-',
+      area: cand.area || '-',
+      tglFaktur: cand.tglFaktur || getTodayISO(),
+      jumlah: cand.pendingNominal,
+      keterangan: DELIVERY_RELOAD_IN_PROGRESS_LABEL,
+      penjualanId: cand.penjualanId,
+      noTandaTerima: cand.noTandaTerima,
+      tandaTerimaId: cand.tandaTerimaId,
+      reloadedFromDeliveryId: cand.sourceDeliveryId,
+      isPendingReload: true,
+      isSaldoAwal: cand.isSaldoAwal,
+    });
+
+    // 0. Category Pending: Semua Faktur Pending siap muat ulang (Setoran Pengantaran + Saldo Awal Delivery + Saldo Awal Pending)
+    availability.pendingCandidates.forEach((cand) => {
+      const divisi = cand.divisi || '-';
+      const noRekap = cand.noRekap || '-';
+      const primaryLabel = `${divisi} - ${noRekap} - ${cand.noFaktur}`;
+      const infoParts: string[] = [cand.namaToko || '-'];
+      if (cand.isSaldoAwal) infoParts.push('Saldo Awal');
+      infoParts.push('Sisa Pending');
+      if (cand.ketPending) infoParts.push(cand.ketPending);
+
+      results.push({
+        key: cand.key,
+        type: 'pending',
+        primaryLabel,
+        secondaryInfo: infoParts.join(' · '),
+        totalNominal: cand.pendingNominal,
+        rows: [pendingToStagedRow(cand)],
+        exactCode: cand.noFaktur.toLowerCase(),
+        isSaldoAwal: cand.isSaldoAwal,
+        matchText: [
+          'pending muat ulang',
+          cand.isSaldoAwal ? 'saldo awal' : '',
+          divisi,
+          noRekap,
+          cand.noFaktur,
+          cand.namaToko,
+          cand.area,
+          cand.ketPending,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase(),
+      });
+    });
+
+    // 1. Category A: Nomor Tanda Terima (hanya tampilkan faktur tersisa/pending; sembunyikan TT jika semua sudah dimuat/selesai)
     const ttGroups = new Map<string, TandaTerimaItem[]>();
     tandaTerimaList.forEach((tt) => {
       const key = tt.noTandaTerima.trim();
@@ -299,27 +413,55 @@ export function AddDeliveryDrawer({
     });
 
     ttGroups.forEach((groupItems, noTT) => {
-      const uniqueDivisi = Array.from(
-        new Set(groupItems.map((i) => i.divisi.trim()).filter(Boolean))
-      );
-      const uniqueStores = Array.from(
-        new Set(groupItems.map((i) => i.namaToko.trim()).filter(Boolean))
-      );
+      const eligibleRows: Omit<StagedDeliveryRow, 'tempId'>[] = [];
+      let pendingInsideCount = 0;
 
-      const rows: Omit<StagedDeliveryRow, 'tempId'>[] = groupItems.map((tt) => {
+      groupItems.forEach((tt) => {
+        const normF = normSyncKey(tt.noFaktur);
+        if (!normF) return;
+
+        // Skip Retur Full
+        if (
+          (tt.penjualanId && availability.returFull.byPenjualanId.has(tt.penjualanId)) ||
+          availability.returFull.byFaktur.has(normF)
+        ) {
+          return;
+        }
+        // Skip jika faktur sedang dalam pengantaran aktif
+        if (availability.blockedActiveFakturs.has(normF)) return;
+
+        // Cek apakah item TT ini sedang berstatus Pending siap muat ulang
+        const pendingTT = availability.pendingByTandaTerimaId.get(tt.id);
+        if (pendingTT) {
+          pendingInsideCount += 1;
+          eligibleRows.push(pendingToStagedRow(pendingTT));
+          return;
+        }
+
+        // Skip jika item TT ini sudah dimuat/selesai, atau faktur sudah selesai penuh via non-TT
+        const ttFKey = makeTTFakturKey(noTT, tt.noFaktur);
+        if (
+          availability.blockedTandaTerimaIds.has(tt.id) ||
+          (ttFKey && availability.blockedTandaTerimaFakturKeys.has(ttFKey)) ||
+          availability.blockedSettledFakturs.has(normF)
+        ) {
+          return;
+        }
+
         const linkedPenjualan =
           (tt.penjualanId ? penjualanLookup.byId.get(tt.penjualanId) : undefined) ??
-          penjualanLookup.byFaktur.get(tt.noFaktur.trim().toLowerCase());
+          penjualanLookup.byFaktur.get(normF);
 
-        // Strictly pull Jumlah Manual & metadata directly from Tanda Terima (works even without Penjualan)
         const resolvedJumlah = Math.max(0, Number(tt.jumlahManual) || 0);
+        if (resolvedJumlah <= 0) return;
+
         const ttArea = tt.area?.trim();
         const resolvedArea =
           (ttArea && ttArea !== '-' ? ttArea : undefined) ?? linkedPenjualan?.area ?? '-';
         const resolvedTglFaktur =
           tt.tglFaktur?.trim() || linkedPenjualan?.tglFaktur || tt.tglTandaTerima;
 
-        return {
+        eligibleRows.push({
           posoMw: linkedPenjualan?.posoMw?.trim() || '-',
           divisi: tt.divisi?.trim() || linkedPenjualan?.divisi || '-',
           noRekap: tt.noRekap?.trim() || linkedPenjualan?.noRekap || '-',
@@ -328,64 +470,122 @@ export function AddDeliveryDrawer({
           area: resolvedArea,
           tglFaktur: resolvedTglFaktur,
           jumlah: resolvedJumlah,
-          keterangan: tt.keterangan || '',
+          keterangan: tt.keterangan?.trim() || DELIVERY_IN_PROGRESS_LABEL,
           penjualanId: tt.penjualanId ?? linkedPenjualan?.id,
           noTandaTerima: noTT,
           tandaTerimaId: tt.id,
-        };
+        });
       });
 
-      const totalNominal = rows.reduce((sum, r) => sum + r.jumlah, 0);
+      // Jika seluruh faktur dalam Tanda Terima sudah terkirim / sedang dalam pengantaran, sembunyikan total!
+      if (eligibleRows.length === 0) return;
+
+      const uniqueDivisi = Array.from(
+        new Set(eligibleRows.map((r) => r.divisi.trim()).filter((d) => d && d !== '-'))
+      );
+      const uniqueStores = Array.from(
+        new Set(eligibleRows.map((r) => r.namaToko.trim()).filter((s) => s && s !== '-'))
+      );
+      const totalNominal = eligibleRows.reduce((sum, r) => sum + r.jumlah, 0);
       const divisiText = uniqueDivisi.join(', ') || '-';
-      const primaryLabel = `TANDA TERIMA: ${divisiText} - ${noTT} (${rows.length} Faktur)`;
+      const isSubset = eligibleRows.length < groupItems.length;
+      const countLabel = isSubset
+        ? `${eligibleRows.length} Faktur tersisa`
+        : `${eligibleRows.length} Faktur`;
+      const primaryLabel = `TANDA TERIMA: ${divisiText} - ${noTT} (${countLabel})`;
+      const storePreview =
+        uniqueStores.slice(0, 2).join(', ') + (uniqueStores.length > 2 ? ', ...' : '');
+      const extraTags: string[] = [];
+      if (isSubset) {
+        extraTags.push(`${groupItems.length - eligibleRows.length} sudah dimuat/selesai`);
+      }
+      if (pendingInsideCount > 0) {
+        extraTags.push(`${pendingInsideCount} Pending`);
+      }
 
       results.push({
         key: `tt:${noTT}`,
         type: 'tanda_terima',
         primaryLabel,
-        secondaryInfo: uniqueStores.slice(0, 2).join(', ') + (uniqueStores.length > 2 ? ', ...' : ''),
+        secondaryInfo:
+          extraTags.length > 0 ? `${storePreview} · ${extraTags.join(' · ')}` : storePreview,
         totalNominal,
-        rows,
+        rows: eligibleRows,
         exactCode: noTT.toLowerCase(),
         matchText: [
           noTT,
           divisiText,
-          ...rows.map((r) => `${r.noRekap} ${r.noFaktur} ${r.namaToko} ${r.area}`),
+          ...eligibleRows.map((r) => `${r.noRekap} ${r.noFaktur} ${r.namaToko} ${r.area}`),
         ]
           .join(' ')
           .toLowerCase(),
       });
     });
 
-    // 2. Category B: Nomor Rekap (from skppf_penjualan — strictly pulls remaining Sisa Nominal > 0)
-    const rekapGroups = new Map<string, { inv: PenjualanItem; sisaNominal: number; isPartial: boolean }[]>();
+    // 2. Category B: Nomor Rekap (gabungkan Penjualan belum dimuat + Faktur Pending pada No Rekap yang sama)
+    interface RekapBucket {
+      noRekapDisplay: string;
+      totalKnownInvoices: number;
+      rows: Omit<StagedDeliveryRow, 'tempId'>[];
+      seenFakturs: Set<string>;
+      hasPartialTT: boolean;
+      pendingCount: number;
+    }
+
+    const rekapBuckets = new Map<string, RekapBucket>();
+    const ensureBucket = (rawRekap: string): RekapBucket | null => {
+      const clean = rawRekap.trim();
+      const rk = normSyncKey(clean);
+      if (!rk) return null;
+      let bucket = rekapBuckets.get(rk);
+      if (!bucket) {
+        bucket = {
+          noRekapDisplay: clean,
+          totalKnownInvoices: 0,
+          rows: [],
+          seenFakturs: new Set(),
+          hasPartialTT: false,
+          pendingCount: 0,
+        };
+        rekapBuckets.set(rk, bucket);
+      }
+      return bucket;
+    };
+
+    // Pass 1: Penjualan invoices grouped by No Rekap
     penjualanList.forEach((inv) => {
-      const key = inv.noRekap.trim();
-      if (!key || key === '-') return;
+      const bucket = ensureBucket(inv.noRekap);
+      if (!bucket) return;
+      const normF = normSyncKey(inv.noFaktur);
+      if (!normF) return;
+
+      bucket.totalKnownInvoices += 1;
+
+      // Skip Retur Full
+      if (
+        availability.returFull.byPenjualanId.has(inv.id) ||
+        availability.returFull.byFaktur.has(normF)
+      ) {
+        return;
+      }
+      // Skip jika sedang dalam pengantaran aktif atau sudah pernah dimuat/selesai/pending
+      if (
+        availability.blockedActiveFakturs.has(normF) ||
+        availability.blockedFreshPenjualanFakturs.has(normF)
+      ) {
+        return;
+      }
+
       const alloc = allocationMap.get(inv.id);
       const sisaNominal = alloc ? alloc.sisaNominal : Math.max(0, Number(inv.jumlah) || 0);
       if (sisaNominal <= 0) return;
 
-      if (!rekapGroups.has(key)) {
-        rekapGroups.set(key, []);
+      if (alloc && alloc.allocatedManual > 0) {
+        bucket.hasPartialTT = true;
       }
-      rekapGroups.get(key)!.push({
-        inv,
-        sisaNominal,
-        isPartial: Boolean(alloc && alloc.allocatedManual > 0),
-      });
-    });
 
-    rekapGroups.forEach((groupEntries, noRekap) => {
-      const uniqueDivisi = Array.from(
-        new Set(groupEntries.map((e) => e.inv.divisi.trim()).filter(Boolean))
-      );
-      const uniqueStores = Array.from(
-        new Set(groupEntries.map((e) => e.inv.namaToko.trim()).filter(Boolean))
-      );
-      const hasPartial = groupEntries.some((e) => e.isPartial);
-
-      const rows: Omit<StagedDeliveryRow, 'tempId'>[] = groupEntries.map(({ inv, sisaNominal }) => ({
+      bucket.seenFakturs.add(normF);
+      bucket.rows.push({
         posoMw: inv.posoMw?.trim() || '-',
         divisi: inv.divisi || '-',
         noRekap: inv.noRekap || '-',
@@ -394,38 +594,88 @@ export function AddDeliveryDrawer({
         area: inv.area || '-',
         tglFaktur: inv.tglFaktur,
         jumlah: sisaNominal,
-        keterangan: '',
+        keterangan: DELIVERY_IN_PROGRESS_LABEL,
         penjualanId: inv.id,
-      }));
+      });
+    });
 
-      const totalNominal = rows.reduce((sum, r) => sum + r.jumlah, 0);
+    // Pass 2: Merge eligible Pending candidates (termasuk Saldo Awal Delivery!) yang memiliki No Rekap
+    availability.pendingCandidates.forEach((cand) => {
+      const bucket = ensureBucket(cand.noRekap);
+      if (!bucket) return;
+      const normF = normSyncKey(cand.noFaktur);
+      if (!normF || bucket.seenFakturs.has(normF)) return;
+
+      bucket.seenFakturs.add(normF);
+      if (cand.isSaldoAwal) {
+        bucket.totalKnownInvoices += 1;
+      }
+      bucket.pendingCount += 1;
+      bucket.rows.push(pendingToStagedRow(cand));
+    });
+
+    rekapBuckets.forEach((bucket) => {
+      // Jika seluruh faktur pada No Rekap ini sudah dimuat / selesai, sembunyikan total!
+      if (bucket.rows.length === 0) return;
+
+      const uniqueDivisi = Array.from(
+        new Set(bucket.rows.map((r) => r.divisi.trim()).filter((d) => d && d !== '-'))
+      );
+      const uniqueStores = Array.from(
+        new Set(bucket.rows.map((r) => r.namaToko.trim()).filter((s) => s && s !== '-'))
+      );
+
+      const totalNominal = bucket.rows.reduce((sum, r) => sum + r.jumlah, 0);
       const divisiText = uniqueDivisi.join(', ') || '-';
-      const primaryLabel = `REKAP: ${divisiText} - ${noRekap} (${rows.length} Faktur)`;
+      const isSubset = bucket.rows.length < bucket.totalKnownInvoices;
+      const countLabel = isSubset
+        ? `${bucket.rows.length} Faktur tersisa`
+        : `${bucket.rows.length} Faktur`;
+      const primaryLabel = `REKAP: ${divisiText} - ${bucket.noRekapDisplay} (${countLabel})`;
       const storePreview =
         uniqueStores.slice(0, 2).join(', ') + (uniqueStores.length > 2 ? ', ...' : '');
+      const extraTags: string[] = [];
+      if (bucket.pendingCount > 0) extraTags.push(`${bucket.pendingCount} Pending`);
+      if (bucket.hasPartialTT) extraTags.push('Sisa belum TT');
+      if (isSubset) {
+        extraTags.push(`${bucket.totalKnownInvoices - bucket.rows.length} sudah terkirim/dimuat`);
+      }
 
       results.push({
-        key: `rekap:${noRekap}`,
+        key: `rekap:${bucket.noRekapDisplay}`,
         type: 'rekap',
         primaryLabel,
-        secondaryInfo: hasPartial ? `${storePreview} · Sisa belum TT` : storePreview,
+        secondaryInfo:
+          extraTags.length > 0 ? `${storePreview} · ${extraTags.join(' · ')}` : storePreview,
         totalNominal,
-        rows,
-        exactCode: noRekap.toLowerCase(),
+        rows: bucket.rows,
+        exactCode: bucket.noRekapDisplay.toLowerCase(),
         matchText: [
-          noRekap,
+          bucket.noRekapDisplay,
           divisiText,
-          ...rows.map((r) => `${r.noFaktur} ${r.namaToko} ${r.area}`),
+          bucket.pendingCount > 0 ? 'pending' : '',
+          ...bucket.rows.map((r) => `${r.noFaktur} ${r.namaToko} ${r.area}`),
         ]
+          .filter(Boolean)
           .join(' ')
           .toLowerCase(),
       });
     });
 
-    // 3. Category C: Nomor Faktur satuan (from skppf_penjualan — pulls remaining Sisa Nominal > 0)
+    // 3. Category C: Nomor Faktur satuan (hanya Penjualan belum dimuat & bukan Retur/Selesai/Dalam Pengantaran/Pending)
     penjualanList.forEach((inv) => {
       const noFaktur = inv.noFaktur.trim();
-      if (!noFaktur || noFaktur === '-') return;
+      const normF = normSyncKey(noFaktur);
+      if (!normF) return;
+
+      if (
+        availability.returFull.byPenjualanId.has(inv.id) ||
+        availability.returFull.byFaktur.has(normF) ||
+        availability.blockedActiveFakturs.has(normF) ||
+        availability.blockedFreshPenjualanFakturs.has(normF)
+      ) {
+        return;
+      }
 
       const alloc = allocationMap.get(inv.id);
       const sisaNominal = alloc ? alloc.sisaNominal : Math.max(0, Number(inv.jumlah) || 0);
@@ -454,7 +704,7 @@ export function AddDeliveryDrawer({
             area: inv.area || '-',
             tglFaktur: inv.tglFaktur,
             jumlah: sisaNominal,
-            keterangan: '',
+            keterangan: DELIVERY_IN_PROGRESS_LABEL,
             penjualanId: inv.id,
           },
         ],
@@ -464,20 +714,25 @@ export function AddDeliveryDrawer({
     });
 
     return results;
-  }, [penjualanList, tandaTerimaList, penjualanLookup, allocationMap]);
+  }, [penjualanList, tandaTerimaList, penjualanLookup, allocationMap, availability]);
 
-  // Filter suggestions based on searchText
+  // Filter suggestions based on searchScope & searchText
   const filteredSuggestions = useMemo(() => {
+    const scoped =
+      searchScope === 'pending'
+        ? allSuggestions.filter((s) => s.type === 'pending')
+        : allSuggestions;
+
     const q = searchText.trim().toLowerCase();
     if (!q) {
-      return allSuggestions.slice(0, 25);
+      return scoped.slice(0, 30);
     }
 
-    const matched = allSuggestions.filter(
+    const matched = scoped.filter(
       (s) => s.primaryLabel.toLowerCase().includes(q) || s.matchText.includes(q)
     );
 
-    // Prioritize exact code match first, then Tanda Terima -> Rekap -> Faktur
+    // Prioritize exact code match first, then Pending -> Tanda Terima -> Rekap -> Faktur
     return matched
       .sort((a, b) => {
         const aExact = a.exactCode === q || a.primaryLabel.toLowerCase() === q ? 0 : 1;
@@ -485,14 +740,15 @@ export function AddDeliveryDrawer({
         if (aExact !== bExact) return aExact - bExact;
 
         const order: Record<SuggestionType, number> = {
-          tanda_terima: 0,
-          rekap: 1,
-          faktur: 2,
+          pending: 0,
+          tanda_terima: 1,
+          rekap: 2,
+          faktur: 3,
         };
         return order[a.type] - order[b.type];
       })
-      .slice(0, 30);
-  }, [allSuggestions, searchText]);
+      .slice(0, 35);
+  }, [allSuggestions, searchText, searchScope]);
 
   // Reset highlighted index when results change
   useEffect(() => {
@@ -545,11 +801,13 @@ export function AddDeliveryDrawer({
     } else {
       setStagedRows((prev) => [...prev, ...toAdd]);
       const sourceText =
-        suggestion.type === 'tanda_terima'
-          ? 'Tanda Terima'
-          : suggestion.type === 'rekap'
-            ? 'No Rekap'
-            : 'Faktur';
+        suggestion.type === 'pending'
+          ? 'Faktur Pending (Muat Ulang)'
+          : suggestion.type === 'tanda_terima'
+            ? 'Tanda Terima'
+            : suggestion.type === 'rekap'
+              ? 'No Rekap'
+              : 'Faktur';
       showFeedback(
         'success',
         `${toAdd.length} faktur dari ${sourceText} berhasil ditambahkan ke daftar muatan.`
@@ -579,7 +837,10 @@ export function AddDeliveryDrawer({
 
     const q = searchText.trim().toLowerCase();
     if (!q) {
-      showFeedback('error', 'Ketik atau pilih No Tanda Terima, No Rekap, atau No Faktur terlebih dahulu.');
+      showFeedback(
+        'error',
+        'Ketik atau pilih No Tanda Terima, No Rekap, Faktur Pending, atau No Faktur terlebih dahulu.'
+      );
       searchInputRef.current?.focus();
       return;
     }
@@ -590,7 +851,12 @@ export function AddDeliveryDrawer({
       ) ?? filteredSuggestions[highlightedIdx] ?? filteredSuggestions[0];
 
     if (!exactMatch) {
-      showFeedback('error', `Data "${searchText.trim()}" tidak ditemukan di Penjualan maupun Tanda Terima.`);
+      const blockedReason = availability.blockedActiveFakturs.has(q)
+        ? `Faktur "${searchText.trim()}" sedang Dalam Pengantaran pada muatan lain sehingga tidak dapat dimuat ulang.`
+        : availability.blockedSettledFakturs.has(q)
+          ? `Faktur "${searchText.trim()}" sudah selesai terkirim / lunas / Retur Full sehingga disembunyikan dari daftar muat.`
+          : `Data "${searchText.trim()}" tidak ditemukan atau seluruh fakturnya sudah terkirim / sedang dalam pengantaran.`;
+      showFeedback('error', blockedReason);
       return;
     }
 
@@ -787,11 +1053,14 @@ export function AddDeliveryDrawer({
       namaToko: row.namaToko,
       area: row.area,
       jumlah: row.jumlah,
-      keterangan: row.keterangan,
+      keterangan:
+        row.keterangan?.trim() ||
+        (row.isPendingReload ? DELIVERY_RELOAD_IN_PROGRESS_LABEL : DELIVERY_IN_PROGRESS_LABEL),
       divisi: row.divisi,
       penjualanId: row.penjualanId,
       noTandaTerima: row.noTandaTerima,
       tandaTerimaId: row.tandaTerimaId,
+      reloadedFromDeliveryId: row.reloadedFromDeliveryId,
     }));
 
     onSave(created);
@@ -800,8 +1069,21 @@ export function AddDeliveryDrawer({
 
   if (!open) return null;
 
-  const renderCategoryTag = (type: SuggestionType) => {
+  const renderCategoryTag = (type: SuggestionType, isSaldoAwal?: boolean) => {
     switch (type) {
+      case 'pending':
+        return (
+          <span className="inline-flex items-center gap-1 shrink-0">
+            <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-wide uppercase rounded bg-amber-100 text-amber-900 border border-amber-300">
+              Pending
+            </span>
+            {isSaldoAwal && (
+              <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold tracking-wide rounded bg-orange-50 text-orange-800 border border-orange-200">
+                Saldo Awal
+              </span>
+            )}
+          </span>
+        );
       case 'tanda_terima':
         return (
           <span className="inline-block px-1.5 py-0.5 text-[10px] font-bold tracking-wide uppercase rounded bg-indigo-50 text-indigo-800 border border-indigo-200 shrink-0">
@@ -1478,14 +1760,49 @@ export function AddDeliveryDrawer({
               </div>
             ) : (
               <>
-            {/* 1. Input Pencarian Multi-Sumber ("No Rekap/Faktur") + Tombol ADD */}
+            {/* 1. Input Pencarian Multi-Sumber ("No Rekap/Faktur/Pending") + Tombol ADD */}
             <div className="space-y-2">
-              <label
-                htmlFor="dlv-multi-search"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                No Rekap/Faktur
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="dlv-multi-search"
+                  className="block text-xs font-semibold text-slate-800"
+                >
+                  No Rekap / No Faktur / Tanda Terima / Faktur Pending
+                </label>
+
+                <div className="inline-flex items-center gap-1 bg-slate-100 border border-slate-200 rounded-md p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchScope('all');
+                      setDropdownOpen(true);
+                      searchInputRef.current?.focus();
+                    }}
+                    className={`px-2 py-0.5 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                      searchScope === 'all'
+                        ? 'bg-white text-blue-800 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Semua Siap Muat ({allSuggestions.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchScope('pending');
+                      setDropdownOpen(true);
+                      searchInputRef.current?.focus();
+                    }}
+                    className={`px-2 py-0.5 text-[11px] font-semibold rounded transition-colors cursor-pointer ${
+                      searchScope === 'pending'
+                        ? 'bg-amber-100 text-amber-900 shadow-xs'
+                        : 'text-amber-800 hover:bg-amber-50'
+                    }`}
+                  >
+                    Faktur Pending ({availability.pendingCandidates.length})
+                  </button>
+                </div>
+              </div>
 
               <div ref={searchContainerRef} className="relative">
                 <div className="flex items-center gap-2">
@@ -1505,7 +1822,11 @@ export function AddDeliveryDrawer({
                       }}
                       onKeyDown={handleSearchKeyDown}
                       autoComplete="off"
-                      placeholder="Ketik No Tanda Terima, No Rekap, atau No Faktur satuan..."
+                      placeholder={
+                        searchScope === 'pending'
+                          ? 'Cari Faktur Pending / Saldo Awal Delivery (No Faktur, Toko, Rekap)...'
+                          : 'Ketik No Tanda Terima, No Rekap, Faktur Pending, atau No Faktur...'
+                      }
                       className="w-full pl-9 pr-8 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 transition-colors"
                     />
                     {searchText && (
@@ -1540,7 +1861,9 @@ export function AddDeliveryDrawer({
                   <div className="absolute z-30 mt-1 w-full bg-white border border-slate-300 rounded-md shadow-xl max-h-72 overflow-y-auto divide-y divide-slate-100">
                     {filteredSuggestions.length === 0 ? (
                       <div className="px-3.5 py-4 text-xs text-slate-500 text-center">
-                        Tidak ditemukan No Tanda Terima, No Rekap, atau No Faktur yang cocok.
+                        {searchScope === 'pending'
+                          ? 'Tidak ada Faktur Pending / Saldo Awal yang siap dimuat ulang.'
+                          : 'Tidak ditemukan faktur yang siap dimuat (faktur yang sudah terkirim / sedang dalam pengantaran otomatis disembunyikan).'}
                       </div>
                     ) : (
                       filteredSuggestions.map((item, idx) => {
@@ -1561,7 +1884,7 @@ export function AddDeliveryDrawer({
                           >
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex items-center gap-2 flex-wrap">
-                                {renderCategoryTag(item.type)}
+                                {renderCategoryTag(item.type, item.isSaldoAwal)}
                                 <span className="text-xs font-mono font-semibold text-slate-900 break-all">
                                   {item.primaryLabel}
                                 </span>
@@ -1717,7 +2040,14 @@ export function AddDeliveryDrawer({
 
                           {/* 6. No Faktur */}
                           <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
-                            {row.noFaktur}
+                            <div className="flex items-center gap-1.5">
+                              <span>{row.noFaktur}</span>
+                              {row.isPendingReload && (
+                                <span className="inline-block px-1.5 py-0.5 text-[10px] font-sans font-bold uppercase rounded bg-amber-100 text-amber-900 border border-amber-300">
+                                  Pending
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {/* 7. Nama Toko */}

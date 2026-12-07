@@ -42,6 +42,8 @@ export interface DeliveryItem {
   tandaTerimaId?: string;
   /** ID batch sesi import Excel/CSV untuk pelacakan & rollback */
   import_batch_id?: string;
+  /** ID baris Delivery sebelumnya apabila baris ini merupakan muat ulang dari faktur Pending */
+  reloadedFromDeliveryId?: string;
 }
 
 export function isKanvasParentDelivery(
@@ -67,8 +69,10 @@ export const DELIVERY_STORAGE_KEY = 'skppf_delivery';
 export const RIT_SUGGESTIONS = ['Rit 1', 'Rit 2', 'Rit 3', 'Rit 4', 'Rit 5', 'Kanvas'] as const;
 
 export const DELIVERY_KETERANGAN_SUGGESTIONS = [
-  'Terkirim',
   'Dalam Pengantaran',
+  'Selesai',
+  'Pending / Siap Muat Ulang',
+  'Terkirim',
   'Pending',
   'Retur Sebagian',
   'Toko Tutup',

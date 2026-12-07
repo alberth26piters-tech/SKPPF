@@ -32,6 +32,13 @@ import {
   isMergedDelivery,
   RIT_SUGGESTIONS,
 } from '../../types/delivery';
+import {
+  DELIVERY_DONE_LABEL,
+  DELIVERY_IN_PROGRESS_LABEL,
+  PENDING_READY_PREFIX,
+  PENDING_RELOADED_PREFIX,
+  syncDeliveryStatusesFromSetoran,
+} from '../../utils/deliveryPendingSync';
 import { downloadDeliveryTemplate, makeDeliveryDuplicateKey } from '../../utils/excelDelivery';
 import { exportDeliveryToExcel } from '../../utils/excelExports';
 import {
@@ -45,7 +52,10 @@ import { ImportDeliveryModal } from './ImportDeliveryModal';
 import { TautkanFakturModal } from './TautkanFakturModal';
 
 export function DeliveryModule() {
-  const [items, setItems] = useState<DeliveryItem[]>(() => loadDeliveryFromStorage());
+  const [items, setItems] = useState<DeliveryItem[]>(() => {
+    const initial = loadDeliveryFromStorage();
+    return syncDeliveryStatusesFromSetoran(undefined, initial).deliveries;
+  });
   const [searchQuery, setSearchQuery] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -200,8 +210,9 @@ export function DeliveryModule() {
       removedSetoranCount = cascadeResult.removedCount;
     }
 
-    setItems(sanitized);
     saveDeliveryToStorage(sanitized);
+    const { deliveries: syncedAfterEdit } = syncDeliveryStatusesFromSetoran(undefined, sanitized);
+    setItems(syncedAfterEdit);
     setDraftItems([]);
     setIsEditing(false);
 
@@ -234,10 +245,11 @@ export function DeliveryModule() {
 
   const handleSaveNewDelivery = (newEntries: DeliveryItem[]) => {
     const updated = [...newEntries, ...items];
-    setItems(updated);
     saveDeliveryToStorage(updated);
+    const { deliveries: syncedAfterAdd } = syncDeliveryStatusesFromSetoran(undefined, updated);
+    setItems(syncedAfterAdd);
     if (isEditing) {
-      setDraftItems(updated.map((row) => ({ ...row })));
+      setDraftItems(syncedAfterAdd.map((row) => ({ ...row })));
     }
     setCurrentPage(1);
     const first = newEntries[0];
@@ -874,9 +886,50 @@ export function DeliveryModule() {
                           aria-label="Keterangan"
                           className="w-full px-2 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                         />
-                      ) : (
-                        <span className="text-slate-700">{row.keterangan || '-'}</span>
-                      )}
+                      ) : (() => {
+                        const ket = (row.keterangan || '').trim();
+                        if (ket.startsWith(PENDING_READY_PREFIX)) {
+                          const detail = ket.slice(PENDING_READY_PREFIX.length).trim();
+                          return (
+                            <div className="flex flex-col items-start gap-0.5">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 whitespace-nowrap">
+                                {PENDING_READY_PREFIX}
+                              </span>
+                              {detail && (
+                                <span className="text-[11px] text-amber-800">{detail}</span>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (ket.startsWith(PENDING_RELOADED_PREFIX)) {
+                          const detail = ket.slice(PENDING_RELOADED_PREFIX.length).trim();
+                          return (
+                            <div className="flex flex-col items-start gap-0.5">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 whitespace-nowrap">
+                                {PENDING_RELOADED_PREFIX}
+                              </span>
+                              {detail && (
+                                <span className="text-[11px] text-slate-500">{detail}</span>
+                              )}
+                            </div>
+                          );
+                        }
+                        if (ket === DELIVERY_DONE_LABEL) {
+                          return (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                              {DELIVERY_DONE_LABEL}
+                            </span>
+                          );
+                        }
+                        if (ket.startsWith(DELIVERY_IN_PROGRESS_LABEL)) {
+                          return (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200 whitespace-nowrap">
+                              {ket}
+                            </span>
+                          );
+                        }
+                        return <span className="text-slate-700">{ket || '-'}</span>;
+                      })()}
                     </td>
 
                     {/* Hapus baris (Mode Edit) */}

@@ -29,6 +29,7 @@ import {
   SetoranPengantaranItem,
 } from '../../types/setoranPengantaran';
 import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
+import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 
 const NUMERIC_COLUMNS: { key: SetoranNumericField; label: string }[] = [
@@ -370,6 +371,7 @@ export function LaporanSetoranPengantaranModule() {
     updatedByDeliveryId.forEach((item) => merged.push(item));
 
     saveSetoranPengantaranToStorage(merged);
+    syncDeliveryStatusesFromSetoran(merged);
     setAllStoredItems(merged);
     setRows(sanitized);
     setDraftRows([]);

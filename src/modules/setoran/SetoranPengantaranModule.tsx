@@ -25,6 +25,7 @@ import {
 import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { exportSetoranMuatanPreviewToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import {
@@ -289,6 +290,7 @@ export function SetoranPengantaranModule({
       aje: 0,
       saldo: 0,
       selesaiCount: 0,
+      selesaiPendingCount: 0,
       belumSelesaiCount: 0,
     };
 
@@ -303,6 +305,7 @@ export function SetoranPengantaranModule({
       acc.aje += r.aje;
       acc.saldo += r.saldo;
       if (r.status === 'Selesai') acc.selesaiCount += 1;
+      else if (r.status === 'Selesai (Ada Pending)') acc.selesaiPendingCount += 1;
       else acc.belumSelesaiCount += 1;
     });
 
@@ -361,8 +364,9 @@ export function SetoranPengantaranModule({
       nextMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(nextMap);
+    setDeliveryList(loadDeliveryFromStorage());
     triggerNotice(
-      `Setoran ${savedCount} faktur berhasil disimpan — rekap muatan & status otomatis diperbarui.`
+      `Setoran ${savedCount} faktur berhasil disimpan — rekap muatan & status Delivery otomatis diperbarui.`
     );
   };
 
@@ -372,6 +376,7 @@ export function SetoranPengantaranModule({
       nextMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(nextMap);
+    setDeliveryList(loadDeliveryFromStorage());
     triggerNotice(message);
   };
 
@@ -402,6 +407,9 @@ export function SetoranPengantaranModule({
       confirmDeleteMuatan.deliveryIds,
       confirmDeleteMuatan
     );
+    const { deliveries: syncedDeliveries } = syncDeliveryStatusesFromSetoran(remaining);
+    setDeliveryList(syncedDeliveries);
+
     const nextMap = new Map<string, SetoranPengantaranItem>();
     remaining.forEach((item) => {
       nextMap.set(item.deliveryId, item);
@@ -434,11 +442,19 @@ export function SetoranPengantaranModule({
             <span className="text-emerald-700 font-medium">
               {summaryTotals.selesaiCount} Selesai
             </span>
+            {summaryTotals.selesaiPendingCount > 0 && (
+              <>
+                <span aria-hidden="true" className="mx-1.5">·</span>
+                <span className="text-amber-700 font-medium">
+                  {summaryTotals.selesaiPendingCount} Selesai (Ada Pending)
+                </span>
+              </>
+            )}
             <span aria-hidden="true" className="mx-1.5">·</span>
             <span
               className={
                 summaryTotals.belumSelesaiCount > 0
-                  ? 'text-amber-700 font-medium'
+                  ? 'text-red-700 font-medium'
                   : 'text-slate-500'
               }
             >
@@ -572,6 +588,7 @@ export function SetoranPengantaranModule({
                         <option value="">Semua Status</option>
                         <option value="Belum Selesai">Belum Selesai</option>
                         <option value="Selesai">Selesai</option>
+                        <option value="Selesai (Ada Pending)">Selesai (Ada Pending)</option>
                       </select>
                     </div>
                   </div>
@@ -792,6 +809,7 @@ export function SetoranPengantaranModule({
                     paginatedMuatan.map((row, idx) => {
                       const isSelected = selectedGroupKey === row.groupKey;
                       const isSelesai = row.status === 'Selesai';
+                      const isSelesaiPending = row.status === 'Selesai (Ada Pending)';
 
                       return (
                         <tr
@@ -974,7 +992,9 @@ export function SetoranPengantaranModule({
                                 className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border ${
                                   isSelesai
                                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                    : 'bg-red-50 text-red-700 border-red-200'
+                                    : isSelesaiPending
+                                      ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                      : 'bg-red-50 text-red-700 border-red-200'
                                 }`}
                               >
                                 {row.status}

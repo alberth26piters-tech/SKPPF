@@ -196,3 +196,306 @@ export async function parsePenjualanFile(file: File): Promise<ParseResult> {
 
   return { items, skippedRows, warnings };
 }
+
+/**
+ * Normalize No Faktur for duplicate detection (case-insensitive & space-insensitive).
+ * Returns empty string for blank or placeholder "-" values.
+ */
+export function normalizePenjualanFakturKey(raw?: string | null): string {
+  const cleaned = (raw ?? '').trim().replace(/\s+/g, '').toUpperCase();
+  return !cleaned || cleaned === '-' ? '' : cleaned;
+}
+
+export type DuplicateReason = 'database' | 'intra_file' | 'both';
+
+export interface QuarantinedDuplicateItem {
+  quarantineId: string;
+  incoming: PenjualanItem;
+  existing: PenjualanItem;
+  reason: DuplicateReason;
+  statusLabel: string;
+  normalizedFaktur: string;
+}
+
+export interface DuplicatePartitionResult {
+  validItems: PenjualanItem[];
+  quarantinedItems: QuarantinedDuplicateItem[];
+}
+
+/**
+ * Separate parsed Penjualan import rows into:
+ * 1. `validItems`: new unique invoices ready to be saved immediately
+ * 2. `quarantinedItems`: duplicate No Faktur rows (against database and/or within the same import)
+ *    held back for explicit user review & approval.
+ */
+export function partitionPenjualanDuplicates(params: {
+  incomingItems: PenjualanItem[];
+  existingItems: PenjualanItem[];
+  importMode: 'append' | 'replace';
+  sourceType: 'file' | 'paste';
+}): DuplicatePartitionResult {
+  const { incomingItems, existingItems, importMode, sourceType } = params;
+
+  const existingByFaktur = new Map<string, PenjualanItem>();
+  if (importMode === 'append') {
+    existingItems.forEach((inv) => {
+      const key = normalizePenjualanFakturKey(inv.noFaktur);
+      if (key && !existingByFaktur.has(key)) {
+        existingByFaktur.set(key, inv);
+      }
+    });
+  }
+
+  const seenInBatch = new Map<string, PenjualanItem>();
+  const validItems: PenjualanItem[] = [];
+  const quarantinedItems: QuarantinedDuplicateItem[] = [];
+  const intraLabel =
+    sourceType === 'paste' ? 'Dobel di dalam data paste' : 'Dobel di dalam file Excel';
+
+  incomingItems.forEach((row, idx) => {
+    const normF = normalizePenjualanFakturKey(row.noFaktur);
+    if (!normF) {
+      validItems.push(row);
+      return;
+    }
+
+    const dbMatch = existingByFaktur.get(normF);
+    const batchMatch = seenInBatch.get(normF);
+
+    if (dbMatch && batchMatch) {
+      quarantinedItems.push({
+        quarantineId: `q-${idx}-${row.id}`,
+        incoming: row,
+        existing: dbMatch,
+        reason: 'both',
+        statusLabel:
+          sourceType === 'paste'
+            ? 'Sudah ada di database & dobel di paste'
+            : 'Sudah ada di database & dobel di file',
+        normalizedFaktur: normF,
+      });
+      return;
+    }
+
+    if (dbMatch) {
+      seenInBatch.set(normF, row);
+      quarantinedItems.push({
+        quarantineId: `q-${idx}-${row.id}`,
+        incoming: row,
+        existing: dbMatch,
+        reason: 'database',
+        statusLabel: 'Sudah ada di database',
+        normalizedFaktur: normF,
+      });
+      return;
+    }
+
+    if (batchMatch) {
+      quarantinedItems.push({
+        quarantineId: `q-${idx}-${row.id}`,
+        incoming: row,
+        existing: batchMatch,
+        reason: 'intra_file',
+        statusLabel: intraLabel,
+        normalizedFaktur: normF,
+      });
+      return;
+    }
+
+    seenInBatch.set(normF, row);
+    validItems.push(row);
+  });
+
+  return { validItems, quarantinedItems };
+}
+
+function splitDelimitedLine(line: string, delimiter: string): string[] {
+  if (delimiter === '\t') {
+    return line.split('\t').map((cell) => cell.trim());
+  }
+
+  const cells: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function detectDelimiter(lines: string[]): string {
+  const sample = lines.slice(0, 5);
+  const tabCount = sample.reduce((sum, l) => sum + (l.split('\t').length - 1), 0);
+  if (tabCount > 0) return '\t';
+  const semiCount = sample.reduce((sum, l) => sum + (l.split(';').length - 1), 0);
+  const commaCount = sample.reduce((sum, l) => sum + (l.split(',').length - 1), 0);
+  return semiCount >= commaCount && semiCount > 0 ? ';' : ',';
+}
+
+const KNOWN_HEADER_ALIASES = new Set([
+  'posomw',
+  'wilayah',
+  'cabang',
+  'poso',
+  'mw',
+  'divisi',
+  'division',
+  'principal',
+  'brand',
+  'tglfaktur',
+  'tanggalfaktur',
+  'tanggal',
+  'tgl',
+  'date',
+  'norekap',
+  'rekap',
+  'nomorrekap',
+  'nofaktur',
+  'faktur',
+  'nomorfaktur',
+  'invoice',
+  'noinvoice',
+  'namatoko',
+  'toko',
+  'pelanggan',
+  'customer',
+  'outlet',
+  'area',
+  'daerah',
+  'lokasi',
+  'kecamatan',
+  'kota',
+  'jumlah',
+  'nominal',
+  'total',
+  'nilaifaktur',
+  'nilai',
+  'amount',
+]);
+
+/**
+ * Parse tab/semicolon/comma-delimited text pasted from Excel, Google Sheets, or CSV
+ * into PenjualanItem records. Supports both headered and headerless pasted tables.
+ */
+export function parsePenjualanPastedText(rawText: string): ParseResult {
+  const lines = rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim() !== '');
+
+  if (lines.length === 0) {
+    throw new Error('Data paste masih kosong. Salin baris tabel dari Excel lalu tempel di kolom di atas.');
+  }
+
+  const delimiter = detectDelimiter(lines);
+  const matrix = lines.map((line) => splitDelimitedLine(line, delimiter));
+
+  // Detect whether row 0 is a header row
+  const firstRowNormalized = matrix[0].map((cell) => normalizeHeader(cell));
+  const headerMatches = firstRowNormalized.filter((h) => KNOWN_HEADER_ALIASES.has(h)).length;
+  const hasHeader = headerMatches >= 2;
+
+  const dataRows = hasHeader ? matrix.slice(1) : matrix;
+  if (dataRows.length === 0) {
+    throw new Error('Hanya ditemukan baris header tanpa baris data penjualan.');
+  }
+
+  const items: PenjualanItem[] = [];
+  const warnings: string[] = [];
+  let skippedRows = 0;
+
+  dataRows.forEach((cells, idx) => {
+    const rowNumber = hasHeader ? idx + 2 : idx + 1;
+    let posoMwRaw = '';
+    let divisi = '';
+    let tglFakturRaw = '';
+    let noRekap = '';
+    let noFaktur = '';
+    let namaToko = '';
+    let area = '';
+    let jumlahRaw = '';
+
+    if (hasHeader) {
+      const normalizedMap = new Map<string, string>();
+      firstRowNormalized.forEach((h, colIdx) => {
+        if (h && !normalizedMap.has(h)) {
+          normalizedMap.set(h, cells[colIdx] ?? '');
+        }
+      });
+
+      const getVal = (...aliases: string[]): string => {
+        for (const alias of aliases) {
+          if (normalizedMap.has(alias)) {
+            return normalizedMap.get(alias) ?? '';
+          }
+        }
+        return '';
+      };
+
+      posoMwRaw = getVal('posomw', 'wilayah', 'cabang', 'poso', 'mw');
+      divisi = getVal('divisi', 'division', 'principal', 'brand').trim();
+      tglFakturRaw = getVal('tglfaktur', 'tanggalfaktur', 'tanggal', 'tgl', 'date');
+      noRekap = getVal('norekap', 'rekap', 'nomorrekap').trim();
+      noFaktur = getVal('nofaktur', 'faktur', 'nomorfaktur', 'invoice', 'noinvoice').trim();
+      namaToko = getVal('namatoko', 'toko', 'pelanggan', 'customer', 'outlet').trim();
+      area = getVal('area', 'daerah', 'lokasi', 'kecamatan', 'kota').trim();
+      jumlahRaw = getVal('jumlah', 'nominal', 'total', 'nilaifaktur', 'nilai', 'amount');
+    } else if (cells.length >= 8) {
+      // Standard 8-column order: Poso/MW | Divisi | Tgl Faktur | No Rekap | No Faktur | Nama Toko | Area | Jumlah
+      [posoMwRaw, divisi, tglFakturRaw, noRekap, noFaktur, namaToko, area, jumlahRaw] = cells;
+    } else if (cells.length === 7) {
+      // 7-column order without Poso/MW: Divisi | Tgl Faktur | No Rekap | No Faktur | Nama Toko | Area | Jumlah
+      posoMwRaw = 'Poso';
+      [divisi, tglFakturRaw, noRekap, noFaktur, namaToko, area, jumlahRaw] = cells;
+    } else {
+      skippedRows += 1;
+      warnings.push(
+        `Baris ${rowNumber} dilewati karena jumlah kolom kurang (${cells.length} kolom, minimal 7-8 kolom).`
+      );
+      return;
+    }
+
+    const isRowEmpty = !divisi && !noRekap && !noFaktur && !namaToko && !area && !jumlahRaw;
+    if (isRowEmpty) {
+      skippedRows += 1;
+      return;
+    }
+
+    if (!noFaktur && !namaToko) {
+      skippedRows += 1;
+      warnings.push(`Baris ${rowNumber} dilewati karena No Faktur dan Nama Toko kosong.`);
+      return;
+    }
+
+    items.push({
+      id: generateId('imp'),
+      posoMw: parseWilayah(posoMwRaw),
+      divisi: divisi.trim() || '-',
+      tglFaktur: parseExcelDateToISO(tglFakturRaw),
+      noRekap: noRekap.trim() || '-',
+      noFaktur: noFaktur.trim() || '-',
+      namaToko: namaToko.trim() || '-',
+      area: area.trim() || '-',
+      jumlah: parseNominal(jumlahRaw),
+    });
+  });
+
+  return { items, skippedRows, warnings };
+}

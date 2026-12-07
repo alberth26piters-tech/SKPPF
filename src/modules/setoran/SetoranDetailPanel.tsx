@@ -42,6 +42,7 @@ import {
   SetoranNumericField,
   SetoranPengantaranItem,
 } from '../../types/setoranPengantaran';
+import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { exportSetoranPengantaranToExcel } from '../../utils/excelExports';
 import {
   formatDeliverySjWithBarang,
@@ -561,6 +562,9 @@ export function SetoranDetailPanel({
         ? upsertSetoranPengantaranRows(rowsToPersist)
         : loadSetoranPengantaranFromStorage();
 
+    // Sinkronkan status Delivery secara otomatis (Pending / Siap Muat Ulang, Selesai, Dalam Pengantaran)
+    syncDeliveryStatusesFromSetoran(allSaved);
+
     const nextSavedIds = new Set(savedRowIds);
     resetDeliveryIds.forEach((id) => nextSavedIds.delete(id));
     rowsToPersist.forEach((row) => nextSavedIds.add(row.deliveryId));
@@ -577,6 +581,7 @@ export function SetoranDetailPanel({
 
   const handleResetRowSetoran = (targetRow: SetoranPengantaranItem) => {
     const { remaining } = deleteSetoranPengantaranByDeliveryIds([targetRow.deliveryId]);
+    syncDeliveryStatusesFromSetoran(remaining);
 
     const zeroedRow: SetoranPengantaranItem = {
       ...targetRow,
@@ -928,7 +933,9 @@ export function SetoranDetailPanel({
               className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border whitespace-nowrap ${
                 selectedMuatan.status === 'Selesai'
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                  : selectedMuatan.status === 'Selesai (Ada Pending)'
+                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                    : 'bg-red-50 text-red-700 border-red-200'
               }`}
             >
               {selectedMuatan.status}

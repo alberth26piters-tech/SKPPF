@@ -16,7 +16,11 @@ import {
   makeKanvasVirtualDeliveryId,
 } from './kanvasSync';
 
-export type SetoranMuatanStatus = 'Selesai' | 'Belum Selesai';
+export type SetoranMuatanStatus = 'Selesai' | 'Selesai (Ada Pending)' | 'Belum Selesai';
+
+export function isMuatanStatusSelesai(status: SetoranMuatanStatus): boolean {
+  return status === 'Selesai' || status === 'Selesai (Ada Pending)';
+}
 
 export interface SetoranMuatanSummary {
   groupKey: string;
@@ -293,7 +297,9 @@ export function buildSetoranMuatanSummaries(
       : g.isKanvas && g.invoiceCount === 0
         ? 'Belum Selesai'
         : saldo <= 0
-          ? 'Selesai'
+          ? g.pending > 0
+            ? 'Selesai (Ada Pending)'
+            : 'Selesai'
           : 'Belum Selesai';
     return {
       ...g,

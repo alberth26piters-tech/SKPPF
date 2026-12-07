@@ -1,5 +1,16 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Truck, Upload, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardPaste,
+  Download,
+  FileSpreadsheet,
+  ShieldAlert,
+  Truck,
+  Upload,
+  X,
+} from 'lucide-react';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
   addMissingDivisiToMaster,
@@ -8,28 +19,40 @@ import {
 } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { PenjualanItem } from '../../types/penjualan';
-import { downloadPenjualanTemplate, parsePenjualanFile } from '../../utils/excelPenjualan';
-import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import {
-  getActiveKanvasParents,
-  normalizeKanvasCode,
-  normalizeKanvasFaktur,
-} from '../../utils/kanvasSync';
+  downloadPenjualanTemplate,
+  parsePenjualanFile,
+  parsePenjualanPastedText,
+  partitionPenjualanDuplicates,
+  QuarantinedDuplicateItem,
+} from '../../utils/excelPenjualan';
+import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { getActiveKanvasParents, normalizeKanvasCode } from '../../utils/kanvasSync';
+
+export interface PenjualanImportSubmitPayload {
+  validItems: PenjualanItem[];
+  quarantinedItems: QuarantinedDuplicateItem[];
+  mode: 'append' | 'replace';
+  fileName: string;
+  addedDivisiCount: number;
+  autoAddDivisi: boolean;
+}
 
 interface ImportPenjualanModalProps {
   onClose: () => void;
-  onImport: (
-    items: PenjualanItem[],
-    mode: 'append' | 'replace',
-    fileName: string,
-    addedDivisiCount?: number
-  ) => void;
+  onImport: (payload: PenjualanImportSubmitPayload) => void;
 }
+
+type InputSourceTab = 'file' | 'paste';
+type PreviewTab = 'valid' | 'duplicate';
 
 export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [sourceTab, setSourceTab] = useState<InputSourceTab>('file');
+  const [pastedText, setPastedText] = useState('');
   const [fileName, setFileName] = useState('');
   const [parsedItems, setParsedItems] = useState<PenjualanItem[]>([]);
+  const [parsedSource, setParsedSource] = useState<InputSourceTab>('file');
   const [skippedRows, setSkippedRows] = useState(0);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
@@ -37,6 +60,10 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
   const [isParsing, setIsParsing] = useState(false);
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [autoAddDivisi, setAutoAddDivisi] = useState(true);
+  const [previewTab, setPreviewTab] = useState<PreviewTab>('valid');
+
+  // Snapshot latest saved Penjualan from localStorage (synced with Firebase skppf-18448)
+  const existingPenjualan = useMemo(() => loadPenjualanFromStorage(), []);
 
   const activeKanvasParents = useMemo(
     () => getActiveKanvasParents(loadDeliveryFromStorage()),
@@ -51,65 +78,42 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
     return map;
   }, [activeKanvasParents]);
 
-  const existingKanvasFakturKeySet = useMemo(() => {
-    const set = new Set<string>();
-    if (activeKanvasCodeMap.size === 0) return set;
-    loadPenjualanFromStorage().forEach((inv) => {
-      const code = normalizeKanvasCode(inv.noRekap);
-      if (!activeKanvasCodeMap.has(code)) return;
-      const faktur = normalizeKanvasFaktur(inv.noFaktur);
-      if (faktur && faktur !== '-') {
-        set.add(`${code}||${faktur}`);
+  // Separate parsed rows into Valid (New) vs Quarantined Duplicates (DB + intra-file)
+  const { validItems, quarantinedItems } = useMemo(
+    () =>
+      partitionPenjualanDuplicates({
+        incomingItems: parsedItems,
+        existingItems: existingPenjualan,
+        importMode,
+        sourceType: parsedSource,
+      }),
+    [parsedItems, existingPenjualan, importMode, parsedSource]
+  );
+
+  const { matchedKanvasCodes, matchedKanvasCount } = useMemo(() => {
+    const codeSet = new Set<string>();
+    let kanvasCount = 0;
+    validItems.forEach((row) => {
+      const code = normalizeKanvasCode(row.noRekap);
+      const canonicalCode = activeKanvasCodeMap.get(code);
+      if (canonicalCode) {
+        codeSet.add(canonicalCode);
+        kanvasCount += 1;
       }
     });
-    return set;
-  }, [activeKanvasCodeMap]);
-
-  // Prevent duplicate Kanvas (No Rekap + No Faktur) rows when appending daily Kanvas sheets
-  const { itemsToImport, kanvasDuplicateSkipped, matchedKanvasCodes, matchedKanvasCount } =
-    useMemo(() => {
-      const fresh: PenjualanItem[] = [];
-      const seenKanvasKeys = new Set<string>();
-      const codeSet = new Set<string>();
-      let dupCount = 0;
-      let kanvasCount = 0;
-
-      parsedItems.forEach((row) => {
-        const code = normalizeKanvasCode(row.noRekap);
-        const canonicalCode = activeKanvasCodeMap.get(code);
-        if (canonicalCode) {
-          const faktur = normalizeKanvasFaktur(row.noFaktur);
-          const pairKey = `${code}||${faktur}`;
-          const isDupExisting =
-            importMode === 'append' && faktur !== '' && existingKanvasFakturKeySet.has(pairKey);
-          const isDupIntra = faktur !== '' && seenKanvasKeys.has(pairKey);
-
-          if (isDupExisting || isDupIntra) {
-            dupCount += 1;
-            return;
-          }
-          if (faktur) seenKanvasKeys.add(pairKey);
-          codeSet.add(canonicalCode);
-          kanvasCount += 1;
-        }
-        fresh.push(row);
-      });
-
-      return {
-        itemsToImport: fresh,
-        kanvasDuplicateSkipped: dupCount,
-        matchedKanvasCodes: Array.from(codeSet),
-        matchedKanvasCount: kanvasCount,
-      };
-    }, [parsedItems, importMode, activeKanvasCodeMap, existingKanvasFakturKeySet]);
+    return {
+      matchedKanvasCodes: Array.from(codeSet),
+      matchedKanvasCount: kanvasCount,
+    };
+  }, [validItems, activeKanvasCodeMap]);
 
   const unregisteredDivisi = useMemo(() => {
-    if (itemsToImport.length === 0) return [];
+    if (validItems.length === 0) return [];
     return findUnregisteredDivisi(
-      itemsToImport.map((row) => row.divisi),
+      validItems.map((row) => row.divisi),
       loadMasterDivisi()
     );
-  }, [itemsToImport]);
+  }, [validItems]);
 
   const processFile = async (file: File) => {
     setErrorMsg('');
@@ -117,6 +121,7 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
     setSkippedRows(0);
     setParsedItems([]);
     setFileName(file.name);
+    setParsedSource('file');
     setIsParsing(true);
 
     try {
@@ -129,6 +134,7 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
         setParsedItems(result.items);
         setSkippedRows(result.skippedRows);
         setWarnings(result.warnings);
+        setPreviewTab('valid');
       }
     } catch (err) {
       setErrorMsg(
@@ -136,6 +142,33 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
       );
     } finally {
       setIsParsing(false);
+    }
+  };
+
+  const handleProcessPastedText = () => {
+    setErrorMsg('');
+    setWarnings([]);
+    setSkippedRows(0);
+    setParsedItems([]);
+    setParsedSource('paste');
+
+    try {
+      const result = parsePenjualanPastedText(pastedText);
+      if (result.items.length === 0) {
+        setErrorMsg(
+          'Tidak ditemukan baris data penjualan yang valid dari teks yang ditempel. Pastikan kolom mencakup No Faktur, Nama Toko, dan Jumlah.'
+        );
+      } else {
+        setFileName('Paste Data Penjualan');
+        setParsedItems(result.items);
+        setSkippedRows(result.skippedRows);
+        setWarnings(result.warnings);
+        setPreviewTab('valid');
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Gagal memproses data paste. Periksa format kolom.'
+      );
     }
   };
 
@@ -155,18 +188,45 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
     }
   };
 
+  const handleSwitchSourceTab = (tab: InputSourceTab) => {
+    setSourceTab(tab);
+    setErrorMsg('');
+    setWarnings([]);
+    setSkippedRows(0);
+    setParsedItems([]);
+    setFileName('');
+    setPreviewTab('valid');
+  };
+
   const handleConfirmImport = () => {
-    if (itemsToImport.length === 0) return;
+    if (validItems.length === 0 && quarantinedItems.length === 0) return;
     let addedDivisiCount = 0;
-    if (autoAddDivisi && unregisteredDivisi.length > 0) {
+    if (autoAddDivisi && unregisteredDivisi.length > 0 && validItems.length > 0) {
       addMissingDivisiToMaster(unregisteredDivisi);
       addedDivisiCount = unregisteredDivisi.length;
     }
-    onImport(itemsToImport, importMode, fileName, addedDivisiCount);
+    onImport({
+      validItems,
+      quarantinedItems,
+      mode: importMode,
+      fileName: fileName || (sourceTab === 'paste' ? 'Paste Data Penjualan' : 'File Import'),
+      addedDivisiCount,
+      autoAddDivisi,
+    });
     onClose();
   };
 
-  const totalPreviewNominal = itemsToImport.reduce((sum, item) => sum + item.jumlah, 0);
+  const totalValidNominal = validItems.reduce((sum, item) => sum + item.jumlah, 0);
+  const totalQuarantinedNominal = quarantinedItems.reduce(
+    (sum, item) => sum + item.incoming.jumlah,
+    0
+  );
+
+  // Auto-select duplicate preview tab if there are 0 valid items and >0 duplicates
+  const activePreviewTab: PreviewTab =
+    validItems.length === 0 && quarantinedItems.length > 0 ? 'duplicate' : previewTab;
+
+  const canSubmit = validItems.length > 0 || quarantinedItems.length > 0;
 
   return (
     <div
@@ -175,14 +235,15 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
       aria-modal="true"
       aria-labelledby="import-penjualan-title"
     >
-      <div className="bg-white border border-slate-200 rounded-lg shadow-xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white border border-slate-200 rounded-lg shadow-xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50 shrink-0">
           <div>
             <h3 id="import-penjualan-title" className="text-base font-bold text-slate-900">
-              Import Data Penjualan (Excel / CSV)
+              Import Data Penjualan (Excel / CSV / Paste)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Unggah file .xlsx, .xls, atau .csv dengan urutan kolom: Poso/MW, Divisi, Tgl Faktur, No Rekap, No Faktur, Nama Toko, Area, Jumlah.
+              Deteksi & karantina otomatis No Faktur dobel aktif. Urutan kolom: Poso/MW, Divisi, Tgl
+              Faktur, No Rekap, No Faktur, Nama Toko, Area, Jumlah.
             </p>
           </div>
           <button
@@ -196,14 +257,43 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
-          {/* Template download strip */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-md">
-            <div className="flex items-center gap-2.5 text-xs text-slate-700">
-              <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
-              <span>
-                Belum memiliki format file? Unduh template Excel resmi agar kolom langsung terbaca akurat.
-              </span>
+          {/* Source Switcher Tabs: Upload File vs Paste Data */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Sumber Import Penjualan"
+              className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-md"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === 'file'}
+                onClick={() => handleSwitchSourceTab('file')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                  sourceTab === 'file'
+                    ? 'bg-white text-blue-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Upload File Excel / CSV
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sourceTab === 'paste'}
+                onClick={() => handleSwitchSourceTab('paste')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors cursor-pointer ${
+                  sourceTab === 'paste'
+                    ? 'bg-white text-blue-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" />
+                Paste Data (Excel / Teks)
+              </button>
             </div>
+
             <button
               type="button"
               onClick={downloadPenjualanTemplate}
@@ -214,40 +304,93 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
             </button>
           </div>
 
-          {/* Dropzone */}
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            className={`border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition-colors ${
-              isDragging
-                ? 'border-blue-600 bg-blue-50/60'
-                : 'border-slate-300 hover:border-slate-400 bg-white'
-            }`}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".xlsx,.xls,.csv"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-            <Upload className="w-7 h-7 text-slate-400 mx-auto mb-2" />
-            <p className="text-sm font-semibold text-slate-800">
-              {isParsing
-                ? 'Membaca file...'
-                : fileName
-                  ? `File dipilih: ${fileName}`
-                  : 'Klik untuk memilih file atau seret file ke sini'}
-            </p>
-            <p className="text-xs text-slate-500 mt-1">
-              Mendukung format Microsoft Excel (.xlsx, .xls) dan CSV (.csv)
-            </p>
-          </div>
+          {/* Input Area: File Upload OR Paste Data */}
+          {sourceTab === 'file' ? (
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`border-2 border-dashed rounded-lg p-6 text-center cursor-pointer transition-colors ${
+                isDragging
+                  ? 'border-blue-600 bg-blue-50/60'
+                  : 'border-slate-300 hover:border-slate-400 bg-white'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleFileChange}
+                className="hidden"
+              />
+              <Upload className="w-7 h-7 text-slate-400 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-slate-800">
+                {isParsing
+                  ? 'Membaca file...'
+                  : fileName
+                    ? `File dipilih: ${fileName}`
+                    : 'Klik untuk memilih file atau seret file ke sini'}
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                Mendukung format Microsoft Excel (.xlsx, .xls) dan CSV (.csv)
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5 p-4 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="paste-penjualan-textarea"
+                  className="text-xs font-semibold text-slate-800"
+                >
+                  Tempel (Ctrl+V) baris tabel dari Excel / Google Sheets
+                </label>
+                <span className="text-[11px] text-slate-500">
+                  Mendukung format Tab, Titik Koma (;), atau Koma (,) — dengan atau tanpa header
+                </span>
+              </div>
+
+              <textarea
+                id="paste-penjualan-textarea"
+                rows={5}
+                value={pastedText}
+                onChange={(e) => setPastedText(e.target.value)}
+                placeholder={
+                  'Poso\tABC PS\t01/12/2026\tRKP-01\tFJ-001\tToko Sinar Poso\tPoso Kota\t3750000\nMW\tM1 MW\t02/12/2026\tRKP-02\tFJ-002\tToko Jaya Abadi\tBungku\t5200000'
+                }
+                className="w-full px-3 py-2 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+              />
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {pastedText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPastedText('');
+                      setParsedItems([]);
+                      setErrorMsg('');
+                      setWarnings([]);
+                    }}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
+                  >
+                    Bersihkan
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!pastedText.trim()}
+                  onClick={handleProcessPastedText}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  Proses & Cek Duplikat
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Error alert */}
           {errorMsg && (
@@ -257,22 +400,29 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
             </div>
           )}
 
-          {/* Parsed Preview */}
+          {/* Parsed Preview & Duplicate Quarantine Summary */}
           {parsedItems.length > 0 && (
             <div className="space-y-3">
+              {/* Summary Strip & Import Mode */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs text-emerald-800 font-medium">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>
-                    {itemsToImport.length} baris siap diimport · Total Rp {formatNominal(totalPreviewNominal)}
-                    {kanvasDuplicateSkipped > 0
-                      ? ` · ${kanvasDuplicateSkipped} duplikat Kanvas dilewati`
-                      : ''}
-                    {skippedRows > 0 ? ` · ${skippedRows} baris kosong dilewati` : ''}
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-800">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    {validItems.length} Faktur Valid (Baru) · Rp {formatNominal(totalValidNominal)}
                   </span>
+                  {quarantinedItems.length > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      {quarantinedItems.length} Dobel Ditahan (Rp{' '}
+                      {formatNominal(totalQuarantinedNominal)})
+                    </span>
+                  )}
+                  {skippedRows > 0 && (
+                    <span className="text-slate-500">· {skippedRows} baris kosong dilewati</span>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-3 text-xs">
+                <div className="flex items-center gap-3 text-xs shrink-0">
                   <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
                     <input
                       type="radio"
@@ -298,27 +448,48 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
                 </div>
               </div>
 
-              {(matchedKanvasCount > 0 || kanvasDuplicateSkipped > 0) && (
+              {/* Duplicate Quarantine Warning Alert */}
+              {quarantinedItems.length > 0 && (
+                <div className="flex items-start gap-2.5 px-4 py-3 text-xs text-amber-950 bg-amber-50 border border-amber-300 rounded-md">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-amber-950">
+                      Ditemukan {quarantinedItems.length} No Faktur yang sudah terdaftar (dobel) dan
+                      ditahan sementara.
+                    </div>
+                    <p className="text-amber-900 leading-relaxed">
+                      {validItems.length > 0 ? (
+                        <>
+                          <strong>{validItems.length} faktur valid (baru)</strong> akan langsung
+                          masuk ke daftar Penjualan, sedangkan{' '}
+                          <strong>{quarantinedItems.length} faktur dobel</strong> tidak langsung
+                          disimpan dan akan dibuka di panel konfirmasi karantina agar Anda bisa
+                          memilih <strong>Timpa Data Lama</strong>,{' '}
+                          <strong>Import Sebagai Baris Baru</strong>, atau{' '}
+                          <strong>Abaikan / Tolak</strong>.
+                        </>
+                      ) : (
+                        <>
+                          Seluruh baris dalam import ini terdeteksi dobel dan ditahan sementara.
+                          Klik tombol di bawah untuk membuka panel perbandingan karantina dan
+                          memilih tindakan persetujuan manual.
+                        </>
+                      )}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {matchedKanvasCount > 0 && (
                 <div className="flex items-start gap-2.5 px-3.5 py-2.5 text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded-md">
                   <Truck className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5" />
                   <div>
                     <span className="font-semibold">Auto-Link Delivery Kanvas Terdeteksi:</span>{' '}
-                    {matchedKanvasCount > 0 ? (
-                      <>
-                        <strong>{matchedKanvasCount} faktur baru</strong> cocok dengan muatan Kanvas{' '}
-                        <span className="font-mono font-semibold">
-                          {matchedKanvasCodes.join(', ')}
-                        </span>{' '}
-                        dan akan otomatis terakumulasi ke Setoran Pengantaran.
-                      </>
-                    ) : (
-                      <>Semua faktur Kanvas dalam file ini sudah terdaftar sebelumnya.</>
-                    )}
-                    {kanvasDuplicateSkipped > 0 && (
-                      <span className="ml-1 text-indigo-700">
-                        ({kanvasDuplicateSkipped} duplikat No Faktur dilewati otomatis.)
-                      </span>
-                    )}
+                    <strong>{matchedKanvasCount} faktur baru</strong> cocok dengan muatan Kanvas{' '}
+                    <span className="font-mono font-semibold">
+                      {matchedKanvasCodes.join(', ')}
+                    </span>{' '}
+                    dan akan otomatis terakumulasi ke Setoran Pengantaran.
                   </div>
                 </div>
               )}
@@ -352,50 +523,190 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
                 </div>
               )}
 
-              <div className="border border-slate-200 rounded-md overflow-x-auto max-h-60">
-                <table className="w-full text-xs border-collapse">
-                  <thead className="bg-slate-50 text-slate-700 sticky top-0 border-b border-slate-200">
-                    <tr>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Poso/MW</th>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Divisi</th>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Tgl Faktur</th>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">No Rekap</th>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">No Faktur</th>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Nama Toko</th>
-                      <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">Area</th>
-                      <th className="px-3 py-2 text-right font-semibold whitespace-nowrap">Jumlah</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {itemsToImport.slice(0, 50).map((row) => (
-                      <tr key={row.id} className="hover:bg-slate-50">
-                        <td className="px-3 py-1.5 whitespace-nowrap text-slate-800">{row.posoMw}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap text-slate-800">{row.divisi}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums text-slate-700">
-                          {formatDateDDMMYYYY(row.tglFaktur)}
-                        </td>
-                        <td className="px-3 py-1.5 whitespace-nowrap font-mono text-slate-700">{row.noRekap}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap font-mono text-slate-900">{row.noFaktur}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap text-slate-900">{row.namaToko}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap text-slate-700">{row.area}</td>
-                        <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums text-right text-slate-900">
-                          {formatNominal(row.jumlah)}
-                        </td>
+              {/* Preview Tabs: Valid vs Quarantined Duplicates */}
+              {quarantinedItems.length > 0 && (
+                <div className="flex items-center gap-1.5 border-b border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTab('valid')}
+                    className={`px-3 py-1.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                      activePreviewTab === 'valid'
+                        ? 'border-emerald-600 text-emerald-800'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Faktur Valid / Baru ({validItems.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTab('duplicate')}
+                    className={`px-3 py-1.5 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                      activePreviewTab === 'duplicate'
+                        ? 'border-amber-600 text-amber-900'
+                        : 'border-transparent text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Faktur Dobel / Karantina ({quarantinedItems.length})
+                  </button>
+                </div>
+              )}
+
+              {/* Preview Table */}
+              {activePreviewTab === 'valid' ? (
+                <div className="border border-slate-200 rounded-md overflow-x-auto max-h-60">
+                  <table className="w-full text-xs border-collapse">
+                    <thead className="bg-slate-50 text-slate-700 sticky top-0 border-b border-slate-200">
+                      <tr>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Poso/MW
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Divisi
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Tgl Faktur
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          No Rekap
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          No Faktur
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Nama Toko
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Area
+                        </th>
+                        <th className="px-3 py-2 text-right font-semibold whitespace-nowrap">
+                          Jumlah
+                        </th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {itemsToImport.length > 50 && (
-                  <div className="px-3 py-2 text-center text-xs text-slate-500 bg-slate-50 border-t border-slate-200">
-                    Menampilkan 50 baris pertama dari {itemsToImport.length} baris yang akan diimport.
-                  </div>
-                )}
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {validItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
+                            Tidak ada faktur baru — seluruh baris terdeteksi sebagai No Faktur
+                            dobel.
+                          </td>
+                        </tr>
+                      ) : (
+                        validItems.slice(0, 50).map((row) => (
+                          <tr key={row.id} className="hover:bg-slate-50">
+                            <td className="px-3 py-1.5 whitespace-nowrap text-slate-800">
+                              {row.posoMw}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap text-slate-800">
+                              {row.divisi}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums text-slate-700">
+                              {formatDateDDMMYYYY(row.tglFaktur)}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap font-mono text-slate-700">
+                              {row.noRekap}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap font-mono text-slate-900 font-semibold">
+                              {row.noFaktur}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap text-slate-900">
+                              {row.namaToko}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap text-slate-700">
+                              {row.area}
+                            </td>
+                            <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums text-right text-slate-900">
+                              {formatNominal(row.jumlah)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                  {validItems.length > 50 && (
+                    <div className="px-3 py-2 text-center text-xs text-slate-500 bg-slate-50 border-t border-slate-200">
+                      Menampilkan 50 baris pertama dari {validItems.length} faktur valid yang akan
+                      diimport.
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="border border-amber-300 rounded-md overflow-x-auto max-h-60 bg-amber-50/20">
+                  <table className="w-full text-xs border-collapse">
+                    <thead className="bg-amber-100/80 text-amber-950 sticky top-0 border-b border-amber-200">
+                      <tr>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          No Faktur
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Divisi
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Tgl Faktur (Import / Lama)
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Nama Toko (Import / Lama)
+                        </th>
+                        <th className="px-3 py-2 text-right font-semibold whitespace-nowrap">
+                          Jumlah (Import / Lama)
+                        </th>
+                        <th className="px-3 py-2 text-left font-semibold whitespace-nowrap">
+                          Keterangan Status
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-amber-200/70 bg-white">
+                      {quarantinedItems.slice(0, 50).map((item) => (
+                        <tr key={item.quarantineId} className="hover:bg-amber-50/40">
+                          <td className="px-3 py-1.5 whitespace-nowrap font-mono font-semibold text-slate-900">
+                            {item.incoming.noFaktur}
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap text-slate-800">
+                            {item.incoming.divisi}
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums text-slate-700">
+                            {formatDateDDMMYYYY(item.incoming.tglFaktur)}{' '}
+                            <span className="text-slate-400">
+                              / {formatDateDDMMYYYY(item.existing.tglFaktur)}
+                            </span>
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap text-slate-900">
+                            {item.incoming.namaToko}
+                            {item.incoming.namaToko.trim().toLowerCase() !==
+                              item.existing.namaToko.trim().toLowerCase() && (
+                              <span className="text-amber-800 ml-1">
+                                (Lama: {item.existing.namaToko})
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap font-mono tabular-nums text-right text-slate-900">
+                            {formatNominal(item.incoming.jumlah)}{' '}
+                            <span className="text-slate-400">
+                              / {formatNominal(item.existing.jumlah)}
+                            </span>
+                          </td>
+                          <td className="px-3 py-1.5 whitespace-nowrap">
+                            <span className="inline-block px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                              {item.statusLabel}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {quarantinedItems.length > 50 && (
+                    <div className="px-3 py-2 text-center text-xs text-amber-900 bg-amber-50 border-t border-amber-200">
+                      Menampilkan 50 baris pertama dari {quarantinedItems.length} faktur dobel
+                      (seluruh baris akan tampil di panel konfirmasi karantina).
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
           <button
             type="button"
             onClick={onClose}
@@ -405,12 +716,30 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
           </button>
           <button
             type="button"
-            disabled={itemsToImport.length === 0}
+            disabled={!canSubmit}
             onClick={handleConfirmImport}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white rounded-md transition-colors cursor-pointer disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed ${
+              validItems.length === 0 && quarantinedItems.length > 0
+                ? 'bg-amber-600 hover:bg-amber-700'
+                : 'bg-blue-700 hover:bg-blue-800'
+            }`}
           >
-            <Upload className="w-4 h-4" />
-            Import {itemsToImport.length > 0 ? `(${itemsToImport.length} Data)` : 'Data'}
+            {validItems.length === 0 && quarantinedItems.length > 0 ? (
+              <>
+                <ShieldAlert className="w-4 h-4" />
+                Tinjau {quarantinedItems.length} Faktur Dobel (Karantina)
+              </>
+            ) : quarantinedItems.length > 0 ? (
+              <>
+                <Upload className="w-4 h-4" />
+                Import {validItems.length} Valid &amp; Tinjau {quarantinedItems.length} Dobel
+              </>
+            ) : (
+              <>
+                <Upload className="w-4 h-4" />
+                Import {validItems.length > 0 ? `(${validItems.length} Data)` : 'Data'}
+              </>
+            )}
           </button>
         </div>
       </div>

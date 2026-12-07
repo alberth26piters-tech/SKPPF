@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   FileSpreadsheet,
@@ -246,39 +246,120 @@ export function LaporanPemuatanModule() {
     }, 3200);
   };
 
-  // Unique dropdown filter options extracted from all loaded Delivery rows
-  const { divisiOptions, picOptions, dTeamOptions, areaOptions } = useMemo(() => {
-    const divSet = new Set<string>();
-    const picSet = new Set<string>();
-    const teamSet = new Set<string>();
-    const areaSet = new Set<string>();
-
-    allRows.forEach((row) => {
-      if (row.divisi && row.divisi !== '-') divSet.add(row.divisi);
-      if (row.pic && row.pic !== '-') picSet.add(row.pic);
-      if (row.rawDTeam && row.rawDTeam !== '-') teamSet.add(row.rawDTeam);
-      if (row.area && row.area !== '-') areaSet.add(row.area);
-    });
-
-    const sortId = (a: string, b: string) => a.localeCompare(b, 'id');
-    return {
-      divisiOptions: Array.from(divSet).sort(sortId),
-      picOptions: Array.from(picSet).sort(sortId),
-      dTeamOptions: Array.from(teamSet).sort(sortId),
-      areaOptions: Array.from(areaSet).sort(sortId),
-    };
-  }, [allRows]);
-
-  const filteredRows = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const normDiv = selectedDivisi.trim().toLowerCase();
-    const normPic = selectedPic.trim().toLowerCase();
-    const normTeam = selectedDTeam.trim().toLowerCase();
-    const normArea = selectedArea.trim().toLowerCase();
-
+  // Step 1: Filter rows by active Tgl Muat (Dari - S/d) range first
+  const dateFilteredRows = useMemo(() => {
     return allRows.filter((row) => {
       if (tglMuatStart && (!row.tglMuat || row.tglMuat < tglMuatStart)) return false;
       if (tglMuatEnd && (!row.tglMuat || row.tglMuat > tglMuatEnd)) return false;
+      return true;
+    });
+  }, [allRows, tglMuatStart, tglMuatEnd]);
+
+  // Step 2: Build Divisi, PIC, and Area options strictly from dateFilteredRows (sorted A-Z)
+  const { divisiOptions, picOptions, areaOptions } = useMemo(() => {
+    const divMap = new Map<string, string>();
+    const picMap = new Map<string, string>();
+    const areaMap = new Map<string, string>();
+
+    dateFilteredRows.forEach((row) => {
+      if (row.divisi && row.divisi !== '-') {
+        const key = row.divisi.trim().toLowerCase();
+        if (!divMap.has(key)) divMap.set(key, row.divisi.trim());
+      }
+      if (row.pic && row.pic !== '-') {
+        const key = row.pic.trim().toLowerCase();
+        if (!picMap.has(key)) picMap.set(key, row.pic.trim());
+      }
+      if (row.area && row.area !== '-') {
+        const key = row.area.trim().toLowerCase();
+        if (!areaMap.has(key)) areaMap.set(key, row.area.trim());
+      }
+    });
+
+    const sortId = (a: string, b: string) => a.localeCompare(b, 'id', { sensitivity: 'base' });
+    return {
+      divisiOptions: Array.from(divMap.values()).sort(sortId),
+      picOptions: Array.from(picMap.values()).sort(sortId),
+      areaOptions: Array.from(areaMap.values()).sort(sortId),
+    };
+  }, [dateFilteredRows]);
+
+  // Resolve effective Divisi, PIC, Area so stale selections never yield empty frames
+  const effectiveDivisi = useMemo(() => {
+    if (!selectedDivisi) return '';
+    const norm = selectedDivisi.trim().toLowerCase();
+    return divisiOptions.find((opt) => opt.toLowerCase() === norm) ?? '';
+  }, [selectedDivisi, divisiOptions]);
+
+  const effectivePic = useMemo(() => {
+    if (!selectedPic) return '';
+    const norm = selectedPic.trim().toLowerCase();
+    return picOptions.find((opt) => opt.toLowerCase() === norm) ?? '';
+  }, [selectedPic, picOptions]);
+
+  const effectiveArea = useMemo(() => {
+    if (!selectedArea) return '';
+    const norm = selectedArea.trim().toLowerCase();
+    return areaOptions.find((opt) => opt.toLowerCase() === norm) ?? '';
+  }, [selectedArea, areaOptions]);
+
+  // Step 3: Build D Team options from dateFilteredRows (and narrow by active PIC if selected)
+  const dTeamOptions = useMemo(() => {
+    const teamMap = new Map<string, string>();
+    const normPic = effectivePic.trim().toLowerCase();
+
+    dateFilteredRows.forEach((row) => {
+      if (normPic && row.pic.trim().toLowerCase() !== normPic) return;
+      if (row.rawDTeam && row.rawDTeam !== '-') {
+        const key = row.rawDTeam.trim().toLowerCase();
+        if (!teamMap.has(key)) teamMap.set(key, row.rawDTeam.trim());
+      }
+    });
+
+    return Array.from(teamMap.values()).sort((a, b) =>
+      a.localeCompare(b, 'id', { sensitivity: 'base' })
+    );
+  }, [dateFilteredRows, effectivePic]);
+
+  const effectiveDTeam = useMemo(() => {
+    if (!selectedDTeam) return '';
+    const norm = selectedDTeam.trim().toLowerCase();
+    return dTeamOptions.find((opt) => opt.toLowerCase() === norm) ?? '';
+  }, [selectedDTeam, dTeamOptions]);
+
+  // Step 4: Auto-reset any dropdown filter whose value no longer exists in the active date/PIC options
+  useEffect(() => {
+    if (selectedDivisi && !effectiveDivisi) {
+      setSelectedDivisi('');
+    }
+  }, [selectedDivisi, effectiveDivisi]);
+
+  useEffect(() => {
+    if (selectedPic && !effectivePic) {
+      setSelectedPic('');
+    }
+  }, [selectedPic, effectivePic]);
+
+  useEffect(() => {
+    if (selectedDTeam && !effectiveDTeam) {
+      setSelectedDTeam('');
+    }
+  }, [selectedDTeam, effectiveDTeam]);
+
+  useEffect(() => {
+    if (selectedArea && !effectiveArea) {
+      setSelectedArea('');
+    }
+  }, [selectedArea, effectiveArea]);
+
+  const filteredRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const normDiv = effectiveDivisi.trim().toLowerCase();
+    const normPic = effectivePic.trim().toLowerCase();
+    const normTeam = effectiveDTeam.trim().toLowerCase();
+    const normArea = effectiveArea.trim().toLowerCase();
+
+    return dateFilteredRows.filter((row) => {
       if (normDiv && row.divisi.trim().toLowerCase() !== normDiv) return false;
       if (normPic && row.pic.trim().toLowerCase() !== normPic) return false;
       if (normTeam && row.rawDTeam.trim().toLowerCase() !== normTeam) return false;
@@ -300,13 +381,11 @@ export function LaporanPemuatanModule() {
       return true;
     });
   }, [
-    allRows,
-    tglMuatStart,
-    tglMuatEnd,
-    selectedDivisi,
-    selectedPic,
-    selectedDTeam,
-    selectedArea,
+    dateFilteredRows,
+    effectiveDivisi,
+    effectivePic,
+    effectiveDTeam,
+    effectiveArea,
     searchQuery,
   ]);
 
@@ -333,10 +412,10 @@ export function LaporanPemuatanModule() {
   const hasActiveFilter = Boolean(
     tglMuatStart ||
       tglMuatEnd ||
-      selectedDivisi ||
-      selectedPic ||
-      selectedDTeam ||
-      selectedArea ||
+      effectiveDivisi ||
+      effectivePic ||
+      effectiveDTeam ||
+      effectiveArea ||
       searchQuery.trim()
   );
 
@@ -362,10 +441,10 @@ export function LaporanPemuatanModule() {
     exportLaporanPemuatanToExcel(filteredRows, {
       tglMuatStart,
       tglMuatEnd,
-      divisi: selectedDivisi,
-      pic: selectedPic,
-      dTeam: selectedDTeam,
-      area: selectedArea,
+      divisi: effectiveDivisi,
+      pic: effectivePic,
+      dTeam: effectiveDTeam,
+      area: effectiveArea,
       searchQuery,
     });
     triggerNotice(`${filteredRows.length} baris Laporan Pemuatan berhasil diekspor ke Excel (.xlsx).`);
@@ -391,7 +470,7 @@ export function LaporanPemuatanModule() {
       </div>
 
       {/* Konten Utama */}
-      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
+      <div className="flex-1 flex flex-col min-h-0 min-w-0 w-full px-5 sm:px-6 py-4 space-y-3.5">
         {/* Bilah Filter Pencarian Ringkas */}
         <section className="border border-slate-200 rounded-md bg-slate-50/70 p-3.5 space-y-2.5 shrink-0">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6 gap-2.5">
@@ -435,7 +514,7 @@ export function LaporanPemuatanModule() {
               </label>
               <select
                 id="lp-divisi"
-                value={selectedDivisi}
+                value={effectiveDivisi}
                 onChange={(e) => {
                   setSelectedDivisi(e.target.value);
                   setCurrentPage(1);
@@ -461,7 +540,7 @@ export function LaporanPemuatanModule() {
               </label>
               <select
                 id="lp-pic"
-                value={selectedPic}
+                value={effectivePic}
                 onChange={(e) => {
                   setSelectedPic(e.target.value);
                   setCurrentPage(1);
@@ -487,7 +566,7 @@ export function LaporanPemuatanModule() {
               </label>
               <select
                 id="lp-dteam"
-                value={selectedDTeam}
+                value={effectiveDTeam}
                 onChange={(e) => {
                   setSelectedDTeam(e.target.value);
                   setCurrentPage(1);
@@ -513,7 +592,7 @@ export function LaporanPemuatanModule() {
               </label>
               <select
                 id="lp-area"
-                value={selectedArea}
+                value={effectiveArea}
                 onChange={(e) => {
                   setSelectedArea(e.target.value);
                   setCurrentPage(1);
@@ -653,38 +732,38 @@ export function LaporanPemuatanModule() {
         </div>
 
         {/* Tabel Rincian Laporan Pemuatan (10 Kolom + Baris Total) */}
-        <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
-          <table className="w-full text-sm border-collapse min-w-[1140px]">
+        <div className="flex-1 min-h-[380px] w-full max-w-full border border-slate-300 rounded-md overflow-x-auto overflow-y-auto bg-white">
+          <table className="w-max min-w-full text-sm border-collapse">
             <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
               <tr className="text-xs font-semibold">
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[108px]">
                   Tgl Muat
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[110px]">
                   Divisi
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-36">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[140px]">
                   PIC
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-44">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[170px]">
                   D Team
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[130px]">
                   No Rekap
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-36">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[180px]">
                   No Faktur
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[180px]">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[240px]">
                   Nama Toko
                 </th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[130px]">
                   Area
                 </th>
-                <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-36">
+                <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap min-w-[140px]">
                   Jumlah
                 </th>
-                <th className="px-3 py-2.5 text-left whitespace-nowrap min-w-[180px]">
+                <th className="px-3 py-2.5 text-left whitespace-nowrap min-w-[220px]">
                   Keterangan
                 </th>
               </tr>
@@ -732,10 +811,10 @@ export function LaporanPemuatanModule() {
                     <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums text-slate-700">
                       {row.noRekap}
                     </td>
-                    <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono font-semibold text-slate-900">
+                    <td className="px-3 py-2 border-r border-slate-200 min-w-[180px] whitespace-nowrap font-mono font-semibold text-slate-900">
                       {row.noFaktur}
                     </td>
-                    <td className="px-3 py-2 border-r border-slate-200 font-medium text-slate-900">
+                    <td className="px-3 py-2 border-r border-slate-200 min-w-[240px] whitespace-nowrap font-medium text-slate-900">
                       {row.namaToko}
                     </td>
                     <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap text-slate-700">
@@ -744,7 +823,9 @@ export function LaporanPemuatanModule() {
                     <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
                       {formatNominal(row.jumlah)}
                     </td>
-                    <td className="px-3 py-2 text-slate-700">{row.keterangan}</td>
+                    <td className="px-3 py-2 min-w-[220px] whitespace-nowrap text-slate-700">
+                      {row.keterangan}
+                    </td>
                   </tr>
                 ))
               )}

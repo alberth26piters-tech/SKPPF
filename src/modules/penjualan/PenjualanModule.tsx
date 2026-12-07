@@ -24,11 +24,19 @@ import {
 } from '../../components/TablePagination';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { executePenjualanImport } from '../../data/importHistoryStorage';
-import { loadMasterDivisi } from '../../data/masterDataStorage';
+import {
+  addMissingDivisiToMaster,
+  findUnregisteredDivisi,
+  loadMasterDivisi,
+} from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
 import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
 import { exportPenjualanToExcel } from '../../utils/excelExports';
-import { downloadPenjualanTemplate } from '../../utils/excelPenjualan';
+import {
+  downloadPenjualanTemplate,
+  normalizePenjualanFakturKey,
+  QuarantinedDuplicateItem,
+} from '../../utils/excelPenjualan';
 import {
   AutoLinkFakturMenyusulMatch,
   findAutoLinkableFakturMenyusulMatches,
@@ -38,7 +46,8 @@ import {
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { findMatchingKanvasDeliveries } from '../../utils/kanvasSync';
 import { AddPenjualanModal } from './AddPenjualanModal';
-import { ImportPenjualanModal } from './ImportPenjualanModal';
+import { DuplicateQuarantineModal } from './DuplicateQuarantineModal';
+import { ImportPenjualanModal, PenjualanImportSubmitPayload } from './ImportPenjualanModal';
 
 type SortField = 'posoMw' | 'divisi' | 'tglFaktur' | 'noRekap' | 'noFaktur' | 'namaToko' | 'area' | 'jumlah';
 type SortDirection = 'asc' | 'desc';
@@ -92,6 +101,12 @@ export function PenjualanModule() {
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [quarantineSession, setQuarantineSession] = useState<{
+    items: QuarantinedDuplicateItem[];
+    fileName: string;
+    savedValidCount: number;
+    autoAddDivisi: boolean;
+  } | null>(null);
 
   // Deteksi otomatis pengiriman 'Kirim Dulu (Faktur Menyusul)' saat faktur resmi masuk
   const [autoLinkMatches, setAutoLinkMatches] = useState<AutoLinkFakturMenyusulMatch[]>([]);
@@ -322,43 +337,200 @@ export function PenjualanModule() {
     }
   };
 
-  const handleImportItems = (
-    imported: PenjualanItem[],
-    mode: 'append' | 'replace',
-    fileName: string,
-    addedDivisiCount = 0
-  ) => {
-    const result = executePenjualanImport({
-      fileName,
-      importedItems: imported,
+  const handleImportItems = (payload: PenjualanImportSubmitPayload) => {
+    const {
+      validItems,
+      quarantinedItems,
       mode,
-    });
-    setItems(result.updatedPenjualan);
-    if (addedDivisiCount > 0) {
-      setMasterDivisi(loadMasterDivisi());
+      fileName,
+      addedDivisiCount,
+      autoAddDivisi,
+    } = payload;
+
+    let savedRecordId = '';
+    let kanvasSuffix = '';
+
+    if (validItems.length > 0) {
+      const result = executePenjualanImport({
+        fileName,
+        importedItems: validItems,
+        mode,
+      });
+      savedRecordId = result.record.id;
+      setItems(result.updatedPenjualan);
+      if (addedDivisiCount > 0) {
+        setMasterDivisi(loadMasterDivisi());
+      }
+      if (isEditing) {
+        setDraftItems(result.updatedPenjualan.map((row) => ({ ...row })));
+      }
+      const kanvasMatch = findMatchingKanvasDeliveries(
+        validItems,
+        result.updatedPenjualan,
+        loadDeliveryFromStorage()
+      );
+      kanvasSuffix =
+        kanvasMatch.linkedCount > 0
+          ? ` · Auto-link ke Kanvas ${kanvasMatch.matchedCodes
+              .map((c) => `${c} (${kanvasMatch.totalLinkedPerCode[c] ?? 0} faktur)`)
+              .join(', ')}`
+          : '';
     }
+
+    const divisiSuffix =
+      addedDivisiCount > 0 ? ` (+${addedDivisiCount} divisi baru ditambahkan ke Master)` : '';
+
+    if (quarantinedItems.length > 0) {
+      setQuarantineSession({
+        items: quarantinedItems,
+        fileName,
+        savedValidCount: validItems.length,
+        autoAddDivisi,
+      });
+
+      if (validItems.length > 0) {
+        triggerNotice(
+          `${validItems.length} faktur baru masuk (${savedRecordId}). ${quarantinedItems.length} No Faktur dobel ditahan sementara untuk konfirmasi.${kanvasSuffix}${divisiSuffix}`
+        );
+      } else {
+        triggerNotice(
+          `Ditemukan ${quarantinedItems.length} No Faktur yang sudah terdaftar (dobel) dan ditahan sementara.`
+        );
+      }
+      return;
+    }
+
+    if (validItems.length > 0) {
+      triggerNotice(
+        mode === 'replace'
+          ? `${validItems.length} data penjualan berhasil diimport (${savedRecordId}) menggantikan data sebelumnya.${kanvasSuffix}${divisiSuffix}`
+          : `${validItems.length} data penjualan berhasil diimport (${savedRecordId}) dan tercatat di History Import.${kanvasSuffix}${divisiSuffix}`
+      );
+      checkFakturMenyusulAutoLink(validItems);
+    }
+  };
+
+  const syncMissingDivisiIfEnabled = (incoming: PenjualanItem[], enabled: boolean): number => {
+    if (!enabled || incoming.length === 0) return 0;
+    const missing = findUnregisteredDivisi(
+      incoming.map((r) => r.divisi),
+      loadMasterDivisi()
+    );
+    if (missing.length === 0) return 0;
+    addMissingDivisiToMaster(missing);
+    setMasterDivisi(loadMasterDivisi());
+    return missing.length;
+  };
+
+  const handleQuarantineOverwrite = (selected: QuarantinedDuplicateItem[]) => {
+    if (!quarantineSession || selected.length === 0) return;
+
+    const currentPenjualan = loadPenjualanFromStorage();
+    const updatedPenjualan = [...currentPenjualan];
+    let overwrittenCount = 0;
+    let insertedFallbackCount = 0;
+
+    selected.forEach((sel) => {
+      const inc = sel.incoming;
+      let targetIdx = updatedPenjualan.findIndex((row) => row.id === sel.existing.id);
+      if (targetIdx === -1) {
+        targetIdx = updatedPenjualan.findIndex(
+          (row) => normalizePenjualanFakturKey(row.noFaktur) === sel.normalizedFaktur
+        );
+      }
+
+      if (targetIdx !== -1) {
+        const prevRow = updatedPenjualan[targetIdx];
+        updatedPenjualan[targetIdx] = {
+          ...prevRow,
+          posoMw: inc.posoMw,
+          divisi: inc.divisi,
+          tglFaktur: inc.tglFaktur,
+          noRekap: inc.noRekap,
+          noFaktur: inc.noFaktur,
+          namaToko: inc.namaToko,
+          area: inc.area,
+          jumlah: inc.jumlah,
+        };
+        overwrittenCount += 1;
+      } else {
+        updatedPenjualan.unshift(inc);
+        insertedFallbackCount += 1;
+      }
+    });
+
+    syncMissingDivisiIfEnabled(
+      selected.map((s) => s.incoming),
+      quarantineSession.autoAddDivisi
+    );
+
+    savePenjualanToStorage(updatedPenjualan);
+    setItems(updatedPenjualan);
+    if (isEditing) {
+      setDraftItems(updatedPenjualan.map((row) => ({ ...row })));
+    }
+
+    const processedIds = new Set(selected.map((s) => s.quarantineId));
+    const remaining = quarantineSession.items.filter((q) => !processedIds.has(q.quarantineId));
+
+    if (remaining.length === 0) {
+      setQuarantineSession(null);
+      triggerNotice(
+        `${overwrittenCount + insertedFallbackCount} faktur dobel disetujui & berhasil menimpa/memperbarui data lama.`
+      );
+      checkFakturMenyusulAutoLink(selected.map((s) => s.incoming));
+    } else {
+      setQuarantineSession({ ...quarantineSession, items: remaining });
+      triggerNotice(
+        `${overwrittenCount + insertedFallbackCount} faktur berhasil memperbarui data lama (${remaining.length} faktur dobel tersisa di karantina).`
+      );
+    }
+  };
+
+  const handleQuarantineAppend = (selected: QuarantinedDuplicateItem[]) => {
+    if (!quarantineSession || selected.length === 0) return;
+
+    const toAppend = selected.map((s) => s.incoming);
+    syncMissingDivisiIfEnabled(toAppend, quarantineSession.autoAddDivisi);
+
+    const result = executePenjualanImport({
+      fileName: `${quarantineSession.fileName} (Agree Dobel)`,
+      importedItems: toAppend,
+      mode: 'append',
+    });
+
+    setItems(result.updatedPenjualan);
     if (isEditing) {
       setDraftItems(result.updatedPenjualan.map((row) => ({ ...row })));
     }
-    const kanvasMatch = findMatchingKanvasDeliveries(
-      imported,
-      result.updatedPenjualan,
-      loadDeliveryFromStorage()
-    );
-    const kanvasSuffix =
-      kanvasMatch.linkedCount > 0
-        ? ` · Auto-link ke Kanvas ${kanvasMatch.matchedCodes
-            .map((c) => `${c} (${kanvasMatch.totalLinkedPerCode[c] ?? 0} faktur)`)
-            .join(', ')}`
-        : '';
-    const divisiSuffix =
-      addedDivisiCount > 0 ? ` (+${addedDivisiCount} divisi baru ditambahkan ke Master)` : '';
+
+    const processedIds = new Set(selected.map((s) => s.quarantineId));
+    const remaining = quarantineSession.items.filter((q) => !processedIds.has(q.quarantineId));
+
+    if (remaining.length === 0) {
+      setQuarantineSession(null);
+      triggerNotice(
+        `${toAppend.length} faktur dobel disetujui & ditambahkan sebagai baris baru (${result.record.id}).`
+      );
+      checkFakturMenyusulAutoLink(toAppend);
+    } else {
+      setQuarantineSession({ ...quarantineSession, items: remaining });
+      triggerNotice(
+        `${toAppend.length} faktur ditambahkan sebagai baris baru (${remaining.length} faktur dobel tersisa di karantina).`
+      );
+    }
+  };
+
+  const handleQuarantineRejectRemaining = () => {
+    if (!quarantineSession) return;
+    const rejectedCount = quarantineSession.items.length;
+    const savedValidCount = quarantineSession.savedValidCount;
+    setQuarantineSession(null);
     triggerNotice(
-      mode === 'replace'
-        ? `${imported.length} data penjualan berhasil diimport (${result.record.id}) menggantikan data sebelumnya.${kanvasSuffix}${divisiSuffix}`
-        : `${imported.length} data penjualan berhasil diimport (${result.record.id}) dan tercatat di History Import.${kanvasSuffix}${divisiSuffix}`
+      savedValidCount > 0
+        ? `${rejectedCount} faktur dobel diabaikan/ditolak. ${savedValidCount} faktur baru tetap tersimpan bersih.`
+        : `${rejectedCount} faktur dobel diabaikan/ditolak. Tidak ada data dobel yang masuk ke database.`
     );
-    checkFakturMenyusulAutoLink(imported);
   };
 
   const renderSortIcon = (field: SortField) => {
@@ -903,6 +1075,17 @@ export function PenjualanModule() {
         <ImportPenjualanModal
           onClose={() => setShowImportModal(false)}
           onImport={handleImportItems}
+        />
+      )}
+
+      {quarantineSession && quarantineSession.items.length > 0 && (
+        <DuplicateQuarantineModal
+          quarantinedItems={quarantineSession.items}
+          fileName={quarantineSession.fileName}
+          savedValidCount={quarantineSession.savedValidCount}
+          onApproveOverwrite={handleQuarantineOverwrite}
+          onApproveAppend={handleQuarantineAppend}
+          onRejectRemaining={handleQuarantineRejectRemaining}
         />
       )}
 
