@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
+  Clock,
   Download,
   FileSpreadsheet,
   Pencil,
@@ -8,6 +10,7 @@ import {
   Save,
   Search,
   Trash2,
+  Truck,
   Upload,
   X,
 } from 'lucide-react';
@@ -27,13 +30,18 @@ import {
 } from '../../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
 import {
+  FakturPendingManualStatus,
   FakturPendingRow,
   FakturPendingStatus,
   FakturPendingStatusRecord,
-  makeFakturPendingKey,
 } from '../../types/fakturPending';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
+import {
+  buildResolvedFakturPendingRows,
+  loadReturFullLookup,
+} from '../../utils/deliveryPendingSync';
 import { exportFakturPendingToExcel } from '../../utils/excelFakturPending';
 import {
   downloadFakturPendingTemplate,
@@ -43,24 +51,37 @@ import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { FAKTUR_PENDING_AWAL_STORAGE_KEY } from '../../utils/laporanLK';
 import { ImportFakturPendingModal } from './ImportFakturPendingModal';
 
-type StatusTab = 'Masih Pending' | 'Selesai' | 'Semua';
+type StatusTab = FakturPendingStatus | 'Semua';
 
 interface RowEditDraft {
   keteranganPending: string;
   keteranganBarang: string;
   ketJumlahPending: string;
-  status: FakturPendingStatus;
+  status: FakturPendingManualStatus;
 }
 
 interface FakturPendingModuleProps {
   initialSearchQuery?: string;
 }
 
+function formatReloadTeamLabel(dTeam: string, rit?: string): string {
+  const cleanTeam = (dTeam || '').trim();
+  const cleanRit = (rit || '').trim();
+  if (cleanTeam && cleanTeam !== '-' && cleanRit) {
+    if (cleanTeam.toLowerCase().includes(cleanRit.toLowerCase())) return cleanTeam;
+    return `${cleanTeam} (${cleanRit})`;
+  }
+  return cleanTeam || '-';
+}
+
 export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleProps) {
-  const [setoranList] = useState(() => loadSetoranPengantaranFromStorage());
+  const [deliveryList, setDeliveryList] = useState(() => loadDeliveryFromStorage());
+  const [penjualanList, setPenjualanList] = useState(() => loadPenjualanFromStorage());
+  const [setoranList, setSetoranList] = useState(() => loadSetoranPengantaranFromStorage());
   const [openingPendingList, setOpeningPendingList] = useState<OpeningPendingItem[]>(() =>
     loadOpeningPendingItems()
   );
+  const [returFull, setReturFull] = useState(() => loadReturFullLookup());
   const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
   const [statusMap, setStatusMap] = useState<Record<string, FakturPendingStatusRecord>>(() =>
     loadFakturPendingStatusMap()
@@ -80,7 +101,24 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     }
   }, [initialSearchQuery]);
 
-  // Per-row inline Edit / Save state (map of key -> draft so user can edit one or multiple rows cleanly)
+  // Keep local state synchronized if Firestore cloud sync updates any underlying table
+  useEffect(() => {
+    const handleCloudSync = () => {
+      setDeliveryList(loadDeliveryFromStorage());
+      setPenjualanList(loadPenjualanFromStorage());
+      setSetoranList(loadSetoranPengantaranFromStorage());
+      setOpeningPendingList(loadOpeningPendingItems());
+      setReturFull(loadReturFullLookup());
+      setMasterDivisi(loadMasterDivisi());
+      setStatusMap(loadFakturPendingStatusMap());
+    };
+    window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+    return () => {
+      window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+    };
+  }, []);
+
+  // Per-row inline Edit / Save state
   const [editingDrafts, setEditingDrafts] = useState<Record<string, RowEditDraft>>({});
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -91,79 +129,17 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     }, 3400);
   };
 
-  // Lookup Area from skppf_penjualan by No Faktur (with delivery fallback)
-  const areaByFaktur = useMemo(() => {
-    const map = new Map<string, string>();
-    loadDeliveryFromStorage().forEach((dlv) => {
-      if (dlv.noFaktur && dlv.area?.trim()) {
-        map.set(dlv.noFaktur.trim().toLowerCase(), dlv.area.trim());
-      }
-    });
-    loadPenjualanFromStorage().forEach((inv) => {
-      if (inv.noFaktur && inv.area?.trim()) {
-        map.set(inv.noFaktur.trim().toLowerCase(), inv.area.trim());
-      }
-    });
-    return map;
-  }, []);
-
-  // Build full list of Pending rows (Pending > 0 from skppf_setoran_pengantaran + skppf_faktur_pending_awal)
+  // Build resolved Pending rows with automatic Delivery re-load & Setoran settlement detection
   const allPendingRows = useMemo<FakturPendingRow[]>(() => {
-    const seenFakturs = new Set<string>();
-    const rows: FakturPendingRow[] = setoranList
-      .filter((row) => (Number(row.pending) || 0) > 0)
-      .map((row) => {
-        const key = makeFakturPendingKey(row.noFaktur, row.tglSetor);
-        const saved = statusMap[key];
-        const normF = row.noFaktur.trim().toLowerCase();
-        if (normF) seenFakturs.add(normF);
-        const area = areaByFaktur.get(normF) || '-';
-
-        return {
-          key,
-          deliveryId: row.deliveryId,
-          tglSetor: row.tglSetor,
-          pic: row.pic,
-          divisi: row.divisi,
-          noFaktur: row.noFaktur,
-          namaToko: row.namaToko,
-          area,
-          jumlahPending: Number(row.pending) || 0,
-          keteranganPending: saved ? saved.keteranganPending : row.ketPending || '',
-          keteranganBarang: saved ? saved.keteranganBarang : '',
-          ketJumlahPending: saved ? saved.ketJumlahPending : '',
-          status: saved ? saved.status : 'Masih Pending',
-        };
-      });
-
-    openingPendingList.forEach((rec) => {
-      const normF = rec.noFaktur.trim().toLowerCase();
-      if (!normF || seenFakturs.has(normF)) return;
-      const key = makeFakturPendingKey(rec.noFaktur, rec.tglSetor || rec.tglFaktur);
-      const saved = statusMap[key];
-      rows.push({
-        key,
-        deliveryId: `awal_${rec.id}`,
-        tglSetor: rec.tglSetor || rec.tglFaktur,
-        pic: 'Saldo Awal',
-        divisi: rec.divisi,
-        noFaktur: rec.noFaktur,
-        namaToko: rec.namaToko,
-        area: rec.area || areaByFaktur.get(normF) || '-',
-        jumlahPending: rec.jumlah,
-        keteranganPending: saved ? saved.keteranganPending : rec.keteranganPending,
-        keteranganBarang: saved ? saved.keteranganBarang : rec.keteranganBarang,
-        ketJumlahPending: saved ? saved.ketJumlahPending : rec.ketJumlahPending,
-        status: saved
-          ? saved.status
-          : rec.status === 'Selesai'
-            ? 'Selesai'
-            : 'Masih Pending',
-      });
+    return buildResolvedFakturPendingRows({
+      deliveries: deliveryList,
+      setoranList,
+      penjualanList,
+      openingPendingList,
+      pendingStatusMap: statusMap,
+      returFull,
     });
-
-    return rows;
-  }, [setoranList, openingPendingList, statusMap, areaByFaktur]);
+  }, [deliveryList, setoranList, penjualanList, openingPendingList, statusMap, returFull]);
 
   const existingSetoranPendingFakturSet = useMemo(() => {
     const set = new Set<string>();
@@ -176,9 +152,10 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     return set;
   }, [setoranList]);
 
-  // Counts per status tab (respecting active Divisi filter)
+  // Counts per 4 status tabs (respecting active Divisi filter)
   const countsByStatus = useMemo(() => {
     let masihPending = 0;
+    let dalamPengantaran = 0;
     let selesai = 0;
 
     allPendingRows.forEach((row) => {
@@ -190,6 +167,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       }
       if (row.status === 'Selesai') {
         selesai += 1;
+      } else if (row.status === 'Dalam Pengantaran') {
+        dalamPengantaran += 1;
       } else {
         masihPending += 1;
       }
@@ -197,8 +176,9 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
 
     return {
       masihPending,
+      dalamPengantaran,
       selesai,
-      semua: masihPending + selesai,
+      semua: masihPending + dalamPengantaran + selesai,
     };
   }, [allPendingRows, selectedDivisi]);
 
@@ -219,13 +199,19 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       }
 
       if (q) {
+        const reloadText = row.reloadInfo
+          ? `${row.reloadInfo.pic} ${row.reloadInfo.dTeam} ${row.reloadInfo.rit || ''}`.toLowerCase()
+          : '';
         const matches =
           row.noFaktur.toLowerCase().includes(q) ||
           row.namaToko.toLowerCase().includes(q) ||
           row.area.toLowerCase().includes(q) ||
           row.divisi.toLowerCase().includes(q) ||
+          row.pic.toLowerCase().includes(q) ||
+          row.status.toLowerCase().includes(q) ||
           row.keteranganPending.toLowerCase().includes(q) ||
-          row.keteranganBarang.toLowerCase().includes(q);
+          row.keteranganBarang.toLowerCase().includes(q) ||
+          reloadText.includes(q);
         if (!matches) return false;
       }
 
@@ -239,13 +225,14 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   );
 
   const handleStartRowEdit = (row: FakturPendingRow) => {
+    if (row.status === 'Selesai') return;
     setEditingDrafts((prev) => ({
       ...prev,
       [row.key]: {
         keteranganPending: row.keteranganPending,
         keteranganBarang: row.keteranganBarang,
         ketJumlahPending: row.ketJumlahPending,
-        status: row.status,
+        status: statusMap[row.key]?.status === 'Selesai' ? 'Selesai' : 'Masih Pending',
       },
     }));
   };
@@ -305,9 +292,13 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     }
 
     handleCancelRowEdit(row.key);
-    triggerNotice(
-      `Faktur ${row.noFaktur} tersimpan (Status: ${record.status}).`
-    );
+    const effectiveStatusLabel =
+      record.status === 'Selesai'
+        ? 'Selesai'
+        : row.status === 'Dalam Pengantaran'
+          ? 'Dalam Pengantaran'
+          : 'Masih Pending';
+    triggerNotice(`Faktur ${row.noFaktur} tersimpan (Status: ${effectiveStatusLabel}).`);
   };
 
   const handleDeleteOpeningRow = (row: FakturPendingRow) => {
@@ -375,7 +366,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   const canExportOrPrint = filteredRows.length > 0;
 
   return (
-    <div className="flex flex-col flex-1 min-h-full">
+    <div className="flex flex-col flex-1 min-h-full w-full max-w-full overflow-x-hidden">
       {/* 1. Judul Halaman + Export Excel & Print */}
       <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
         <div>
@@ -444,15 +435,15 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
           List Faktur Pending — SKPPF
         </div>
         <div className="text-xs text-slate-600 mt-1">
-          Divisi: {selectedDivisi || 'Semua Divisi'} · Status: {statusFilter}
+          Divisi: {selectedDivisi || 'Semua Divisi'} · Status Pengantaran: {statusFilter}
         </div>
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5 print:p-0 print:overflow-visible">
-        {/* 3. Filter Bagian Atas (Divisi & Status) */}
+      <div className="flex-1 flex flex-col min-h-0 min-w-0 w-full px-5 sm:px-6 py-4 space-y-3.5 print:p-0 print:overflow-visible">
+        {/* 2. Filter Bagian Atas (Divisi & 4 Tab Status Pengantaran) */}
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-3.5 border-b border-slate-200 shrink-0 no-print">
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3.5">
             {/* Filter Divisi */}
             <div className="flex items-center gap-2">
               <label
@@ -476,29 +467,37 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
               </select>
             </div>
 
-            {/* Filter Status */}
-            <div className="flex items-center gap-2">
+            {/* Filter Status (4 Tab) */}
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
                 Status
               </span>
               <div
                 role="tablist"
                 aria-label="Filter status faktur pending"
-                className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-md"
+                className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-200 rounded-md"
               >
                 {(
                   [
                     {
                       value: 'Masih Pending' as const,
                       label: `Masih Pending (${countsByStatus.masihPending})`,
+                      activeClass: 'bg-white text-amber-800 font-semibold shadow-xs',
+                    },
+                    {
+                      value: 'Dalam Pengantaran' as const,
+                      label: `Dalam Pengantaran (${countsByStatus.dalamPengantaran})`,
+                      activeClass: 'bg-white text-blue-800 font-semibold shadow-xs',
                     },
                     {
                       value: 'Selesai' as const,
                       label: `Selesai (${countsByStatus.selesai})`,
+                      activeClass: 'bg-white text-emerald-800 font-semibold shadow-xs',
                     },
                     {
                       value: 'Semua' as const,
                       label: `Semua (${countsByStatus.semua})`,
+                      activeClass: 'bg-white text-slate-900 font-semibold shadow-xs',
                     },
                   ]
                 ).map((tab) => {
@@ -511,9 +510,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                       aria-selected={isActive}
                       onClick={() => setStatusFilter(tab.value)}
                       className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
-                        isActive
-                          ? 'bg-white text-blue-800 font-semibold shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
+                        isActive ? tab.activeClass : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
                       {tab.label}
@@ -531,7 +528,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Cari No Faktur, Toko, Area..."
+              placeholder="Cari No Faktur, Toko, Area, PIC..."
               aria-label="Cari faktur pending"
               className="w-full pl-9 pr-8 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
             />
@@ -548,18 +545,18 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
           </div>
         </div>
 
-        {/* 4. Tabel List Faktur Pending (9 Kolom) */}
-        <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white print:border-slate-400 print:overflow-visible">
-          <table className="w-full text-xs border-collapse min-w-[1280px] print:min-w-0">
+        {/* 3. Tabel List Faktur Pending (9 Kolom — Kolom ke-9 tampil sebagai Status Pengantaran di Print) */}
+        <div className="flex-1 min-h-[380px] w-full max-w-full border border-slate-300 rounded-md overflow-x-auto overflow-y-auto bg-white print:border-slate-400 print:overflow-visible">
+          <table className="w-full text-xs border-collapse min-w-[1340px] print:min-w-0">
             <thead className="sticky top-0 z-10 border-b border-slate-300">
               <tr className="font-semibold">
                 <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
                   Divisi
                 </th>
-                <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-36">
+                <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[165px]">
                   No Faktur
                 </th>
-                <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[170px]">
+                <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[190px]">
                   Nama Toko
                 </th>
                 <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-32">
@@ -580,9 +577,10 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                   Ket Jumlah Pending
                 </th>
 
-                {/* 9. Aksi */}
-                <th className="px-3 py-2.5 text-center bg-slate-100 text-slate-700 whitespace-nowrap w-48 no-print">
-                  Aksi
+                {/* 9. Status Pengantaran & Aksi (Print hanya menampilkan Status Pengantaran) */}
+                <th className="px-3 py-2.5 text-center bg-slate-100 text-slate-700 whitespace-nowrap min-w-[235px]">
+                  <span className="print:hidden">Status / Aksi</span>
+                  <span className="hidden print:inline">Status Pengantaran</span>
                 </th>
               </tr>
             </thead>
@@ -607,6 +605,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                 filteredRows.map((row, idx) => {
                   const draft = editingDrafts[row.key];
                   const isRowEditing = Boolean(draft);
+                  const isSettled = row.status === 'Selesai';
+                  const isInDelivery = row.status === 'Dalam Pengantaran';
 
                   return (
                     <tr
@@ -630,7 +630,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                           {row.noFaktur}
                         </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-400">
-                          {formatDateDDMMYYYY(row.tglSetor)} · {row.pic}
+                          {row.tglSetor ? formatDateDDMMYYYY(row.tglSetor) : '-'} · {row.pic}
                         </div>
                       </td>
 
@@ -639,7 +639,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                         {row.namaToko}
                       </td>
 
-                      {/* 4. Area (dari skppf_penjualan) */}
+                      {/* 4. Area */}
                       <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap text-slate-700">
                         {row.area}
                       </td>
@@ -733,24 +733,28 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                         )}
                       </td>
 
-                      {/* 9. Aksi (Edit | Save + Pilihan Status saat Mode Edit) */}
-                      <td className="px-2.5 py-2 text-center whitespace-nowrap no-print">
+                      {/* 9. Status Pengantaran & Aksi */}
+                      <td className="px-2.5 py-2 text-center align-middle">
                         {isRowEditing ? (
-                          <div className="flex flex-col gap-1.5 items-stretch">
+                          <div className="flex flex-col gap-1.5 items-stretch no-print">
                             <select
                               value={draft.status}
                               onChange={(e) =>
                                 handleDraftFieldChange(
                                   row.key,
                                   'status',
-                                  e.target.value as FakturPendingStatus
+                                  e.target.value as FakturPendingManualStatus
                                 )
                               }
                               aria-label={`Status penyelesaian untuk ${row.noFaktur}`}
                               className="w-full px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                             >
-                              <option value="Masih Pending">Masih Pending</option>
-                              <option value="Selesai">Selesai</option>
+                              <option value="Masih Pending">
+                                {isInDelivery
+                                  ? 'Ikuti Delivery (Dalam Pengantaran)'
+                                  : 'Masih Pending'}
+                              </option>
+                              <option value="Selesai">Selesai (Tandai Manual)</option>
                             </select>
 
                             <div className="flex items-center justify-center gap-1.5">
@@ -785,22 +789,77 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                             </div>
                           </div>
                         ) : (
-                          <div className="inline-flex items-center justify-center gap-2">
-                            <span
-                              className={`text-xs font-medium ${
-                                row.status === 'Selesai'
-                                  ? 'text-emerald-700'
-                                  : 'text-amber-700'
-                              }`}
-                            >
-                              {row.status}
-                            </span>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex flex-col items-start text-left min-w-0">
+                              {isInDelivery ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200 whitespace-nowrap">
+                                  <Truck className="w-3 h-3 shrink-0 no-print" />
+                                  Dalam Pengantaran
+                                </span>
+                              ) : isSettled ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                                  <CheckCircle2 className="w-3 h-3 shrink-0 no-print" />
+                                  Selesai
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
+                                  <Clock className="w-3 h-3 shrink-0 no-print" />
+                                  Masih Pending
+                                </span>
+                              )}
+
+                              {/* Info Pengantaran Ulang untuk Dalam Pengantaran & Selesai */}
+                              {isInDelivery && row.reloadInfo && (
+                                <div className="mt-1 text-[11px] leading-tight text-blue-700 tabular-nums">
+                                  <div className="font-mono">
+                                    Muat:{' '}
+                                    {row.reloadInfo.tglMuat
+                                      ? formatDateDDMMYYYY(row.reloadInfo.tglMuat)
+                                      : '-'}
+                                  </div>
+                                  <div className="text-slate-600 truncate max-w-[165px]" title={`${row.reloadInfo.pic} · ${formatReloadTeamLabel(row.reloadInfo.dTeam, row.reloadInfo.rit)}`}>
+                                    {row.reloadInfo.pic} ·{' '}
+                                    {formatReloadTeamLabel(row.reloadInfo.dTeam, row.reloadInfo.rit)}
+                                  </div>
+                                </div>
+                              )}
+
+                              {isSettled && (
+                                <div className="mt-0.5 text-[11px] leading-tight text-slate-500 tabular-nums">
+                                  {row.settledReason === 'retur_full' ? (
+                                    <span>Retur Full</span>
+                                  ) : row.reloadInfo ? (
+                                    <span
+                                      className="block truncate max-w-[165px]"
+                                      title={`Muat ulang ${row.reloadInfo.tglMuat ? formatDateDDMMYYYY(row.reloadInfo.tglMuat) : '-'} · ${row.reloadInfo.pic} / ${formatReloadTeamLabel(row.reloadInfo.dTeam, row.reloadInfo.rit)}`}
+                                    >
+                                      {row.reloadInfo.tglSetor
+                                        ? `Lunas ${formatDateDDMMYYYY(row.reloadInfo.tglSetor)}`
+                                        : row.reloadInfo.tglMuat
+                                          ? `Muat ${formatDateDDMMYYYY(row.reloadInfo.tglMuat)}`
+                                          : 'Diantar ulang'}
+                                      {' · '}
+                                      {row.reloadInfo.pic}
+                                    </span>
+                                  ) : (
+                                    <span>Diselesaikan manual</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
                             <button
                               type="button"
                               onClick={() => handleStartRowEdit(row)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded transition-colors cursor-pointer"
+                              disabled={isSettled}
+                              title={
+                                isSettled
+                                  ? 'Faktur berstatus Selesai tidak dapat diedit'
+                                  : `Edit keterangan ${row.noFaktur}`
+                              }
+                              className="no-print inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed border border-slate-300 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                             >
-                              <Pencil className="w-3 h-3 text-slate-600" />
+                              <Pencil className="w-3 h-3" />
                               Edit
                             </button>
                           </div>
@@ -822,7 +881,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                   {formatNominal(totalPendingNominal)}
                 </td>
                 <td colSpan={3} className="px-3 py-2.5 border-r border-slate-200" />
-                <td className="px-3 py-2.5 no-print" />
+                <td className="px-3 py-2.5" />
               </tr>
             </tfoot>
           </table>

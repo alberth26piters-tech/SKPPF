@@ -16,9 +16,9 @@ import {
   PendingOverdueItem,
 } from '../types/audit';
 import { isKanvasParentDelivery } from '../types/delivery';
-import { makeFakturPendingKey } from '../types/fakturPending';
 import { computePelunasanTotal } from '../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
+import { buildResolvedFakturPendingRows } from './deliveryPendingSync';
 import {
   FAKTUR_PENDING_AWAL_STORAGE_KEY,
   LIST_KREDIT_AWAL_STORAGE_KEY,
@@ -219,76 +219,43 @@ export function buildBerandaSummary(overrideCutoffDate?: string): BerandaDashboa
 
   // =========================================================================
   // 1 & 2. Total Faktur Masih Pending & Pending > 30 Hari
+  // Strictly counts invoices with resolved status === 'Masih Pending'
+  // (excludes invoices already re-loaded into Delivery ['Dalam Pengantaran'] or 'Selesai')
   // =========================================================================
+  const resolvedPendingRows = buildResolvedFakturPendingRows({
+    deliveries: deliveryList,
+    setoranList: setoranPengantaranList,
+    penjualanList,
+    pendingStatusMap,
+  });
+
   let totalPendingCount = 0;
   let totalPendingNominal = 0;
   const overduePendingItems: PendingOverdueItem[] = [];
-  const seenPendingFakturKeys = new Set<string>();
 
-  setoranPengantaranList.forEach((row) => {
-    const pendingNominal = Number(row.pending) || 0;
-    if (pendingNominal <= 0) return;
-
-    const pendingKey = makeFakturPendingKey(row.noFaktur, row.tglSetor);
-    const saved = pendingStatusMap[pendingKey];
-    const status = saved ? saved.status : 'Masih Pending';
-    if (status === 'Selesai') return;
-
-    const normFaktur = normKey(row.noFaktur);
-    if (normFaktur) seenPendingFakturKeys.add(normFaktur);
+  resolvedPendingRows.forEach((row) => {
+    if (row.status !== 'Masih Pending') return;
 
     totalPendingCount += 1;
-    totalPendingNominal += pendingNominal;
+    totalPendingNominal += row.jumlahPending;
 
-    const refDate = tglFakturByFaktur.get(normFaktur) || row.tglSetor || '';
+    const normFaktur = normKey(row.noFaktur);
+    const refDate = row.tglFaktur || tglFakturByFaktur.get(normFaktur) || row.tglSetor || '';
     const umurHari = calculateAgeDays(refDate);
 
     if (umurHari > 30) {
       overduePendingItems.push({
-        key: pendingKey,
+        key: row.key,
         divisi: row.divisi || '-',
         noFaktur: row.noFaktur,
         namaToko: row.namaToko,
-        area: areaByFaktur.get(normFaktur) || '-',
+        area: row.area || areaByFaktur.get(normFaktur) || '-',
         tglReferensi: refDate,
         tglSetor: row.tglSetor,
         umurHari,
-        jumlah: pendingNominal,
-        keteranganPending: saved ? saved.keteranganPending : row.ketPending || '',
-        sumber: 'setoran',
-      });
-    }
-  });
-
-  // Also include opening-balance pending invoices (skppf_faktur_pending_awal)
-  openingPendingList.forEach((rec) => {
-    const normFaktur = normKey(rec.noFaktur);
-    if (seenPendingFakturKeys.has(normFaktur)) return;
-
-    const pendingKey = makeFakturPendingKey(rec.noFaktur, rec.tglSetor);
-    const saved = pendingStatusMap[pendingKey];
-    const status = saved ? saved.status : rec.status;
-    if (status === 'Selesai') return;
-
-    totalPendingCount += 1;
-    totalPendingNominal += rec.jumlah;
-
-    const refDate = rec.tglFaktur || rec.tglSetor || '';
-    const umurHari = calculateAgeDays(refDate);
-
-    if (umurHari > 30) {
-      overduePendingItems.push({
-        key: pendingKey,
-        divisi: rec.divisi,
-        noFaktur: rec.noFaktur,
-        namaToko: rec.namaToko,
-        area: rec.area || areaByFaktur.get(normFaktur) || '-',
-        tglReferensi: refDate,
-        tglSetor: rec.tglSetor,
-        umurHari,
-        jumlah: rec.jumlah,
-        keteranganPending: saved ? saved.keteranganPending : rec.keteranganPending,
-        sumber: 'saldo_awal',
+        jumlah: row.jumlahPending,
+        keteranganPending: row.keteranganPending,
+        sumber: row.sumber,
       });
     }
   });

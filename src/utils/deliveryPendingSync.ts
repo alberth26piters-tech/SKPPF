@@ -9,7 +9,13 @@ import {
   isKanvasParentDelivery,
   isMergedDelivery,
 } from '../types/delivery';
-import { FakturPendingStatusRecord, makeFakturPendingKey } from '../types/fakturPending';
+import {
+  FakturPendingReloadInfo,
+  FakturPendingRow,
+  FakturPendingStatus,
+  FakturPendingStatusRecord,
+  makeFakturPendingKey,
+} from '../types/fakturPending';
 import { PenjualanItem } from '../types/penjualan';
 import { computeSetoranSaldo, SetoranPengantaranItem } from '../types/setoranPengantaran';
 import { TandaTerimaItem } from '../types/tandaTerima';
@@ -706,3 +712,338 @@ export function buildDeliveryAvailabilityContext(params: {
     returFull,
   };
 }
+
+function buildReloadInfo(entry: IndexedDelivery): FakturPendingReloadInfo {
+  return {
+    deliveryId: entry.dlv.id,
+    tglMuat: (entry.dlv.tglMuat || '').trim(),
+    pic: (entry.dlv.pic || '').trim() || '-',
+    dTeam: (entry.dlv.dTeam || '').trim() || '-',
+    rit: (entry.dlv.rit || '').trim() || undefined,
+    tglSetor: entry.setoran?.tglSetor ? entry.setoran.tglSetor.trim() : undefined,
+  };
+}
+
+/**
+ * Resolve the complete, unified List Faktur Pending across:
+ * - Setoran Pengantaran rows with Pending > 0
+ * - Saldo Awal Pending (skppf_faktur_pending_awal)
+ * - Subsequent re-deliveries in Delivery (skppf_delivery) & their Setoran settlements
+ * - Retur Full (skppf_retur_full)
+ * - Manual status/notes overrides (skppf_faktur_pending_status)
+ *
+ * Guarantees a single source of truth for both `List Faktur Pending` and `Beranda` KPIs:
+ * - `Masih Pending`: not yet re-loaded into a subsequent Delivery (or became Pending again on its latest re-delivery).
+ * - `Dalam Pengantaran`: re-loaded into a subsequent Delivery whose Setoran is not yet completed.
+ * - `Selesai`: subsequent re-delivery settled (Pending = 0), Retur Full, or manually marked Selesai.
+ */
+export function buildResolvedFakturPendingRows(params?: {
+  deliveries?: DeliveryItem[];
+  setoranList?: SetoranPengantaranItem[];
+  penjualanList?: PenjualanItem[];
+  openingPendingList?: OpeningPendingItem[];
+  pendingStatusMap?: Record<string, FakturPendingStatusRecord>;
+  returFull?: ReturFullLookup;
+}): FakturPendingRow[] {
+  const deliveries = params?.deliveries ?? loadDeliveryFromStorage();
+  const setoranList = params?.setoranList ?? loadSetoranPengantaranFromStorage();
+  const penjualanList = params?.penjualanList ?? loadPenjualanFromStorage();
+  const openingPendingList = params?.openingPendingList ?? loadOpeningPendingItems();
+  const pendingStatusMap = params?.pendingStatusMap ?? loadFakturPendingStatusMap();
+  const returFull = params?.returFull ?? loadReturFullLookup();
+
+  // Area & Tgl Faktur lookups (Penjualan overrides Delivery fallback)
+  const areaByFaktur = new Map<string, string>();
+  const tglFakturByFaktur = new Map<string, string>();
+
+  deliveries.forEach((dlv) => {
+    if (isKanvasParentDelivery(dlv)) return;
+    const fk = normSyncKey(dlv.noFaktur);
+    if (!fk) return;
+    if (dlv.area?.trim() && dlv.area.trim() !== '-') {
+      areaByFaktur.set(fk, dlv.area.trim());
+    }
+    if (dlv.tglFaktur?.trim()) {
+      tglFakturByFaktur.set(fk, dlv.tglFaktur.trim());
+    }
+  });
+
+  penjualanList.forEach((inv) => {
+    const fk = normSyncKey(inv.noFaktur);
+    if (!fk) return;
+    if (inv.area?.trim() && inv.area.trim() !== '-') {
+      areaByFaktur.set(fk, inv.area.trim());
+    }
+    if (inv.tglFaktur?.trim()) {
+      tglFakturByFaktur.set(fk, inv.tglFaktur.trim());
+    }
+  });
+
+  // Map Setoran Pengantaran by deliveryId
+  const setoranByDeliveryId = new Map<string, SetoranPengantaranItem>();
+  setoranList.forEach((sp) => {
+    if (sp.deliveryId) {
+      setoranByDeliveryId.set(sp.deliveryId, sp);
+    }
+  });
+
+  // Index all regular trackable deliveries chronologically per normalized noFaktur
+  const rawByFaktur = new Map<string, IndexedDelivery[]>();
+  const indexedById = new Map<string, IndexedDelivery>();
+
+  deliveries.forEach((dlv, originalIndex) => {
+    if (!isRegularTrackableDelivery(dlv)) return;
+    const setoran = setoranByDeliveryId.get(dlv.id);
+    const classified = classifyDeliveryRow(dlv, setoran);
+    const entry: IndexedDelivery = {
+      dlv,
+      originalIndex,
+      setoran,
+      ...classified,
+    };
+    indexedById.set(dlv.id, entry);
+
+    const fk = normSyncKey(dlv.noFaktur);
+    if (!fk) return;
+    const arr = rawByFaktur.get(fk);
+    if (arr) arr.push(entry);
+    else rawByFaktur.set(fk, [entry]);
+  });
+
+  const sortedByFaktur = new Map<string, IndexedDelivery[]>();
+  const chronoRankById = new Map<string, number>();
+
+  rawByFaktur.forEach((entries, fk) => {
+    const sorted = sortChronologically(entries);
+    sortedByFaktur.set(fk, sorted);
+    sorted.forEach((entry, rank) => {
+      chronoRankById.set(entry.dlv.id, rank);
+    });
+  });
+
+  // Step 1: Consolidate Setoran Pengantaran pending rows (keep latest pending attempt per invoice / TT item)
+  interface PendingEventCandidate {
+    sp: SetoranPengantaranItem;
+    sourceEntry?: IndexedDelivery;
+    normFaktur: string;
+    rankDate: string;
+    chronoRank: number;
+    setoranIdx: number;
+  }
+
+  const latestPendingEventByGroup = new Map<string, PendingEventCandidate>();
+
+  setoranList.forEach((sp, setoranIdx) => {
+    const pendingNominal = Math.max(0, Math.round(toCleanNumber(sp.pending)));
+    if (pendingNominal <= 0) return;
+
+    const normFaktur = normSyncKey(sp.noFaktur);
+    if (!normFaktur) return;
+
+    const sourceEntry = sp.deliveryId ? indexedById.get(sp.deliveryId) : undefined;
+    const groupKey = sourceEntry?.dlv.tandaTerimaId
+      ? `tt::${sourceEntry.dlv.tandaTerimaId}`
+      : `fk::${normFaktur}`;
+
+    const rankDate = (sp.tglSetor || sourceEntry?.dlv.tglMuat || sp.tglMuat || '').trim();
+    const chronoRank = sourceEntry ? (chronoRankById.get(sourceEntry.dlv.id) ?? -1) : -1;
+
+    const candidate: PendingEventCandidate = {
+      sp,
+      sourceEntry,
+      normFaktur,
+      rankDate,
+      chronoRank,
+      setoranIdx,
+    };
+
+    const existing = latestPendingEventByGroup.get(groupKey);
+    if (!existing) {
+      latestPendingEventByGroup.set(groupKey, candidate);
+      return;
+    }
+
+    // Prefer chronologically newer Delivery attempt, then newer tglSetor, then newer ID timestamp
+    let isNewer = false;
+    if (existing.chronoRank >= 0 && candidate.chronoRank >= 0 && candidate.chronoRank !== existing.chronoRank) {
+      isNewer = candidate.chronoRank > existing.chronoRank;
+    } else if (candidate.rankDate !== existing.rankDate) {
+      isNewer = candidate.rankDate > existing.rankDate;
+    } else {
+      const tsA = extractIdTimestamp(existing.sp.deliveryId) || extractIdTimestamp(existing.sp.id);
+      const tsB = extractIdTimestamp(candidate.sp.deliveryId) || extractIdTimestamp(candidate.sp.id);
+      if (tsA !== tsB) isNewer = tsB > tsA;
+      else isNewer = candidate.setoranIdx > existing.setoranIdx;
+    }
+
+    if (isNewer) {
+      latestPendingEventByGroup.set(groupKey, candidate);
+    }
+  });
+
+  const rows: FakturPendingRow[] = [];
+  const seenSetoranFakturs = new Set<string>();
+
+  latestPendingEventByGroup.forEach(({ sp, sourceEntry, normFaktur }) => {
+    seenSetoranFakturs.add(normFaktur);
+
+    const key = makeFakturPendingKey(sp.noFaktur, sp.tglSetor);
+    const saved = pendingStatusMap[key];
+    const area = areaByFaktur.get(normFaktur) || '-';
+    const tglFaktur = tglFakturByFaktur.get(normFaktur) || sourceEntry?.dlv.tglFaktur || '';
+
+    const fakturDeliveries = sortedByFaktur.get(normFaktur) ?? [];
+    let subsequentDeliveries: IndexedDelivery[] = [];
+
+    if (sourceEntry) {
+      const srcIdx = fakturDeliveries.findIndex((e) => e.dlv.id === sourceEntry.dlv.id);
+      const afterSrc = srcIdx >= 0 ? fakturDeliveries.slice(srcIdx + 1) : [];
+      const matched = afterSrc.filter((later) =>
+        isReloadOfEarlierDelivery(sourceEntry.dlv, later.dlv)
+      );
+
+      // Also include any delivery explicitly pointing to reloadedFromDeliveryId === sourceEntry.dlv.id
+      const explicitReloads = fakturDeliveries.filter(
+        (e) =>
+          e.dlv.id !== sourceEntry.dlv.id &&
+          e.dlv.reloadedFromDeliveryId === sourceEntry.dlv.id &&
+          !matched.some((m) => m.dlv.id === e.dlv.id)
+      );
+      subsequentDeliveries = sortChronologically([...matched, ...explicitReloads]);
+    } else {
+      const refDate = (sp.tglSetor || sp.tglMuat || '').trim();
+      subsequentDeliveries = fakturDeliveries.filter(
+        (e) =>
+          e.dlv.id !== sp.deliveryId &&
+          (!refDate || !e.dlv.tglMuat || e.dlv.tglMuat >= refDate || Boolean(e.dlv.reloadedFromDeliveryId))
+      );
+    }
+
+    const latestReload =
+      subsequentDeliveries.length > 0
+        ? subsequentDeliveries[subsequentDeliveries.length - 1]
+        : undefined;
+
+    let status: FakturPendingStatus = 'Masih Pending';
+    let settledReason: FakturPendingRow['settledReason'];
+    const reloadInfo = latestReload ? buildReloadInfo(latestReload) : undefined;
+
+    if (returFull.byFaktur.has(normFaktur)) {
+      status = 'Selesai';
+      settledReason = 'retur_full';
+    } else if (saved?.status === 'Selesai') {
+      status = 'Selesai';
+      settledReason = 'manual';
+    } else if (latestReload) {
+      if (latestReload.state === 'in_delivery') {
+        status = 'Dalam Pengantaran';
+      } else if (latestReload.state === 'settled') {
+        status = 'Selesai';
+        settledReason = 'delivery_settled';
+      } else {
+        status = 'Masih Pending';
+      }
+    }
+
+    rows.push({
+      key,
+      deliveryId: sp.deliveryId,
+      tglSetor: sp.tglSetor,
+      tglFaktur,
+      pic: sp.pic,
+      divisi: sp.divisi,
+      noFaktur: sp.noFaktur,
+      namaToko: sp.namaToko,
+      area,
+      jumlahPending: Math.max(0, Math.round(toCleanNumber(sp.pending))),
+      keteranganPending: saved ? saved.keteranganPending : sp.ketPending || '',
+      keteranganBarang: saved ? saved.keteranganBarang : '',
+      ketJumlahPending: saved ? saved.ketJumlahPending : '',
+      status,
+      sumber: 'setoran',
+      reloadInfo,
+      settledReason,
+    });
+  });
+
+  // Step 2: Process Saldo Awal Pending (skppf_faktur_pending_awal) not superseded by a Setoran Pending event
+  openingPendingList.forEach((rec) => {
+    const normFaktur = normSyncKey(rec.noFaktur);
+    if (!normFaktur || seenSetoranFakturs.has(normFaktur)) return;
+
+    const effectiveTglSetor = (rec.tglSetor || rec.tglFaktur || '').trim();
+    const key = makeFakturPendingKey(rec.noFaktur, effectiveTglSetor);
+    const saved = pendingStatusMap[key];
+
+    const fakturDeliveries = sortedByFaktur.get(normFaktur) ?? [];
+    const dateMatchedDeliveries = fakturDeliveries.filter(
+      (e) =>
+        !effectiveTglSetor ||
+        !e.dlv.tglMuat ||
+        e.dlv.tglMuat >= effectiveTglSetor ||
+        Boolean(e.dlv.reloadedFromDeliveryId)
+    );
+    const activeFallbackDeliveries =
+      dateMatchedDeliveries.length > 0
+        ? dateMatchedDeliveries
+        : fakturDeliveries.filter((e) => e.state === 'in_delivery' || e.state === 'settled');
+
+    const latestReload =
+      activeFallbackDeliveries.length > 0
+        ? activeFallbackDeliveries[activeFallbackDeliveries.length - 1]
+        : undefined;
+
+    let status: FakturPendingStatus = 'Masih Pending';
+    let settledReason: FakturPendingRow['settledReason'];
+    const reloadInfo = latestReload ? buildReloadInfo(latestReload) : undefined;
+
+    if (returFull.byFaktur.has(normFaktur)) {
+      status = 'Selesai';
+      settledReason = 'retur_full';
+    } else if (saved?.status === 'Selesai' || (!saved && rec.status === 'Selesai')) {
+      status = 'Selesai';
+      settledReason = 'manual';
+    } else if (latestReload) {
+      if (latestReload.state === 'in_delivery') {
+        status = 'Dalam Pengantaran';
+      } else if (latestReload.state === 'settled') {
+        status = 'Selesai';
+        settledReason = 'delivery_settled';
+      } else {
+        status = 'Masih Pending';
+      }
+    }
+
+    rows.push({
+      key,
+      deliveryId: `awal_${rec.id}`,
+      tglSetor: effectiveTglSetor,
+      tglFaktur: (rec.tglFaktur || tglFakturByFaktur.get(normFaktur) || '').trim(),
+      pic: 'Saldo Awal',
+      divisi: rec.divisi,
+      noFaktur: rec.noFaktur,
+      namaToko: rec.namaToko,
+      area: rec.area || areaByFaktur.get(normFaktur) || '-',
+      jumlahPending: Math.max(0, Math.round(toCleanNumber(rec.jumlah))),
+      keteranganPending: saved ? saved.keteranganPending : rec.keteranganPending,
+      keteranganBarang: saved ? saved.keteranganBarang : rec.keteranganBarang,
+      ketJumlahPending: saved ? saved.ketJumlahPending : rec.ketJumlahPending,
+      status,
+      sumber: 'saldo_awal',
+      reloadInfo,
+      settledReason,
+    });
+  });
+
+  // Sort newest tglSetor first, then Divisi, then No Faktur
+  rows.sort((a, b) => {
+    const cmpDate = (b.tglSetor || '').localeCompare(a.tglSetor || '');
+    if (cmpDate !== 0) return cmpDate;
+    const cmpDiv = (a.divisi || '').localeCompare(b.divisi || '', 'id');
+    if (cmpDiv !== 0) return cmpDiv;
+    return (a.noFaktur || '').localeCompare(b.noFaktur || '', 'id', { numeric: true });
+  });
+
+  return rows;
+}
+

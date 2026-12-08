@@ -1017,21 +1017,29 @@ export function startFirestoreRealtimeSync(
       attachDeltaListener(watermarkIso);
     } catch (error) {
       if (cancelled) return;
+      if (isOfflineNetworkError(error)) {
+        emitStateUpdate({
+          status: 'offline',
+          fromCache: true,
+          errorMessage:
+            'Mode offline aktif. Data tetap dimuat dari cache lokal dan akan tersinkronisasi otomatis saat koneksi kembali.',
+        });
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, SKPPF_FIRESTORE_COLLECTION);
       if (isPermissionDeniedError(error)) {
         emitStateUpdate({
           status: 'permission-denied',
           fromCache: true,
           errorMessage:
-            'Akses Firestore ditolak oleh Security Rules proyek skppf-18448. Silakan masuk dengan akun Google atau periksa aturan akses koleksi skppf_data di Firebase Console.',
+            'Akses Firestore ditolak oleh Security Rules proyek skppf-18448. Pastikan aturan akses koleksi skppf_data pada database (default) di Firebase Console mengizinkan baca & tulis.',
         });
       } else {
         emitStateUpdate({
-          status: isOfflineNetworkError(error) ? 'offline' : 'error',
+          status: 'error',
           fromCache: true,
-          errorMessage: isOfflineNetworkError(error)
-            ? 'Mode offline aktif. Data tetap dimuat dari cache lokal.'
-            : error instanceof Error
+          errorMessage:
+            error instanceof Error
               ? error.message
               : 'Gagal memuat data awal dari Firestore.',
         });

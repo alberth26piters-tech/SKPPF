@@ -62,7 +62,10 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   });
 
   useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
+    const handleOnline = () => {
+      setIsOnline(true);
+      setSyncRestartToken((t) => t + 1);
+    };
     const handleOffline = () => {
       setIsOnline(false);
       setSyncState((prev) => ({

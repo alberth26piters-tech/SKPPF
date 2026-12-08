@@ -5,6 +5,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
 } from 'firebase/firestore';
@@ -100,17 +101,29 @@ const app: FirebaseApp =
   getApps().length > 0 ? getApp() : initializeApp(activeFirebaseConfig);
 
 function initDefaultOfflineFirestore(firebaseApp: FirebaseApp): Firestore {
+  // Always use the (default) database of skppf-18448 (no custom databaseId).
+  // Enable experimentalForceLongPolling so Firestore connects reliably through
+  // iframes, VPNs, and corporate proxies where default WebChannel streaming hangs.
   try {
-    // Configure persistentLocalCache on the (default) database (no custom databaseId)
-    initializeFirestore(firebaseApp, {
+    return initializeFirestore(firebaseApp, {
+      experimentalForceLongPolling: true,
       localCache: persistentLocalCache({
         tabManager: persistentMultipleTabManager(),
       }),
     });
   } catch {
-    // Already initialized or IndexedDB unavailable; fall through to standard getFirestore(app)
+    // IndexedDB persistence may be unavailable in restricted/iframe contexts;
+    // retry with memoryLocalCache while keeping long-polling active.
+    try {
+      return initializeFirestore(firebaseApp, {
+        experimentalForceLongPolling: true,
+        localCache: memoryLocalCache(),
+      });
+    } catch {
+      // Firestore was already initialized for this app instance
+      return getFirestore(firebaseApp);
+    }
   }
-  return getFirestore(firebaseApp);
 }
 
 export const firebaseApp: FirebaseApp = app;
@@ -170,7 +183,10 @@ export function isOfflineNetworkError(error: unknown): boolean {
   const msg = String((error as { message?: unknown }).message ?? '').toLowerCase();
   return (
     code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
     msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('backend didn\'t respond') ||
     msg.includes('network')
   );
 }
