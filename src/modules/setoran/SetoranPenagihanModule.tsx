@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   FileSpreadsheet,
@@ -17,6 +17,10 @@ import {
   PENAGIHAN_BULK_OPTIONS,
 } from '../../components/BulkSetTargetDropdown';
 import { SearchableCombobox } from '../../components/SearchableCombobox';
+import {
+  SelectedBulkMoveTarget,
+  SelectedRowsBulkBar,
+} from '../../components/SelectedRowsBulkBar';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import {
   PageSizeOption,
@@ -53,7 +57,7 @@ export function SetoranPenagihanModule() {
   const [items, setItems] = useState<SetoranPenagihanItem[]>(() =>
     loadSetoranPenagihanFromStorage()
   );
-  const [masterKas] = useState<string[]>(() => loadMasterKas());
+  const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
 
   // Lookup Tgl Faktur untuk menampilkan sub-teks Tgl Faktur pada kolom No Faktur
   const tglFakturLookup = useMemo(() => {
@@ -91,7 +95,9 @@ export function SetoranPenagihanModule() {
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<SetoranPenagihanItem[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [bulkKasValue, setBulkKasValue] = useState('');
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
 
   // Modal Form Add Setoran Tagihan
   const [showAddDrawer, setShowAddDrawer] = useState(false);
@@ -170,6 +176,7 @@ export function SetoranPenagihanModule() {
       if (q) {
         const matches =
           row.noFaktur.toLowerCase().includes(q) ||
+          (row.noTandaTerima || '').toLowerCase().includes(q) ||
           (row.noRekap || '').toLowerCase().includes(q) ||
           row.namaToko.toLowerCase().includes(q) ||
           row.pic.toLowerCase().includes(q) ||
@@ -238,6 +245,63 @@ export function SetoranPenagihanModule() {
     [filteredItems, currentPage, pageSize]
   );
 
+  const pageRowIds = useMemo(() => paginatedItems.map((r) => r.id), [paginatedItems]);
+
+  const selectedOnPageCount = useMemo(
+    () => pageRowIds.filter((id) => selectedRowIds.has(id)).length,
+    [pageRowIds, selectedRowIds]
+  );
+
+  const isAllPageSelected = pageRowIds.length > 0 && selectedOnPageCount === pageRowIds.length;
+  const isSomePageSelected =
+    selectedOnPageCount > 0 && selectedOnPageCount < pageRowIds.length;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = isSomePageSelected;
+    }
+  }, [isSomePageSelected]);
+
+  const { selectedCount, selectedTotalNominal } = useMemo(() => {
+    if (!isEditing || selectedRowIds.size === 0) {
+      return { selectedCount: 0, selectedTotalNominal: 0 };
+    }
+    let count = 0;
+    let total = 0;
+    draftItems.forEach((row) => {
+      if (!selectedRowIds.has(row.id)) return;
+      count += 1;
+      total += getPenagihanTagihanNominal(row);
+    });
+    return { selectedCount: count, selectedTotalNominal: total };
+  }, [isEditing, selectedRowIds, draftItems]);
+
+  const handleToggleSelectRow = (id: string) => {
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllPage = () => {
+    if (pageRowIds.length === 0) return;
+    setSelectedRowIds((prev) => {
+      const next = new Set(prev);
+      if (isAllPageSelected) {
+        pageRowIds.forEach((id) => next.delete(id));
+      } else {
+        pageRowIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const handleClearSelection = () => {
+    setSelectedRowIds(new Set());
+  };
+
   const hasActiveFilter = Boolean(
     searchQuery.trim() || startDate || endDate || selectedPic || selectedDivisi
   );
@@ -258,8 +322,10 @@ export function SetoranPenagihanModule() {
   };
 
   const handleStartEdit = () => {
+    setMasterKas(loadMasterKas());
     setDraftItems(items.map((row) => ({ ...row })));
     setSmartTunaiIds(new Set());
+    setSelectedRowIds(new Set());
     setBulkKasValue('');
     setIsEditing(true);
   };
@@ -267,6 +333,7 @@ export function SetoranPenagihanModule() {
   const handleCancelEdit = () => {
     setDraftItems([]);
     setSmartTunaiIds(new Set());
+    setSelectedRowIds(new Set());
     setBulkKasValue('');
     setIsEditing(false);
   };
@@ -301,6 +368,7 @@ export function SetoranPenagihanModule() {
     saveSetoranPenagihanToStorage(sanitized);
     setDraftItems([]);
     setSmartTunaiIds(new Set());
+    setSelectedRowIds(new Set());
     setBulkKasValue('');
     setIsEditing(false);
     triggerNotice(
@@ -514,9 +582,106 @@ export function SetoranPenagihanModule() {
     triggerNotice(`Kas "${kasValue}" diterapkan ke ${visibleIds.size} faktur yang tampil.`);
   };
 
+  const handleMoveSelectedRows = (target: SelectedBulkMoveTarget) => {
+    if (!isEditing || selectedRowIds.size === 0) return;
+    if (target === 'kredit' || target === 'pending') return;
+
+    const fallbackDate = getTodayISO();
+    const defaultKas = bulkKasValue || masterKas[0] || '';
+    let affectedCount = 0;
+    const nextSmart = new Set(smartTunaiIds);
+
+    const updated = draftItems.map((row) => {
+      if (!selectedRowIds.has(row.id)) return row;
+      affectedCount += 1;
+      const targetTotal = getPenagihanTagihanNominal(row);
+
+      if (target === 'reset') {
+        nextSmart.delete(row.id);
+        return {
+          ...row,
+          retur: 0,
+          tunai: 0,
+          transfer: 0,
+          cek: 0,
+          aje: 0,
+          kas: '',
+          jumlahDisetor: 0,
+          saldoAkhir: targetTotal,
+        };
+      }
+
+      const existingRetur = Math.max(0, Math.round(Number(row.retur) || 0));
+      const moveAmount =
+        target === 'aje' ? targetTotal - existingRetur : Math.max(0, targetTotal - existingRetur);
+
+      if (target === 'tunai') nextSmart.add(row.id);
+      else nextSmart.delete(row.id);
+
+      const nextRow: SetoranPenagihanItem = {
+        ...row,
+        retur: existingRetur,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+        [target]: moveAmount,
+        tglSetor: row.tglSetor?.trim() || fallbackDate,
+        kas: row.kas?.trim() || defaultKas,
+      };
+      const jumlahDisetor = computePelunasanTotal(nextRow);
+      return {
+        ...nextRow,
+        jumlahDisetor,
+        saldoAkhir: targetTotal - jumlahDisetor,
+      };
+    });
+
+    setSmartTunaiIds(nextSmart);
+    setDraftItems(updated);
+
+    const labelMap: Record<string, string> = {
+      tunai: 'Tunai',
+      transfer: 'Transfer (TF)',
+      cek: 'Cek',
+      aje: 'Aje',
+      reset: '0 (Reset)',
+    };
+    triggerNotice(
+      target === 'reset'
+        ? `${affectedCount} faktur penagihan terpilih dikosongkan ke 0. Klik Save untuk menyimpan permanen.`
+        : `${affectedCount} faktur penagihan terpilih dipindahkan ke ${labelMap[target]} (Saldo = 0). Klik Save untuk menyimpan permanen.`
+    );
+  };
+
+  const handleSetKasSelectedRows = (kasValue: string) => {
+    if (!isEditing || selectedRowIds.size === 0) return;
+
+    let affectedCount = 0;
+    setDraftItems((prev) =>
+      prev.map((row) => {
+        if (!selectedRowIds.has(row.id)) return row;
+        affectedCount += 1;
+        return { ...row, kas: kasValue };
+      })
+    );
+
+    triggerNotice(
+      kasValue
+        ? `Kas ${affectedCount} faktur penagihan terpilih diubah menjadi "${kasValue}". Klik Save untuk menyimpan permanen.`
+        : `Kas ${affectedCount} faktur penagihan terpilih dikosongkan (-). Klik Save untuk menyimpan permanen.`
+    );
+  };
+
   const handleDeleteDraftRow = (id: string) => {
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
     setSmartTunaiIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    setSelectedRowIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
       next.delete(id);
@@ -535,7 +700,7 @@ export function SetoranPenagihanModule() {
     triggerNotice(`${newEntries.length} setoran penagihan berhasil disimpan.`);
   };
 
-  const colCount = isEditing ? 15 : 14;
+  const colCount = isEditing ? 16 : 14;
 
   return (
     <div className="flex flex-col flex-1 min-h-full w-full max-w-full min-w-0 overflow-x-hidden">
@@ -616,7 +781,7 @@ export function SetoranPenagihanModule() {
                   setSearchQuery(e.target.value);
                   setCurrentPage(1);
                 }}
-                placeholder="Cari No Faktur, Nama Toko, Kas, Ket..."
+                placeholder="Cari No TT, No Faktur, Nama Toko, Kas, Ket..."
                 aria-label="Search Setoran Penagihan"
                 className="w-full pl-9 pr-8 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 transition-colors"
               />
@@ -805,11 +970,38 @@ export function SetoranPenagihanModule() {
           </div>
         </div>
 
-        {/* 2. Tabel Utama Daftar Setoran Penagihan (14 Kolom Seragam dengan Setoran Pengantaran) */}
+        {/* Bilah Aksi Massal Baris Terpilih (muncul saat Mode Edit & minimal 1 faktur dicentang) */}
+        {isEditing && selectedCount > 0 && (
+          <SelectedRowsBulkBar
+            mode="penagihan"
+            selectedCount={selectedCount}
+            selectedTotalNominal={selectedTotalNominal}
+            masterKas={masterKas}
+            onMoveSelected={handleMoveSelectedRows}
+            onSetKasSelected={handleSetKasSelectedRows}
+            onClearSelection={handleClearSelection}
+          />
+        )}
+
+        {/* 2. Tabel Utama Daftar Setoran Penagihan (Seragam dengan Setoran Pengantaran) */}
         <div className="flex-1 min-h-[380px] w-full max-w-full border border-slate-300 rounded-md overflow-x-auto overflow-y-auto bg-white">
-          <table className="w-full text-xs border-collapse min-w-[1540px]">
+          <table className="w-full text-xs border-collapse min-w-[1580px]">
             <thead className="sticky top-0 z-10 border-b border-slate-300">
               <tr className="font-semibold">
+                {isEditing && (
+                  <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-10">
+                    <input
+                      ref={selectAllCheckboxRef}
+                      type="checkbox"
+                      checked={isAllPageSelected}
+                      disabled={pageRowIds.length === 0}
+                      onChange={handleToggleSelectAllPage}
+                      aria-label="Pilih semua faktur pada halaman ini"
+                      title="Pilih Semua"
+                      className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600 cursor-pointer align-middle"
+                    />
+                  </th>
+                )}
                 <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-24">
                   Divisi
                 </th>
@@ -902,17 +1094,34 @@ export function SetoranPenagihanModule() {
                     '';
                   const hasRekap = Boolean(row.noRekap && row.noRekap !== '-');
 
+                  const isRowChecked = isEditing && selectedRowIds.has(row.id);
+
                   return (
                     <tr
                       key={row.id}
                       className={`${
-                        isEditing
-                          ? 'bg-amber-50/15'
-                          : idx % 2 === 1
-                            ? 'bg-slate-50/50 hover:bg-blue-50/35'
-                            : 'bg-white hover:bg-blue-50/35'
+                        isRowChecked
+                          ? 'bg-blue-50/75 hover:bg-blue-100/60'
+                          : isEditing
+                            ? 'bg-amber-50/15'
+                            : idx % 2 === 1
+                              ? 'bg-slate-50/50 hover:bg-blue-50/35'
+                              : 'bg-white hover:bg-blue-50/35'
                       } transition-colors`}
                     >
+                      {/* 0. Checkbox Tandai (Mode Edit) */}
+                      {isEditing && (
+                        <td className="px-2 py-2 text-center border-r border-slate-200 whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            checked={isRowChecked}
+                            onChange={() => handleToggleSelectRow(row.id)}
+                            aria-label={`Tandai faktur ${row.noFaktur}`}
+                            className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600 cursor-pointer align-middle"
+                          />
+                        </td>
+                      )}
+
                       {/* 1. Divisi */}
                       <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap text-slate-800">
                         {row.divisi}
@@ -954,11 +1163,16 @@ export function SetoranPenagihanModule() {
                         )}
                       </td>
 
-                      {/* 4. No Faktur (+ sub-teks Tgl Faktur / No Rekap) */}
+                      {/* 4. No Faktur (+ sub-teks No TT / Tgl Faktur / No Rekap) */}
                       <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap">
                         <div className="font-mono tabular-nums font-medium text-slate-900">
                           {row.noFaktur}
                         </div>
+                        {row.noTandaTerima && (
+                          <div className="text-[10px] font-mono tabular-nums font-semibold text-blue-700 mt-0.5">
+                            TT: {row.noTandaTerima}
+                          </div>
+                        )}
                         {(resolvedTglFaktur || hasRekap) && (
                           <div className="text-[10px] font-mono tabular-nums text-slate-400 mt-0.5">
                             {resolvedTglFaktur ? `Faktur: ${formatDateDDMMYYYY(resolvedTglFaktur)}` : ''}
@@ -1019,6 +1233,7 @@ export function SetoranPenagihanModule() {
                                   type="number"
                                   min={0}
                                   value={val}
+                                  onWheel={(e) => e.currentTarget.blur()}
                                   onChange={(e) =>
                                     handleDraftFieldChange(
                                       row.id,
@@ -1140,7 +1355,10 @@ export function SetoranPenagihanModule() {
             {/* Baris Total Dinamis di bagian paling bawah tabel */}
             <tfoot className="bg-slate-100 sticky bottom-0 z-10 border-t-2 border-slate-300 font-bold text-slate-900">
               <tr className="text-xs">
-                <td colSpan={5} className="px-3 py-2.5 text-right border-r border-slate-200">
+                <td
+                  colSpan={isEditing ? 6 : 5}
+                  className="px-3 py-2.5 text-right border-r border-slate-200"
+                >
                   {hasActiveFilter
                     ? `Total (Menampilkan ${filteredItems.length} dari ${items.length} faktur)`
                     : `Total (${filteredItems.length} Faktur)`}

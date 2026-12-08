@@ -518,6 +518,7 @@ export function buildDeliveryAvailabilityContext(params: {
             (linkedPenjualan?.divisi || '').trim() ||
             '-',
           namaToko:
+            (linkedTT?.namaToko || '').trim() ||
             (latestTT.dlv.namaToko || '').trim() ||
             (linkedPenjualan?.namaToko || '').trim() ||
             '-',

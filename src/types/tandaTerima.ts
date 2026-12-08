@@ -7,6 +7,8 @@ export interface TandaTerimaItem {
   noRekap: string;
   noFaktur: string;
   namaToko: string;
+  /** Optional original store name from Penjualan for audit trail when Tanda Terima recipient store is changed */
+  namaTokoAsli?: string;
   jumlahFaktur: number;
   jumlahManual: number;
   keterangan: string;

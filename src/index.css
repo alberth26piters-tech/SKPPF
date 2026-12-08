@@ -18,6 +18,18 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Hilangkan panah naik-turun pada seluruh input angka */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
 /* Subtle corporate desktop scrollbars */
 ::-webkit-scrollbar {
   width: 8px;

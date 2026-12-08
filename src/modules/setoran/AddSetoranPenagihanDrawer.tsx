@@ -1,5 +1,9 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, Plus, RotateCcw, Save, Search, Trash2, X, Zap } from 'lucide-react';
+import {
+  SelectedBulkMoveTarget,
+  SelectedRowsBulkBar,
+} from '../../components/SelectedRowsBulkBar';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import { loadMasterKas } from '../../data/masterDataStorage';
 import { getCreditInvoiceCandidates } from '../../data/setoranPenagihanStorage';
@@ -24,6 +28,7 @@ interface StagedPenagihanRow {
   divisi: string;
   noRekap: string;
   noFaktur: string;
+  noTandaTerima?: string;
   tglFaktur?: string;
   namaToko: string;
   kreditAwal: number;
@@ -33,6 +38,7 @@ interface StagedPenagihanRow {
   transfer: number;
   cek: number;
   aje: number;
+  kas: string;
   keterangan: string;
 }
 
@@ -70,14 +76,16 @@ export function AddSetoranPenagihanDrawer({
   const [dropdownOpen, setDropdownOpen] = useState<boolean>(false);
   const [highlightedIdx, setHighlightedIdx] = useState<number>(0);
 
-  // Staged collection rows
+  // Staged collection rows & bulk checkbox selection
   const [stagedRows, setStagedRows] = useState<StagedPenagihanRow[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+  const [selectedTempIds, setSelectedTempIds] = useState<Set<string>>(() => new Set());
   const [feedback, setFeedback] = useState<InlineFeedback | null>(null);
   const [formError, setFormError] = useState<string>('');
 
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -94,6 +102,7 @@ export function AddSetoranPenagihanDrawer({
     setHighlightedIdx(0);
     setStagedRows([]);
     setSmartTunaiIds(new Set());
+    setSelectedTempIds(new Set());
     setFeedback(null);
     setFormError('');
   }, [open, existingItems]);
@@ -142,6 +151,7 @@ export function AddSetoranPenagihanDrawer({
         return (
           formatted.includes(q) ||
           c.noFaktur.toLowerCase().includes(q) ||
+          (c.noTandaTerima || '').toLowerCase().includes(q) ||
           c.namaToko.toLowerCase().includes(q) ||
           c.divisi.toLowerCase().includes(q) ||
           c.noRekap.toLowerCase().includes(q)
@@ -158,6 +168,65 @@ export function AddSetoranPenagihanDrawer({
     () => new Set(stagedRows.map((r) => r.deliveryId)),
     [stagedRows]
   );
+
+  // Selection summary & header checkbox indeterminate state
+  const allTempIds = useMemo(() => stagedRows.map((r) => r.tempId), [stagedRows]);
+
+  const { selectedCount, selectedTotalNominal } = useMemo(() => {
+    if (selectedTempIds.size === 0) {
+      return { selectedCount: 0, selectedTotalNominal: 0 };
+    }
+    let count = 0;
+    let total = 0;
+    stagedRows.forEach((row) => {
+      if (!selectedTempIds.has(row.tempId)) return;
+      count += 1;
+      total += row.sisaKredit;
+    });
+    return { selectedCount: count, selectedTotalNominal: total };
+  }, [stagedRows, selectedTempIds]);
+
+  const isAllSelected = allTempIds.length > 0 && selectedCount === allTempIds.length;
+  const isSomeSelected = selectedCount > 0 && selectedCount < allTempIds.length;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = isSomeSelected;
+    }
+  }, [isSomeSelected]);
+
+  const handleToggleSelectRow = (tempId: string) => {
+    setSelectedTempIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tempId)) next.delete(tempId);
+      else next.add(tempId);
+      return next;
+    });
+  };
+
+  const handleToggleSelectAll = () => {
+    if (allTempIds.length === 0) return;
+    if (isAllSelected) {
+      setSelectedTempIds(new Set());
+    } else {
+      setSelectedTempIds(new Set(allTempIds));
+    }
+  };
+
+  const handleClearSelection = () => {
+    setSelectedTempIds(new Set());
+  };
+
+  const handleHeaderKasChange = (nextKas: string) => {
+    const prevKas = kas;
+    setKas(nextKas);
+    setStagedRows((prev) =>
+      prev.map((row) =>
+        !row.kas.trim() || row.kas === prevKas ? { ...row, kas: nextKas } : row
+      )
+    );
+    if (formError) setFormError('');
+  };
 
   const commitCandidate = (candidate: CreditInvoiceCandidate) => {
     if (stagedDeliveryIds.has(candidate.deliveryId)) {
@@ -178,6 +247,7 @@ export function AddSetoranPenagihanDrawer({
       divisi: candidate.divisi,
       noRekap: candidate.noRekap,
       noFaktur: candidate.noFaktur,
+      noTandaTerima: candidate.noTandaTerima,
       tglFaktur: candidate.tglFaktur || '',
       namaToko: candidate.namaToko,
       kreditAwal: candidate.nominalKredit,
@@ -187,13 +257,14 @@ export function AddSetoranPenagihanDrawer({
       transfer: 0,
       cek: 0,
       aje: 0,
+      kas: kas.trim(),
       keterangan: defaultKeterangan.trim(),
     };
 
     setStagedRows((prev) => [...prev, newRow]);
     setFeedback({
       tone: 'success',
-      message: `Faktur kredit ${candidate.noFaktur} (${candidate.namaToko}) ditambahkan. Double-click Tunai/Transfer untuk pelunasan penuh.`,
+      message: `Faktur kredit ${candidate.noFaktur} (${candidate.namaToko}) ditambahkan. Double-click Tunai/Transfer atau centang baris untuk pindah massal.`,
     });
     setSearchText('');
     setSelectedCandidate(null);
@@ -334,6 +405,7 @@ export function AddSetoranPenagihanDrawer({
 
   // Double-click shortcut on Tunai or Transfer to fill remaining Saldo automatically
   const handleAutoFillSaldo = (tempId: string, field: 'tunai' | 'transfer') => {
+    const defaultKas = kas.trim() || masterKas[0] || '';
     if (field === 'tunai') {
       setSmartTunaiIds((prev) => {
         const next = new Set(prev);
@@ -346,7 +418,11 @@ export function AddSetoranPenagihanDrawer({
         if (row.tempId !== tempId) return row;
         const saldo = row.sisaKredit - computePelunasanTotal(row);
         const nextVal = Math.max(0, row[field] + saldo);
-        return { ...row, [field]: nextVal };
+        return {
+          ...row,
+          [field]: nextVal,
+          kas: row.kas.trim() || defaultKas,
+        };
       })
     );
     if (formError) setFormError('');
@@ -354,6 +430,8 @@ export function AddSetoranPenagihanDrawer({
 
   const handleBulkSetAllTunai = () => {
     if (stagedRows.length === 0) return;
+    const defaultKas = kas.trim() || masterKas[0] || '';
+    if (!tglSetor) setTglSetor(getTodayISO());
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
 
@@ -365,6 +443,7 @@ export function AddSetoranPenagihanDrawer({
         return {
           ...row,
           tunai: Math.max(0, (Number(row.tunai) || 0) + currentSaldo),
+          kas: row.kas.trim() || defaultKas,
         };
       }
       if ((Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
@@ -405,6 +484,102 @@ export function AddSetoranPenagihanDrawer({
     });
   };
 
+  const handleMoveSelectedRows = (target: SelectedBulkMoveTarget) => {
+    if (selectedTempIds.size === 0) return;
+    if (target === 'kredit' || target === 'pending') return;
+
+    const defaultKas = kas.trim() || masterKas[0] || '';
+    if (target !== 'reset' && !tglSetor) {
+      setTglSetor(getTodayISO());
+    }
+
+    let affectedCount = 0;
+    const nextSmart = new Set(smartTunaiIds);
+
+    const updated = stagedRows.map((row) => {
+      if (!selectedTempIds.has(row.tempId)) return row;
+      affectedCount += 1;
+
+      if (target === 'reset') {
+        nextSmart.delete(row.tempId);
+        return {
+          ...row,
+          retur: 0,
+          tunai: 0,
+          transfer: 0,
+          cek: 0,
+          aje: 0,
+        };
+      }
+
+      const existingRetur = Math.max(0, Math.round(Number(row.retur) || 0));
+      const moveAmount =
+        target === 'aje'
+          ? row.sisaKredit - existingRetur
+          : Math.max(0, row.sisaKredit - existingRetur);
+
+      if (target === 'tunai') nextSmart.add(row.tempId);
+      else nextSmart.delete(row.tempId);
+
+      return {
+        ...row,
+        retur: existingRetur,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+        [target]: moveAmount,
+        kas: row.kas.trim() || defaultKas,
+      };
+    });
+
+    setSmartTunaiIds(nextSmart);
+    setStagedRows(updated);
+    if (formError) setFormError('');
+
+    const labelMap: Record<string, string> = {
+      tunai: 'Tunai',
+      transfer: 'Transfer (TF)',
+      cek: 'Cek',
+      aje: 'Aje',
+      reset: '0 (Reset)',
+    };
+
+    setFeedback({
+      tone: target === 'reset' ? 'warning' : 'success',
+      message:
+        target === 'reset'
+          ? `${affectedCount} faktur terpilih dikosongkan ke 0.`
+          : `${affectedCount} faktur terpilih dipindahkan penuh ke ${labelMap[target]} (Saldo = 0).`,
+    });
+  };
+
+  const handleSetKasSelectedRows = (kasValue: string) => {
+    if (selectedTempIds.size === 0) return;
+    let affectedCount = 0;
+    setStagedRows((prev) =>
+      prev.map((row) => {
+        if (!selectedTempIds.has(row.tempId)) return row;
+        affectedCount += 1;
+        return { ...row, kas: kasValue };
+      })
+    );
+    if (formError) setFormError('');
+    setFeedback({
+      tone: 'success',
+      message: kasValue
+        ? `Kas ${affectedCount} faktur terpilih diubah menjadi "${kasValue}".`
+        : `Kas ${affectedCount} faktur terpilih dikosongkan (-).`,
+    });
+  };
+
+  const handleRowKasChange = (tempId: string, kasValue: string) => {
+    setStagedRows((prev) =>
+      prev.map((row) => (row.tempId === tempId ? { ...row, kas: kasValue } : row))
+    );
+    if (formError) setFormError('');
+  };
+
   const handleKeteranganChange = (tempId: string, value: string) => {
     setStagedRows((prev) =>
       prev.map((row) => (row.tempId === tempId ? { ...row, keterangan: value } : row))
@@ -414,6 +589,12 @@ export function AddSetoranPenagihanDrawer({
   const handleRemoveRow = (tempId: string) => {
     setStagedRows((prev) => prev.filter((row) => row.tempId !== tempId));
     setSmartTunaiIds((prev) => {
+      if (!prev.has(tempId)) return prev;
+      const next = new Set(prev);
+      next.delete(tempId);
+      return next;
+    });
+    setSelectedTempIds((prev) => {
       if (!prev.has(tempId)) return prev;
       const next = new Set(prev);
       next.delete(tempId);
@@ -457,10 +638,6 @@ export function AddSetoranPenagihanDrawer({
       setFormError('PIC (nama kolektor / sales penagih) wajib diisi.');
       return;
     }
-    if (!kas.trim()) {
-      setFormError('Tujuan Kas wajib dipilih.');
-      return;
-    }
     if (stagedRows.length === 0) {
       setFormError('Tambahkan minimal satu faktur kredit ke daftar setoran sementara.');
       return;
@@ -491,9 +668,10 @@ export function AddSetoranPenagihanDrawer({
         tglSetor,
         tglFaktur: row.tglFaktur || '',
         pic: pic.trim(),
-        kas: kas.trim(),
+        kas: row.kas.trim(),
         noRekap: row.noRekap,
         noFaktur: row.noFaktur,
+        noTandaTerima: row.noTandaTerima,
         namaToko: row.namaToko,
         kreditAwal: row.kreditAwal,
         sisaSebelumSetor: row.sisaKredit,
@@ -560,7 +738,7 @@ export function AddSetoranPenagihanDrawer({
               </div>
             )}
 
-            {/* Input Header Setoran (Tgl Setor, PIC, Kas, Keterangan/BKM) — Grid Ringkas */}
+            {/* Input Header Setoran (Tgl Setor, PIC, Kas Default, Keterangan/BKM) — Grid Ringkas */}
             <div className="border border-slate-200 rounded-md p-4 bg-slate-50/40">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-3">
                 {/* 1. Tgl Setor */}
@@ -602,21 +780,18 @@ export function AddSetoranPenagihanDrawer({
                   />
                 </div>
 
-                {/* 3. Kas (dari Master Data Setup skppf_master_kas) */}
+                {/* 3. Kas Default (dari Master Data Setup skppf_master_kas) */}
                 <div>
                   <label
                     htmlFor="pg-kas"
                     className="block text-xs font-semibold text-slate-800 mb-1"
                   >
-                    Kas <span className="text-red-600">*</span>
+                    Kas Default
                   </label>
                   <select
                     id="pg-kas"
                     value={kas}
-                    onChange={(e) => {
-                      setKas(e.target.value);
-                      if (formError) setFormError('');
-                    }}
+                    onChange={(e) => handleHeaderKasChange(e.target.value)}
                     className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                   >
                     <option value="">-- Pilih Kas --</option>
@@ -672,7 +847,7 @@ export function AddSetoranPenagihanDrawer({
                       }}
                       onKeyDown={handleSearchKeyDown}
                       autoComplete="off"
-                      placeholder="Cari No Faktur kredit, Nama Toko, atau Divisi..."
+                      placeholder="Cari No TT / No Faktur kredit, Nama Toko, atau Divisi..."
                       className="w-full pl-9 pr-8 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 transition-colors"
                     />
                     {searchText && (
@@ -704,7 +879,7 @@ export function AddSetoranPenagihanDrawer({
 
                 {/* Autocomplete Dropdown: ONLY Sisa Kredit > 0 */}
                 {dropdownOpen && (
-                  <div className="absolute z-30 mt-1 w-full bg-white border border-slate-300 rounded-md shadow-xl max-h-64 overflow-y-auto divide-y divide-slate-100">
+                  <div className="absolute z-40 mt-1 w-full bg-white border border-slate-300 rounded-md shadow-xl max-h-64 overflow-y-auto divide-y divide-slate-100">
                     {unpaidCreditInvoices.length === 0 ? (
                       <div className="px-3.5 py-4 text-xs text-slate-500 text-center">
                         Tidak ada faktur Kredit yang belum lunas pada Setoran Pengantaran.
@@ -734,6 +909,11 @@ export function AddSetoranPenagihanDrawer({
                                 {label}
                               </div>
                               <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                                {candidate.noTandaTerima && (
+                                  <span className="font-mono font-semibold text-blue-700">
+                                    TT: {candidate.noTandaTerima} ·{' '}
+                                  </span>
+                                )}
                                 Rekap: {candidate.noRekap} · Kredit Awal: Rp {formatNominal(candidate.nominalKredit)}
                                 {candidate.totalDilunasi > 0 && (
                                   <span>
@@ -783,7 +963,7 @@ export function AddSetoranPenagihanDrawer({
                     Rincian Setoran Tagihan ({stagedRows.length} Faktur)
                   </span>
                   <span className="text-slate-500 hidden sm:inline">
-                    · Double-click Tunai/Transfer untuk isi sisa Saldo otomatis.
+                    · Centang baris untuk pindah massal / set kas, atau double-click Tunai/Transfer.
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -810,10 +990,35 @@ export function AddSetoranPenagihanDrawer({
                 </div>
               </div>
 
+              {/* Bilah Aksi Massal Baris Terpilih (muncul saat minimal 1 faktur dicentang) */}
+              {selectedCount > 0 && (
+                <SelectedRowsBulkBar
+                  mode="penagihan"
+                  selectedCount={selectedCount}
+                  selectedTotalNominal={selectedTotalNominal}
+                  masterKas={masterKas}
+                  onMoveSelected={handleMoveSelectedRows}
+                  onSetKasSelected={handleSetKasSelectedRows}
+                  onClearSelection={handleClearSelection}
+                />
+              )}
+
               <div className="border border-slate-300 rounded-md overflow-auto max-h-[48vh] bg-white">
-                <table className="w-full text-xs border-collapse min-w-[1040px]">
+                <table className="w-full text-xs border-collapse min-w-[1180px]">
                   <thead className="sticky top-0 z-10 border-b border-slate-300">
                     <tr className="font-semibold">
+                      <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-10">
+                        <input
+                          ref={selectAllCheckboxRef}
+                          type="checkbox"
+                          checked={isAllSelected}
+                          disabled={allTempIds.length === 0}
+                          onChange={handleToggleSelectAll}
+                          aria-label="Pilih semua faktur di daftar setoran"
+                          title="Pilih Semua"
+                          className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600 cursor-pointer align-middle"
+                        />
+                      </th>
                       <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap">
                         Faktur &amp; Toko
                       </th>
@@ -831,6 +1036,9 @@ export function AddSetoranPenagihanDrawer({
                       <th className="px-2.5 py-2.5 text-right bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
                         Saldo
                       </th>
+                      <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-32">
+                        Kas
+                      </th>
                       <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-40">
                         Keterangan / BKM
                       </th>
@@ -843,7 +1051,7 @@ export function AddSetoranPenagihanDrawer({
                   <tbody className="divide-y divide-slate-200">
                     {stagedRows.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="px-4 py-10 text-center text-slate-500">
+                        <td colSpan={12} className="px-4 py-10 text-center text-slate-500">
                           <p className="font-medium text-slate-700 mb-0.5">
                             Belum ada faktur kredit yang ditambahkan
                           </p>
@@ -856,14 +1064,33 @@ export function AddSetoranPenagihanDrawer({
                       stagedRows.map((row) => {
                         const disetor = computePelunasanTotal(row);
                         const saldo = row.sisaKredit - disetor;
+                        const isChecked = selectedTempIds.has(row.tempId);
 
                         return (
-                          <tr key={row.tempId} className="bg-white">
+                          <tr
+                            key={row.tempId}
+                            className={`${
+                              isChecked
+                                ? 'bg-blue-50/75 hover:bg-blue-100/60'
+                                : 'bg-white hover:bg-slate-50/60'
+                            } transition-colors`}
+                          >
+                            <td className="px-2 py-2 text-center border-r border-slate-200 whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => handleToggleSelectRow(row.tempId)}
+                                aria-label={`Tandai faktur ${row.noFaktur}`}
+                                className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600 cursor-pointer align-middle"
+                              />
+                            </td>
+
                             <td className="px-2.5 py-2 border-r border-slate-200">
                               <div className="font-mono font-semibold text-slate-900 whitespace-nowrap">
                                 {row.noFaktur}
                               </div>
                               <div className="text-[11px] text-slate-500 truncate max-w-[180px]">
+                                {row.noTandaTerima ? `TT: ${row.noTandaTerima} · ` : ''}
                                 {row.divisi} · {row.namaToko}
                               </div>
                             </td>
@@ -911,6 +1138,7 @@ export function AddSetoranPenagihanDrawer({
                                       type="number"
                                       min={0}
                                       value={row[col.key]}
+                                      onWheel={(e) => e.currentTarget.blur()}
                                       onChange={(e) =>
                                         handleSettlementChange(row.tempId, col.key, e.target.value)
                                       }
@@ -946,6 +1174,25 @@ export function AddSetoranPenagihanDrawer({
                             </td>
 
                             <td className="px-1.5 py-1.5 border-r border-slate-200">
+                              <select
+                                value={row.kas}
+                                onChange={(e) => handleRowKasChange(row.tempId, e.target.value)}
+                                aria-label={`Kas untuk ${row.noFaktur}`}
+                                className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                              >
+                                <option value="">-- Kas --</option>
+                                {row.kas && !masterKas.includes(row.kas) && (
+                                  <option value={row.kas}>{row.kas}</option>
+                                )}
+                                {masterKas.map((kasOpt) => (
+                                  <option key={kasOpt} value={kasOpt}>
+                                    {kasOpt}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+
+                            <td className="px-1.5 py-1.5 border-r border-slate-200">
                               <input
                                 type="text"
                                 value={row.keterangan}
@@ -977,7 +1224,7 @@ export function AddSetoranPenagihanDrawer({
 
                   <tfoot className="sticky bottom-0 z-10 bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900">
                     <tr>
-                      <td className="px-2.5 py-2.5 text-right border-r border-slate-200">
+                      <td colSpan={2} className="px-2.5 py-2.5 text-right border-r border-slate-200">
                         Total ({stagedRows.length})
                       </td>
                       <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums">
@@ -1010,6 +1257,7 @@ export function AddSetoranPenagihanDrawer({
                         {formatNominal(totals.saldo)}
                       </td>
                       <td className="border-r border-slate-200" />
+                      <td className="border-r border-slate-200" />
                       <td />
                     </tr>
                   </tfoot>
@@ -1027,7 +1275,7 @@ export function AddSetoranPenagihanDrawer({
               </span>
               {kas && (
                 <span className="text-slate-500">
-                  {' '}· Kas Tujuan: <strong className="text-slate-800">{kas}</strong>
+                  {' '}· Kas Default: <strong className="text-slate-800">{kas}</strong>
                 </span>
               )}
             </div>

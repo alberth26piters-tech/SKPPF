@@ -4,10 +4,13 @@ import {
   SETORAN_PENAGIHAN_STORAGE_KEY,
   SetoranPenagihanItem,
 } from '../types/setoranPenagihan';
+import { DeliveryItem } from '../types/delivery';
+import { TandaTerimaItem } from '../types/tandaTerima';
 import { loadDeliveryFromStorage } from './deliveryStorage';
 import { loadOpeningKreditItems } from './openingBalanceStorage';
 import { loadPenjualanFromStorage } from './penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from './setoranPengantaranStorage';
+import { loadTandaTerimaFromStorage } from './tandaTerimaStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 export function loadSetoranPenagihanFromStorage(): SetoranPenagihanItem[] {
@@ -33,6 +36,7 @@ export function saveSetoranPenagihanToStorage(items: SetoranPenagihanItem[]): vo
 /**
  * Compute real-time remaining credit (Sisa Kredit) for invoices where Kredit > 0
  * in skppf_setoran_pengantaran plus opening-balance credits in skppf_list_kredit_awal.
+ * Also resolves Tanda Terima recipient store name (Nama Toko tujuan) & No Tanda Terima.
  */
 export function getCreditInvoiceCandidates(
   existingPenagihan?: SetoranPenagihanItem[]
@@ -42,7 +46,9 @@ export function getCreditInvoiceCandidates(
   const penagihanList = existingPenagihan ?? loadSetoranPenagihanFromStorage();
   const deliveryList = loadDeliveryFromStorage();
   const penjualanList = loadPenjualanFromStorage();
+  const tandaTerimaList = loadTandaTerimaFromStorage();
 
+  const deliveryById = new Map<string, DeliveryItem>();
   const tglFakturByFaktur = new Map<string, string>();
   penjualanList.forEach((p) => {
     const key = p.noFaktur?.trim().toLowerCase();
@@ -51,11 +57,48 @@ export function getCreditInvoiceCandidates(
     }
   });
   deliveryList.forEach((d) => {
+    deliveryById.set(d.id, d);
     const key = d.noFaktur?.trim().toLowerCase();
     if (key && d.tglFaktur?.trim() && !tglFakturByFaktur.has(key)) {
       tglFakturByFaktur.set(key, d.tglFaktur.trim());
     }
   });
+
+  // Lookup Tanda Terima by id, (noTT + noFaktur), and latest per noFaktur
+  const ttById = new Map<string, TandaTerimaItem>();
+  const ttByNoAndFaktur = new Map<string, TandaTerimaItem>();
+  const latestTTByFaktur = new Map<string, TandaTerimaItem>();
+
+  tandaTerimaList.forEach((tt) => {
+    ttById.set(tt.id, tt);
+    const normTT = (tt.noTandaTerima || '').trim().toLowerCase();
+    const normFaktur = (tt.noFaktur || '').trim().toLowerCase();
+    if (normTT && normFaktur) {
+      ttByNoAndFaktur.set(`${normTT}::${normFaktur}`, tt);
+    }
+    if (normFaktur) {
+      const prev = latestTTByFaktur.get(normFaktur);
+      if (!prev || (tt.tglTandaTerima || '') >= (prev.tglTandaTerima || '')) {
+        latestTTByFaktur.set(normFaktur, tt);
+      }
+    }
+  });
+
+  const resolveLinkedTT = (
+    dlv: DeliveryItem | undefined,
+    normFaktur: string
+  ): TandaTerimaItem | undefined => {
+    if (dlv?.tandaTerimaId) {
+      const byId = ttById.get(dlv.tandaTerimaId);
+      if (byId) return byId;
+    }
+    const dlvNoTT = (dlv?.noTandaTerima || '').trim().toLowerCase();
+    if (dlvNoTT && normFaktur) {
+      const byPair = ttByNoAndFaktur.get(`${dlvNoTT}::${normFaktur}`);
+      if (byPair) return byPair;
+    }
+    return normFaktur ? latestTTByFaktur.get(normFaktur) : undefined;
+  };
 
   // Aggregate total pelunasan already saved per deliveryId and fallback noFaktur
   const paidByDeliveryId = new Map<string, number>();
@@ -82,6 +125,17 @@ export function getCreditInvoiceCandidates(
       const normFaktur = sp.noFaktur.trim().toLowerCase();
       if (normFaktur) seenFakturs.add(normFaktur);
 
+      const dlv = sp.deliveryId ? deliveryById.get(sp.deliveryId) : undefined;
+      const linkedTT = resolveLinkedTT(dlv, normFaktur);
+      const resolvedNamaToko =
+        (linkedTT?.namaToko || '').trim() ||
+        (dlv?.namaToko || '').trim() ||
+        sp.namaToko;
+      const resolvedNoTT =
+        (dlv?.noTandaTerima || '').trim() ||
+        (linkedTT?.noTandaTerima || '').trim() ||
+        undefined;
+
       const totalDilunasi =
         paidByDeliveryId.get(sp.deliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
       const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
@@ -91,8 +145,9 @@ export function getCreditInvoiceCandidates(
         divisi: sp.divisi,
         noRekap: sp.noRekap,
         noFaktur: sp.noFaktur,
+        noTandaTerima: resolvedNoTT,
         tglFaktur: tglFakturByFaktur.get(normFaktur) || '',
-        namaToko: sp.namaToko,
+        namaToko: resolvedNamaToko,
         tglKredit: sp.tglSetor,
         picPengantaran: sp.pic,
         nominalKredit,
@@ -109,6 +164,10 @@ export function getCreditInvoiceCandidates(
     if (!normFaktur || seenFakturs.has(normFaktur)) return;
     seenFakturs.add(normFaktur);
 
+    const linkedTT = latestTTByFaktur.get(normFaktur);
+    const resolvedNamaToko = (linkedTT?.namaToko || '').trim() || rec.namaToko;
+    const resolvedNoTT = (linkedTT?.noTandaTerima || '').trim() || undefined;
+
     const syntheticDeliveryId = `lka_${rec.id}`;
     const totalDilunasi =
       paidByDeliveryId.get(syntheticDeliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
@@ -119,8 +178,9 @@ export function getCreditInvoiceCandidates(
       divisi: rec.divisi || '-',
       noRekap: rec.noRekap || '-',
       noFaktur: rec.noFaktur,
+      noTandaTerima: resolvedNoTT,
       tglFaktur: tglFakturByFaktur.get(normFaktur) || rec.tglKredit || '',
-      namaToko: rec.namaToko,
+      namaToko: resolvedNamaToko,
       tglKredit: rec.tglKredit || rec.tglSetor,
       picPengantaran: rec.pic || 'Saldo Awal',
       nominalKredit,

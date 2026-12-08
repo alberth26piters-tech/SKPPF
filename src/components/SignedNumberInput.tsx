@@ -83,6 +83,7 @@ export function SignedNumberInput({
       onChange={handleChange}
       onFocus={handleFocus}
       onBlur={handleBlur}
+      onWheel={(e) => e.currentTarget.blur()}
       aria-label={ariaLabel}
       className={className}
     />

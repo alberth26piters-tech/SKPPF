@@ -26,6 +26,8 @@ export interface SetoranPenagihanItem {
   saldoAkhir: number;
   /** Additional notes / BKM number */
   keterangan?: string;
+  /** Optional Tanda Terima number if credit originated from a Tanda Terima */
+  noTandaTerima?: string;
 }
 
 export interface CreditInvoiceCandidate {
@@ -33,6 +35,7 @@ export interface CreditInvoiceCandidate {
   divisi: string;
   noRekap: string;
   noFaktur: string;
+  noTandaTerima?: string;
   tglFaktur?: string;
   namaToko: string;
   tglKredit: string;

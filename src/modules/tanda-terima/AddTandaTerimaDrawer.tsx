@@ -1,8 +1,12 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, Check, Plus, RefreshCw, RotateCcw, Save, Trash2, X } from 'lucide-react';
+import { FreeTextAutocompleteInput } from '../../components/FreeTextAutocompleteInput';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
-import { generateNextNoTandaTerima } from '../../data/tandaTerimaStorage';
+import {
+  generateNextNoTandaTerima,
+  loadAllKnownStoreNames,
+} from '../../data/tandaTerimaStorage';
 import { PenjualanItem } from '../../types/penjualan';
 import { TandaTerimaItem } from '../../types/tandaTerima';
 import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
@@ -20,6 +24,7 @@ type InputSourceTab = 'penjualan' | 'manual';
 
 interface RowDraft {
   checked: boolean;
+  namaToko: string;
   jumlahManual: number;
   keterangan: string;
 }
@@ -46,13 +51,16 @@ export function AddTandaTerimaDrawer({
   const [activeTab, setActiveTab] = useState<InputSourceTab>('penjualan');
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
   const [masterDivisi, setMasterDivisi] = useState<string[]>([]);
+  const [knownStoreNames, setKnownStoreNames] = useState<string[]>([]);
 
   // --- Tab 1: Dari Data Penjualan ---
   const [tglTandaTerima, setTglTandaTerima] = useState<string>(getTodayISO());
   const [noTandaTerima, setNoTandaTerima] = useState<string>('');
   const [selectedNoRekap, setSelectedNoRekap] = useState<string>('');
   const [selectedTokoFilter, setSelectedTokoFilter] = useState<string>('');
+  const [headerNamaToko, setHeaderNamaToko] = useState<string>('');
   const [rowDrafts, setRowDrafts] = useState<Record<string, RowDraft>>({});
+  const [applyFeedback, setApplyFeedback] = useState<string>('');
 
   // --- Tab 2: Input Manual (Tanpa Data Penjualan) ---
   const [manualForm, setManualForm] = useState<ManualFormDraft>({
@@ -71,7 +79,7 @@ export function AddTandaTerimaDrawer({
 
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // Reload latest skppf_penjualan + masterDivisi and reset form whenever drawer opens
+  // Reload latest skppf_penjualan + masterDivisi + store catalog whenever drawer opens
   useEffect(() => {
     if (!open) return;
     const today = getTodayISO();
@@ -81,11 +89,14 @@ export function AddTandaTerimaDrawer({
     setActiveTab('penjualan');
     setPenjualanList(loadPenjualanFromStorage());
     setMasterDivisi(divisiList);
+    setKnownStoreNames(loadAllKnownStoreNames());
     setTglTandaTerima(today);
     setNoTandaTerima(autoNoTT);
     setSelectedNoRekap('');
     setSelectedTokoFilter('');
+    setHeaderNamaToko('');
     setRowDrafts({});
+    setApplyFeedback('');
 
     setManualForm({
       divisi: divisiList[0] ?? '',
@@ -181,7 +192,7 @@ export function AddTandaTerimaDrawer({
     return rekapInvoices;
   }, [selectedNoRekap, rekapInvoices, storesInRekap.length, selectedTokoFilter]);
 
-  // Initialize RowDraft (jumlahManual defaults to Sisa Nominal of each pulled invoice)
+  // Initialize RowDraft (namaToko defaults to inv.namaToko, jumlahManual defaults to Sisa Nominal)
   useEffect(() => {
     setRowDrafts((prev) => {
       let changed = false;
@@ -190,6 +201,7 @@ export function AddTandaTerimaDrawer({
         if (!next[inv.id]) {
           next[inv.id] = {
             checked: false,
+            namaToko: inv.namaToko.trim(),
             jumlahManual: getSisaNominal(inv),
             keterangan: '',
           };
@@ -204,7 +216,58 @@ export function AddTandaTerimaDrawer({
     setSelectedNoRekap(nextRekap);
     setSelectedTokoFilter('');
     setRowDrafts({});
+    setApplyFeedback('');
     setErrorMsg('');
+
+    if (!nextRekap) {
+      setHeaderNamaToko('');
+      return;
+    }
+
+    const matching = availableInvoices.filter(
+      (inv) => (inv.noRekap?.trim() || '-') === nextRekap
+    );
+    const uniqueStores = Array.from(
+      new Set(matching.map((inv) => inv.namaToko.trim()).filter(Boolean))
+    );
+    setHeaderNamaToko(uniqueStores[0] ?? '');
+  };
+
+  const handleApplyHeaderStoreToAllRows = () => {
+    const targetStore = headerNamaToko.trim();
+    if (!targetStore || matchingInvoices.length === 0) return;
+
+    setRowDrafts((prev) => {
+      const next = { ...prev };
+      matchingInvoices.forEach((inv) => {
+        next[inv.id] = {
+          ...(next[inv.id] ?? {
+            checked: false,
+            namaToko: inv.namaToko.trim(),
+            jumlahManual: getSisaNominal(inv),
+            keterangan: '',
+          }),
+          namaToko: targetStore,
+        };
+      });
+      return next;
+    });
+
+    setApplyFeedback(
+      `Nama toko "${targetStore}" diterapkan ke ${matchingInvoices.length} faktur di bawah.`
+    );
+    if (errorMsg) setErrorMsg('');
+  };
+
+  const handleApplyManualStoreToStaged = () => {
+    const targetStore = manualForm.namaToko.trim();
+    if (!targetStore || stagedManualItems.length === 0) return;
+    setStagedManualItems((prev) =>
+      prev.map((row) => ({ ...row, namaToko: targetStore }))
+    );
+    setApplyFeedback(
+      `Nama toko "${targetStore}" diterapkan ke ${stagedManualItems.length} faktur manual di bawah.`
+    );
   };
 
   const handleRegenerateNoTT = () => {
@@ -222,6 +285,7 @@ export function AddTandaTerimaDrawer({
   const getDraft = (inv: PenjualanItem): RowDraft =>
     rowDrafts[inv.id] ?? {
       checked: false,
+      namaToko: inv.namaToko.trim(),
       jumlahManual: getSisaNominal(inv),
       keterangan: '',
     };
@@ -232,6 +296,7 @@ export function AddTandaTerimaDrawer({
       [inv.id]: {
         ...(prev[inv.id] ?? {
           checked: false,
+          namaToko: inv.namaToko.trim(),
           jumlahManual: getSisaNominal(inv),
           keterangan: '',
         }),
@@ -256,6 +321,7 @@ export function AddTandaTerimaDrawer({
         next[inv.id] = {
           ...(next[inv.id] ?? {
             checked: false,
+            namaToko: inv.namaToko.trim(),
             jumlahManual: getSisaNominal(inv),
             keterangan: '',
           }),
@@ -323,6 +389,7 @@ export function AddTandaTerimaDrawer({
         noRekap,
         noFaktur,
         namaToko,
+        namaTokoAsli: matchedPenjualan?.namaToko?.trim() || undefined,
         area: area || matchedPenjualan?.area || '-',
         jumlahFaktur: matchedPenjualan ? Number(matchedPenjualan.jumlah) || jumlahManual : jumlahManual,
         jumlahManual,
@@ -355,6 +422,12 @@ export function AddTandaTerimaDrawer({
     setErrorMsg('');
   };
 
+  const handleUpdateStagedManualStore = (id: string, nextStore: string) => {
+    setStagedManualItems((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, namaToko: nextStore } : row))
+    );
+  };
+
   const handleRemoveStagedManual = (id: string) => {
     setStagedManualItems((prev) => prev.filter((row) => row.id !== id));
   };
@@ -368,7 +441,10 @@ export function AddTandaTerimaDrawer({
     e.preventDefault();
 
     if (activeTab === 'manual') {
-      const itemsToSave: TandaTerimaItem[] = [...stagedManualItems];
+      const itemsToSave: TandaTerimaItem[] = stagedManualItems.map((row) => ({
+        ...row,
+        namaToko: row.namaToko.trim() || '-',
+      }));
 
       // If user filled the form directly without clicking "+ Tambah ke Daftar", include it automatically
       if (hasCurrentManualInput || itemsToSave.length === 0) {
@@ -378,6 +454,12 @@ export function AddTandaTerimaDrawer({
           return;
         }
         itemsToSave.push(item);
+      }
+
+      const emptyStoreRow = itemsToSave.find((row) => !row.namaToko || row.namaToko === '-');
+      if (emptyStoreRow) {
+        setErrorMsg(`Nama Toko untuk faktur ${emptyStoreRow.noFaktur} wajib diisi.`);
+        return;
       }
 
       onSave(itemsToSave);
@@ -408,12 +490,17 @@ export function AddTandaTerimaDrawer({
       return;
     }
 
-    // Validate cumulative Jumlah Manual per invoice never exceeds Jumlah Faktur asli
+    // Validate each checked invoice
     for (const inv of checkedInvoices) {
       const d = getDraft(inv);
       const manualAmount = Math.max(0, Math.round(Number(d.jumlahManual) || 0));
       const sisa = getSisaNominal(inv);
+      const resolvedStore = d.namaToko.trim();
 
+      if (!resolvedStore) {
+        setErrorMsg(`Nama Toko penerima untuk faktur ${inv.noFaktur} tidak boleh kosong.`);
+        return;
+      }
       if (manualAmount <= 0) {
         setErrorMsg(`Jumlah Manual untuk faktur ${inv.noFaktur} harus lebih besar dari 0.`);
         return;
@@ -428,6 +515,8 @@ export function AddTandaTerimaDrawer({
 
     const created: TandaTerimaItem[] = checkedInvoices.map((inv) => {
       const d = getDraft(inv);
+      const originalStore = inv.namaToko.trim();
+      const targetStore = d.namaToko.trim() || originalStore;
       return {
         id: generateId('tt'),
         tglTandaTerima,
@@ -436,7 +525,8 @@ export function AddTandaTerimaDrawer({
         tglFaktur: inv.tglFaktur,
         noRekap: inv.noRekap,
         noFaktur: inv.noFaktur,
-        namaToko: inv.namaToko,
+        namaToko: targetStore,
+        namaTokoAsli: originalStore,
         area: inv.area || '-',
         jumlahFaktur: inv.jumlah,
         jumlahManual: Math.max(0, Math.round(Number(d.jumlahManual) || 0)),
@@ -451,13 +541,6 @@ export function AddTandaTerimaDrawer({
   };
 
   if (!open) return null;
-
-  const autoNamaTokoDisplay =
-    !selectedNoRekap
-      ? ''
-      : storesInRekap.length === 1
-        ? storesInRekap[0]
-        : storesInRekap.join(', ');
 
   const canSubmit =
     activeTab === 'penjualan'
@@ -478,7 +561,7 @@ export function AddTandaTerimaDrawer({
       <div className="flex-1" onClick={onClose} aria-hidden="true" />
 
       {/* Right Slide-Over Drawer */}
-      <div className="w-[92vw] sm:w-[90vw] max-w-6xl bg-white h-full border-l border-slate-300 shadow-2xl flex flex-col overflow-hidden">
+      <div className="w-[94vw] sm:w-[92vw] max-w-6xl bg-white h-full border-l border-slate-300 shadow-2xl flex flex-col overflow-hidden">
         {/* Drawer Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50 shrink-0">
           <div>
@@ -487,7 +570,7 @@ export function AddTandaTerimaDrawer({
             </h3>
             <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
               {activeTab === 'penjualan'
-                ? `Tarik faktur berdasarkan No Rekap dari Penjualan · ${noRekapOptions.length} No Rekap tersedia`
+                ? `Tarik faktur berdasarkan No Rekap dari Penjualan · Nama Toko penerima dapat diubah bebas tanpa mengubah faktur asli`
                 : 'Catat Tanda Terima / Nota Manual secara mandiri tanpa data Penjualan (saldo awal)'}
             </p>
           </div>
@@ -508,6 +591,7 @@ export function AddTandaTerimaDrawer({
             onClick={() => {
               setActiveTab('penjualan');
               setErrorMsg('');
+              setApplyFeedback('');
             }}
             className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'penjualan'
@@ -522,6 +606,7 @@ export function AddTandaTerimaDrawer({
             onClick={() => {
               setActiveTab('manual');
               setErrorMsg('');
+              setApplyFeedback('');
             }}
             className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'manual'
@@ -535,6 +620,12 @@ export function AddTandaTerimaDrawer({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <datalist id="tt-known-stores">
+            {knownStoreNames.map((store) => (
+              <option key={store} value={store} />
+            ))}
+          </datalist>
+
           <div className="flex-1 overflow-y-auto p-5 space-y-5">
             {errorMsg && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
@@ -542,9 +633,26 @@ export function AddTandaTerimaDrawer({
               </div>
             )}
 
+            {applyFeedback && (
+              <div className="px-3.5 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  {applyFeedback}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setApplyFeedback('')}
+                  className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                  aria-label="Tutup pesan"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {activeTab === 'penjualan' ? (
               <>
-                {/* Header Form 2 Kolom: No Tanda Terima, Tanggal, No Rekap, Nama Toko */}
+                {/* Header Form 2 Kolom: No Tanda Terima, Tanggal, No Rekap, Nama Toko (Editable!) */}
                 <div className="border border-slate-200 rounded-md p-4 bg-slate-50/40">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5 gap-y-3">
                     {/* No Tanda Terima */}
@@ -617,50 +725,82 @@ export function AddTandaTerimaDrawer({
                       />
                     </div>
 
-                    {/* Nama Toko */}
+                    {/* Nama Toko (Penerima Tanda Terima — Bebas Diedit + Autocomplete!) */}
                     <div>
-                      <label
-                        htmlFor="tt-nama-toko"
-                        className="block text-xs font-semibold text-slate-800 mb-1"
-                      >
-                        Nama Toko
-                      </label>
-                      {selectedNoRekap && storesInRekap.length > 1 ? (
-                        <select
-                          id="tt-nama-toko"
-                          value={selectedTokoFilter}
-                          onChange={(e) => setSelectedTokoFilter(e.target.value)}
-                          className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor="tt-nama-toko"
+                          className="block text-xs font-semibold text-slate-800"
                         >
-                          <option value="">
-                            Semua Toko pada {selectedNoRekap} ({storesInRekap.length} toko)
-                          </option>
-                          {storesInRekap.map((store) => (
-                            <option key={store} value={store}>
-                              {store}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
+                          Nama Toko <span className="text-slate-500 font-normal">(Penerima TT · bisa diubah)</span>
+                        </label>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <FreeTextAutocompleteInput
                           id="tt-nama-toko"
-                          type="text"
-                          readOnly
-                          value={autoNamaTokoDisplay}
-                          placeholder="Otomatis terisi berdasarkan No Rekap yang dipilih"
-                          className="w-full px-3 py-2 text-sm text-slate-800 bg-slate-100 border border-slate-200 rounded-md placeholder:text-slate-400 cursor-default focus:outline-none"
+                          value={headerNamaToko}
+                          options={knownStoreNames}
+                          onChange={(val) => {
+                            setHeaderNamaToko(val);
+                            setApplyFeedback('');
+                          }}
+                          placeholder="Ketik atau pilih Nama Toko tujuan Tanda Terima..."
+                          ariaLabel="Nama Toko Penerima Tanda Terima"
                         />
-                      )}
+
+                        {matchingInvoices.length > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-500">
+                              Bisa ketik nama toko baru atau pilih dari saran.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleApplyHeaderStoreToAllRows}
+                              disabled={!headerNamaToko.trim()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:border-slate-200 disabled:cursor-not-allowed border border-blue-200 rounded transition-colors whitespace-nowrap cursor-pointer"
+                            >
+                              <ArrowDownToLine className="w-3 h-3" />
+                              Terapkan ke semua faktur di bawah
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Tabel Checklist Faktur */}
+                {/* Tabel Checklist Faktur (dengan kolom Nama Toko editable per baris) */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-slate-800">
-                      Daftar Faktur {selectedNoRekap ? `· ${selectedNoRekap}` : ''} ({matchingInvoices.length})
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="font-semibold text-slate-800">
+                        Daftar Faktur {selectedNoRekap ? `· ${selectedNoRekap}` : ''} ({matchingInvoices.length})
+                      </span>
+
+                      {selectedNoRekap && storesInRekap.length > 1 && (
+                        <select
+                          value={selectedTokoFilter}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSelectedTokoFilter(val);
+                            if (val) setHeaderNamaToko(val);
+                          }}
+                          aria-label="Filter toko asal pada No Rekap"
+                          className="px-2 py-1 text-xs text-slate-800 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        >
+                          <option value="">
+                            Filter toko asal rekap: Semua ({storesInRekap.length} toko)
+                          </option>
+                          {storesInRekap.map((store) => (
+                            <option key={store} value={store}>
+                              Toko asal: {store}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
                     {matchingInvoices.length > 0 && (
                       <span className="text-slate-500 tabular-nums">
                         {selectedSummary.count} dipilih dari {matchingInvoices.length} faktur
@@ -668,8 +808,8 @@ export function AddTandaTerimaDrawer({
                     )}
                   </div>
 
-                  <div className="border border-slate-300 rounded-md overflow-auto max-h-[55vh] bg-white">
-                    <table className="w-full text-xs border-collapse min-w-[760px]">
+                  <div className="border border-slate-300 rounded-md overflow-auto max-h-[52vh] bg-white">
+                    <table className="w-full text-xs border-collapse min-w-[960px]">
                       <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 border-b border-slate-300">
                         <tr>
                           <th className="px-2.5 py-2.5 text-center border-r border-slate-200 w-16 whitespace-nowrap">
@@ -688,19 +828,22 @@ export function AddTandaTerimaDrawer({
                               <span className="font-semibold">Checklist</span>
                             </div>
                           </th>
-                          <th className="px-3 py-2.5 text-left font-semibold border-r border-slate-200 whitespace-nowrap">
+                          <th className="px-3 py-2.5 text-left font-semibold border-r border-slate-200 whitespace-nowrap w-40">
                             No Faktur
                           </th>
-                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-32">
+                          <th className="px-3 py-2.5 text-left font-semibold border-r border-slate-200 whitespace-nowrap min-w-[210px]">
+                            Nama Toko (Tanda Terima)
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-28">
                             Jumlah Faktur
                           </th>
-                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-36">
+                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-32">
                             Jumlah Manual
                           </th>
                           <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-28">
                             Selisih
                           </th>
-                          <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap w-44">
+                          <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap w-40">
                             Keterangan
                           </th>
                         </tr>
@@ -709,18 +852,18 @@ export function AddTandaTerimaDrawer({
                       <tbody className="divide-y divide-slate-200">
                         {!selectedNoRekap ? (
                           <tr>
-                            <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                            <td colSpan={7} className="px-4 py-10 text-center text-slate-500">
                               <p className="font-medium text-slate-700 mb-0.5">
                                 Pilih No Rekap terlebih dahulu
                               </p>
                               <p className="text-xs text-slate-500">
-                                Nama Toko dan seluruh faktur pada No Rekap tersebut akan otomatis ditarik dari data Penjualan.
+                                Nama Toko awal dan seluruh faktur pada No Rekap tersebut akan ditarik otomatis, lalu Nama Toko dapat diubah bebas sesuai penerima Tanda Terima.
                               </p>
                             </td>
                           </tr>
                         ) : matchingInvoices.length === 0 ? (
                           <tr>
-                            <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                            <td colSpan={7} className="px-4 py-10 text-center text-slate-500">
                               <p className="font-medium text-slate-700 mb-0.5">
                                 Tidak ada faktur tersedia pada No Rekap ini
                               </p>
@@ -736,6 +879,9 @@ export function AddTandaTerimaDrawer({
                             const sisaNominal = getSisaNominal(inv);
                             const selisih = sisaNominal - draft.jumlahManual;
                             const isOverLimit = draft.jumlahManual > sisaNominal;
+                            const isStoreOverridden =
+                              draft.namaToko.trim().toLowerCase() !==
+                              inv.namaToko.trim().toLowerCase();
 
                             return (
                               <tr
@@ -762,9 +908,51 @@ export function AddTandaTerimaDrawer({
                                   <div className="font-mono font-semibold text-slate-900 whitespace-nowrap">
                                     {inv.noFaktur}
                                   </div>
-                                  <div className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[200px]">
-                                    {inv.divisi} · {inv.namaToko} · {formatDateDDMMYYYY(inv.tglFaktur)}
+                                  <div className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[180px]">
+                                    {inv.divisi} · {formatDateDDMMYYYY(inv.tglFaktur)}
                                   </div>
+                                </td>
+
+                                {/* Nama Toko Editable per baris */}
+                                <td className="px-2 py-1.5 border-r border-slate-200">
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      list="tt-known-stores"
+                                      value={draft.namaToko}
+                                      onChange={(e) =>
+                                        updateDraft(inv, {
+                                          namaToko: e.target.value,
+                                          checked: true,
+                                        })
+                                      }
+                                      placeholder="Nama Toko penerima..."
+                                      aria-label={`Nama Toko untuk faktur ${inv.noFaktur}`}
+                                      className={`w-full px-2 py-1.5 text-xs text-slate-900 bg-white border rounded focus:outline-none focus:ring-1 ${
+                                        isStoreOverridden
+                                          ? 'border-blue-400 bg-blue-50/30 font-medium focus:ring-blue-600'
+                                          : 'border-slate-300 focus:ring-blue-600'
+                                      }`}
+                                    />
+                                    {isStoreOverridden && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateDraft(inv, { namaToko: inv.namaToko.trim() })
+                                        }
+                                        title={`Kembalikan ke nama faktur awal (${inv.namaToko})`}
+                                        aria-label="Kembalikan nama toko awal"
+                                        className="p-1 text-slate-400 hover:text-slate-700 rounded shrink-0 cursor-pointer"
+                                      >
+                                        <RotateCcw className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                  {isStoreOverridden && (
+                                    <div className="text-[10px] text-amber-700 mt-0.5 truncate max-w-[220px]">
+                                      Faktur awal: {inv.namaToko}
+                                    </div>
+                                  )}
                                 </td>
 
                                 <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
@@ -782,6 +970,7 @@ export function AddTandaTerimaDrawer({
                                     min={0}
                                     max={sisaNominal}
                                     value={draft.jumlahManual}
+                                    onWheel={(e) => e.currentTarget.blur()}
                                     onChange={(e) =>
                                       updateDraft(inv, {
                                         jumlahManual: Math.max(0, Number(e.target.value) || 0),
@@ -977,7 +1166,7 @@ export function AddTandaTerimaDrawer({
                       />
                     </div>
 
-                    {/* 7. Nama Toko */}
+                    {/* 7. Nama Toko (Free text + Autocomplete!) */}
                     <div>
                       <label
                         htmlFor="ttm-nama-toko"
@@ -985,17 +1174,31 @@ export function AddTandaTerimaDrawer({
                       >
                         Nama Toko <span className="text-red-600">*</span>
                       </label>
-                      <input
-                        id="ttm-nama-toko"
-                        type="text"
-                        value={manualForm.namaToko}
-                        onChange={(e) => {
-                          setManualForm((prev) => ({ ...prev, namaToko: e.target.value }));
-                          if (errorMsg) setErrorMsg('');
-                        }}
-                        placeholder="Nama Toko / Outlet"
-                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                      />
+                      <div className="space-y-1.5">
+                        <FreeTextAutocompleteInput
+                          id="ttm-nama-toko"
+                          value={manualForm.namaToko}
+                          options={knownStoreNames}
+                          onChange={(val) => {
+                            setManualForm((prev) => ({ ...prev, namaToko: val }));
+                            if (errorMsg) setErrorMsg('');
+                          }}
+                          placeholder="Ketik atau pilih Nama Toko / Outlet"
+                          ariaLabel="Nama Toko Manual"
+                        />
+                        {stagedManualItems.length > 0 && manualForm.namaToko.trim() && (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={handleApplyManualStoreToStaged}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
+                            >
+                              <ArrowDownToLine className="w-3 h-3" />
+                              Terapkan ke semua faktur di bawah
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {/* 8. Area */}
@@ -1031,6 +1234,7 @@ export function AddTandaTerimaDrawer({
                         type="number"
                         min={0}
                         value={manualForm.jumlahManual}
+                        onWheel={(e) => e.currentTarget.blur()}
                         onChange={(e) => {
                           setManualForm((prev) => ({ ...prev, jumlahManual: e.target.value }));
                           if (errorMsg) setErrorMsg('');
@@ -1098,7 +1302,7 @@ export function AddTandaTerimaDrawer({
                             <th className="px-2.5 py-2 text-left font-semibold border-r border-slate-200">
                               No Rekap / Faktur
                             </th>
-                            <th className="px-2.5 py-2 text-left font-semibold border-r border-slate-200">
+                            <th className="px-2.5 py-2 text-left font-semibold border-r border-slate-200 min-w-[200px]">
                               Nama Toko / Area
                             </th>
                             <th className="px-2.5 py-2 text-right font-semibold border-r border-slate-200">
@@ -1122,9 +1326,27 @@ export function AddTandaTerimaDrawer({
                                 <div className="font-medium text-slate-900">{item.noFaktur}</div>
                                 <div className="text-[11px] text-slate-500">Rekap: {item.noRekap}</div>
                               </td>
-                              <td className="px-2.5 py-2 border-r border-slate-200">
-                                <div className="font-medium text-slate-900">{item.namaToko}</div>
-                                <div className="text-[11px] text-slate-500">{item.area || '-'}</div>
+                              <td className="px-2 py-1.5 border-r border-slate-200">
+                                <input
+                                  type="text"
+                                  list="tt-known-stores"
+                                  value={item.namaToko}
+                                  onChange={(e) =>
+                                    handleUpdateStagedManualStore(item.id, e.target.value)
+                                  }
+                                  aria-label={`Edit Nama Toko untuk ${item.noFaktur}`}
+                                  className="w-full px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                />
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  {item.area || '-'}
+                                  {item.namaTokoAsli &&
+                                    item.namaTokoAsli.toLowerCase() !==
+                                      item.namaToko.trim().toLowerCase() && (
+                                      <span className="ml-1.5 text-amber-700">
+                                        · Faktur awal: {item.namaTokoAsli}
+                                      </span>
+                                    )}
+                                </div>
                               </td>
                               <td className="px-2.5 py-2 text-right border-r border-slate-200 font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                                 {formatNominal(item.jumlahManual)}
