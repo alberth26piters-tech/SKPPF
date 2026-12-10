@@ -10,6 +10,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { recordModuleImportBatch } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import {
@@ -20,6 +21,7 @@ import {
 } from '../../data/openingBalanceStorage';
 import { loadSetoranPenagihanFromStorage } from '../../data/setoranPenagihanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { recordAuditLog } from '../../services/auditLogService';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { computePelunasanTotal, SetoranPenagihanItem } from '../../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
@@ -117,6 +119,7 @@ function computeRemainingCreditRows(
 }
 
 export function ListKreditModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [setoranList, setSetoranList] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
   );
@@ -263,18 +266,28 @@ export function ListKreditModule() {
     skippedDuplicates: number,
     addedDivisiCount?: number
   ) => {
+    if (!canEditOperational) return;
+    const safeMode: 'append' | 'replace' = canDeleteData ? mode : 'append';
     const latestSetoran = loadSetoranPengantaranFromStorage();
     const latestPenagihan = loadSetoranPenagihanFromStorage();
     const { batchId, taggedItems } = recordModuleImportBatch<OpeningKreditItem>({
       modul: 'List Kredit',
       fileName,
       importedItems: imported,
-      mode,
+      mode: safeMode,
       previousSnapshot: openingKreditList,
       storageKey: LIST_KREDIT_AWAL_STORAGE_KEY,
     });
-    const nextOpening = mode === 'replace' ? taggedItems : [...openingKreditList, ...taggedItems];
+    const nextOpening =
+      safeMode === 'replace' ? taggedItems : [...openingKreditList, ...taggedItems];
     saveOpeningKreditItems(nextOpening);
+    const totalKreditImported = taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+    void recordAuditLog({
+      modul: 'Kredit',
+      aksi: 'IMPORT',
+      referensi: `${batchId} · ${fileName}`,
+      ringkasanPerubahan: `Import ${taggedItems.length} Faktur Kredit Saldo Awal (Mode: ${safeMode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalKreditImported)})`,
+    });
     setSetoranList(latestSetoran);
     setOpeningKreditList(nextOpening);
     setPenagihanList(latestPenagihan);
@@ -294,10 +307,16 @@ export function ListKreditModule() {
   };
 
   const handleDeleteOpeningKredit = (row: SetoranPengantaranItem) => {
-    if (!row.deliveryId.startsWith('lka_')) return;
+    if (!canDeleteData || !row.deliveryId.startsWith('lka_')) return;
     const rawId = row.deliveryId.slice('lka_'.length);
     const updatedOpening = deleteOpeningKreditItem(rawId);
     setOpeningKreditList(updatedOpening);
+    void recordAuditLog({
+      modul: 'Kredit',
+      aksi: 'HAPUS',
+      referensi: `${row.noFaktur} (${row.namaToko})`,
+      ringkasanPerubahan: `Faktur kredit saldo awal dihapus (Divisi: ${row.divisi}; Sisa Kredit: ${formatNominal(row.kredit)})`,
+    });
     runSearchWithData(setoranList, updatedOpening, penagihanList);
     triggerNotice(`Data Saldo Awal kredit ${row.noFaktur} berhasil dihapus.`);
   };
@@ -360,23 +379,27 @@ export function ListKreditModule() {
             </span>
           )}
 
-          <button
-            type="button"
-            onClick={downloadListKreditTemplate}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-            Template Excel
-          </button>
+          {canEditOperational && (
+            <>
+              <button
+                type="button"
+                onClick={downloadListKreditTemplate}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                Template Excel
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setIsImportModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Import
-          </button>
+              <button
+                type="button"
+                onClick={() => setIsImportModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -657,7 +680,7 @@ export function ListKreditModule() {
                       <td className="px-3 py-2 text-slate-700">
                         <div className="flex items-center justify-between gap-2">
                           <span>{row.ketPending || '-'}</span>
-                          {row.deliveryId.startsWith('lka_') && (
+                          {canDeleteData && row.deliveryId.startsWith('lka_') && (
                             <button
                               type="button"
                               onClick={() => handleDeleteOpeningKredit(row)}
@@ -692,7 +715,7 @@ export function ListKreditModule() {
         )}
       </div>
 
-      {isImportModalOpen && (
+      {canEditOperational && isImportModalOpen && (
         <ImportListKreditModal
           existingItems={openingKreditList}
           existingSetoranFakturSet={existingSetoranKreditFakturSet}

@@ -25,6 +25,7 @@ import {
   SelectedRowsBulkBar,
 } from '../../components/SelectedRowsBulkBar';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterKas } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
@@ -33,6 +34,8 @@ import {
   loadSetoranPengantaranFromStorage,
   upsertSetoranPengantaranRows,
 } from '../../data/setoranPengantaranStorage';
+import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import {
   DeliveryItem,
   isFakturMenyusulDelivery,
@@ -80,6 +83,19 @@ const YELLOW_FIELDS: { key: SetoranNumericField; label: string }[] = [
   { key: 'aje', label: 'Aje' },
 ];
 
+const SETORAN_PENGANTARAN_AUDIT_FIELDS: AuditFieldDef<SetoranPengantaranItem>[] = [
+  { key: 'tglSetor', label: 'Tgl Setor', type: 'date' },
+  { key: 'pending', label: 'Pending', type: 'currency' },
+  { key: 'retur', label: 'Retur', type: 'currency' },
+  { key: 'kredit', label: 'Kredit', type: 'currency' },
+  { key: 'tunai', label: 'Tunai', type: 'currency' },
+  { key: 'transfer', label: 'Transfer', type: 'currency' },
+  { key: 'cek', label: 'Cek', type: 'currency' },
+  { key: 'aje', label: 'Aje', type: 'currency' },
+  { key: 'kas', label: 'Kas', type: 'text' },
+  { key: 'ketPending', label: 'Ket Pending', type: 'text' },
+];
+
 interface SetoranDetailPanelProps {
   selectedMuatan: SetoranMuatanSummary;
   divisiLookup: PenjualanDivisiLookup;
@@ -109,6 +125,7 @@ export function SetoranDetailPanel({
   onPenjualanUpdated,
   onDeliveryLinked,
 }: SetoranDetailPanelProps) {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
   const [tglSetor, setTglSetor] = useState<string>(() =>
     selectedMuatan.isKanvas ? getTodayISO() : selectedMuatan.latestTglSetor || getTodayISO()
@@ -303,6 +320,15 @@ export function SetoranDetailPanel({
 
     const dupInfo = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplikat dilewati)` : '';
     const msg = `${addedItems.length} faktur kanvas (${selectedMuatan.kanvasCode}) ditambahkan ke Penjualan & siap disetor${dupInfo}.`;
+    if (addedItems.length > 0) {
+      const totalKanvas = addedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+      void recordAuditLog({
+        modul: 'Penjualan',
+        aksi: addedItems.length > 1 ? 'IMPORT' : 'TAMBAH',
+        referensi: `Kanvas ${selectedMuatan.kanvasCode || '-'} (${addedItems.length} faktur)`,
+        ringkasanPerubahan: `Faktur kanvas ditambahkan via Setoran Pengantaran (PIC: ${selectedMuatan.pic}; Total: ${formatNominal(totalKanvas)})`,
+      });
+    }
     triggerLocalNotice(msg);
     onPenjualanUpdated?.(allPenjualan, msg);
   };
@@ -617,6 +643,18 @@ export function SetoranDetailPanel({
         ? upsertSetoranPengantaranRows(rowsToPersist)
         : loadSetoranPengantaranFromStorage();
 
+    if (rowsToPersist.length > 0) {
+      const persistedIds = new Set(rowsToPersist.map((r) => r.deliveryId));
+      diffAndLogRecordList({
+        modul: 'Setoran Pengantaran',
+        beforeItems: rows.filter((r) => persistedIds.has(r.deliveryId)),
+        afterItems: rowsToPersist,
+        getId: (r) => r.deliveryId,
+        getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+        fields: SETORAN_PENGANTARAN_AUDIT_FIELDS,
+      });
+    }
+
     // Sinkronkan status Delivery secara otomatis (Pending / Siap Muat Ulang, Selesai, Dalam Pengantaran)
     syncDeliveryStatusesFromSetoran(allSaved);
 
@@ -636,6 +674,7 @@ export function SetoranDetailPanel({
   };
 
   const handleResetRowSetoran = (targetRow: SetoranPengantaranItem) => {
+    if (!canDeleteData) return;
     const { remaining } = deleteSetoranPengantaranByDeliveryIds([targetRow.deliveryId]);
     syncDeliveryStatusesFromSetoran(remaining);
 
@@ -673,6 +712,24 @@ export function SetoranDetailPanel({
       const next = new Set(prev);
       next.delete(targetRow.deliveryId);
       return next;
+    });
+
+    const prevDetails = [
+      targetRow.pending ? `Pending: ${formatNominal(targetRow.pending)}` : '',
+      targetRow.retur ? `Retur: ${formatNominal(targetRow.retur)}` : '',
+      targetRow.kredit ? `Kredit: ${formatNominal(targetRow.kredit)}` : '',
+      targetRow.tunai ? `Tunai: ${formatNominal(targetRow.tunai)}` : '',
+      targetRow.transfer ? `Transfer: ${formatNominal(targetRow.transfer)}` : '',
+      targetRow.cek ? `Cek: ${formatNominal(targetRow.cek)}` : '',
+      targetRow.aje ? `Aje: ${formatNominal(targetRow.aje)}` : '',
+    ]
+      .filter(Boolean)
+      .join('; ');
+    void recordAuditLog({
+      modul: 'Setoran Pengantaran',
+      aksi: 'HAPUS',
+      referensi: `${targetRow.noFaktur} (${targetRow.namaToko})`,
+      ringkasanPerubahan: `Setoran direset ke 0${prevDetails ? ` (Sebelumnya: ${prevDetails})` : ''}`,
     });
 
     const msg = `Setoran faktur ${targetRow.noFaktur} dihapus & direset ke 0 (Saldo kembali Rp ${formatNominal(targetRow.jumlah)}).`;
@@ -1182,21 +1239,31 @@ export function SetoranDetailPanel({
       <div className="flex-1 flex flex-col min-h-0 p-3.5 sm:p-4 space-y-3 overflow-y-auto">
         {/* 4 Kotak Informasi Otomatis di Panel Kanan */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
-          {/* 1. Tgl Setor (Editable) */}
-          <div className="border border-slate-300 rounded-md bg-white px-3 py-2">
+          {/* 1. Tgl Setor (Editable untuk Administrator & Admin Staf) */}
+          <div
+            className={`border rounded-md px-3 py-2 ${
+              canEditOperational ? 'border-slate-300 bg-white' : 'border-slate-200 bg-slate-50'
+            }`}
+          >
             <label
               htmlFor="detail-tgl-setor"
               className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wide mb-1"
             >
               Tgl Setor
             </label>
-            <input
-              id="detail-tgl-setor"
-              type="date"
-              value={tglSetor}
-              onChange={(e) => handleHeaderTglSetorChange(e.target.value)}
-              className="w-full text-xs sm:text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-            />
+            {canEditOperational ? (
+              <input
+                id="detail-tgl-setor"
+                type="date"
+                value={tglSetor}
+                onChange={(e) => handleHeaderTglSetorChange(e.target.value)}
+                className="w-full text-xs sm:text-sm font-mono tabular-nums text-slate-900 bg-white border border-slate-300 rounded px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+              />
+            ) : (
+              <div className="text-sm font-mono tabular-nums font-semibold text-slate-900 py-0.5">
+                {tglSetor ? formatDateDDMMYYYY(tglSetor) : '-'}
+              </div>
+            )}
           </div>
 
           {/* 2. Tgl Muat (Read-only otomatis) */}
@@ -1245,7 +1312,7 @@ export function SetoranDetailPanel({
               Search
             </button>
 
-            {selectedMuatan.isKanvas && selectedMuatan.kanvasCode && (
+            {canEditOperational && selectedMuatan.isKanvas && selectedMuatan.kanvasCode && (
               <>
                 <button
                   type="button"
@@ -1315,14 +1382,14 @@ export function SetoranDetailPanel({
 
             {hasSearched && (
               <span className="text-xs text-slate-500">
-                {isEditing ? (
+                {canEditOperational && isEditing ? (
                   <span className="text-amber-800 font-medium">
                     Mode Edit — double-click sel Tunai / Kredit untuk isi sisa Saldo otomatis.
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1">
                     <Lock className="w-3.5 h-3.5 text-slate-400" />
-                    Read-only · Klik Edit untuk pelunasan
+                    {canEditOperational ? 'Read-only · Klik Edit untuk pelunasan' : 'Mode Viewer (Read-only)'}
                   </span>
                 )}
               </span>
@@ -1331,7 +1398,7 @@ export function SetoranDetailPanel({
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Aksi Cepat Massal & Set Semua Kas (aktif saat Mode Edit) */}
-            {isEditing && (
+            {canEditOperational && isEditing && (
               <>
                 <button
                   type="button"
@@ -1385,44 +1452,45 @@ export function SetoranDetailPanel({
               Export
             </button>
 
-            {isEditing ? (
-              <>
-                <BulkSetTargetDropdown
-                  options={PENGANTARAN_BULK_OPTIONS}
-                  isFiltered={isTableFiltered}
-                  disabled={visibleRows.length === 0}
-                  getPreview={getBulkAllocationPreview}
-                  onEmptyNotice={triggerLocalNotice}
-                  onConfirmApply={handleBulkAllocateTarget}
-                />
+            {canEditOperational &&
+              (isEditing ? (
+                <>
+                  <BulkSetTargetDropdown
+                    options={PENGANTARAN_BULK_OPTIONS}
+                    isFiltered={isTableFiltered}
+                    disabled={visibleRows.length === 0}
+                    getPreview={getBulkAllocationPreview}
+                    onEmptyNotice={triggerLocalNotice}
+                    onConfirmApply={handleBulkAllocateTarget}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveEdit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelEdit}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleStartEdit}
+                  disabled={!hasSearched || rows.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
-                  Batal
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEdit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartEdit}
-                disabled={!hasSearched || rows.length === 0}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                Edit
-              </button>
-            )}
+              ))}
           </div>
         </div>
 
@@ -1532,7 +1600,7 @@ export function SetoranDetailPanel({
                   <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 whitespace-nowrap w-44">
                     Ket Pending
                   </th>
-                  {isEditing && (
+                  {isEditing && canDeleteData && (
                     <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 border-l border-slate-200 whitespace-nowrap w-24">
                       Hapus / Reset
                     </th>
@@ -1544,7 +1612,7 @@ export function SetoranDetailPanel({
                 {activeRows.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={isEditing ? 18 : 16}
+                      colSpan={16 + (isEditing ? 1 : 0) + (isEditing && canDeleteData ? 1 : 0)}
                       className="px-6 py-12 text-center text-slate-500"
                     >
                       {selectedMuatan.isKanvas
@@ -1555,7 +1623,7 @@ export function SetoranDetailPanel({
                 ) : visibleRows.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={isEditing ? 18 : 16}
+                      colSpan={16 + (isEditing ? 1 : 0) + (isEditing && canDeleteData ? 1 : 0)}
                       className="px-6 py-10 text-center text-slate-500"
                     >
                       <div className="flex flex-col items-center gap-2">
@@ -1656,7 +1724,7 @@ export function SetoranDetailPanel({
                                   SJ: {sjLabel}
                                 </span>
                               )}
-                              {meta && (
+                              {canEditOperational && meta && (
                                 <button
                                   type="button"
                                   onClick={() => setLinkTargetDelivery(meta)}
@@ -1894,8 +1962,8 @@ export function SetoranDetailPanel({
                           )}
                         </td>
 
-                        {/* 16. Hapus / Reset Setoran Baris (Mode Edit) */}
-                        {isEditing && (
+                        {/* 16. Hapus / Reset Setoran Baris (Mode Edit, Administrator only) */}
+                        {isEditing && canDeleteData && (
                           <td className="px-2 py-1.5 text-center border-l border-slate-200 whitespace-nowrap">
                             <button
                               type="button"
@@ -1963,7 +2031,7 @@ export function SetoranDetailPanel({
                   >
                     {formatNominal(totals.saldo)}
                   </td>
-                  <td colSpan={isEditing ? 4 : 3} className="px-2.5 py-2.5" />
+                  <td colSpan={isEditing && canDeleteData ? 4 : 3} className="px-2.5 py-2.5" />
                 </tr>
               </tfoot>
             </table>
@@ -1972,7 +2040,7 @@ export function SetoranDetailPanel({
       </div>
 
       {/* Modals Input & Import Faktur Kanvas Langsung di Panel Kanan */}
-      {showAddKanvasModal && selectedMuatan.isKanvas && selectedMuatan.kanvasCode && (
+      {canEditOperational && showAddKanvasModal && selectedMuatan.isKanvas && selectedMuatan.kanvasCode && (
         <AddKanvasFakturModal
           meta={{
             kanvasCode: selectedMuatan.kanvasCode,
@@ -1989,32 +2057,37 @@ export function SetoranDetailPanel({
         />
       )}
 
-      {showImportKanvasModal && selectedMuatan.isKanvas && selectedMuatan.kanvasCode && (
-        <ImportKanvasFakturModal
-          meta={{
-            kanvasCode: selectedMuatan.kanvasCode,
-            divisi: selectedMuatan.divisi,
-            posoMw: selectedMuatan.posoMw || 'Poso',
-            pic: selectedMuatan.pic,
-            dTeam: selectedMuatan.dTeam,
-            tglMuat: selectedMuatan.tglMuat,
-          }}
-          onClose={() => setShowImportKanvasModal(false)}
-          onImported={(addedItems, allPenjualan, skippedDuplicates) =>
-            handleKanvasInvoicesCommitted(addedItems, allPenjualan, skippedDuplicates)
-          }
-        />
-      )}
+      {canEditOperational &&
+        showImportKanvasModal &&
+        selectedMuatan.isKanvas &&
+        selectedMuatan.kanvasCode && (
+          <ImportKanvasFakturModal
+            meta={{
+              kanvasCode: selectedMuatan.kanvasCode,
+              divisi: selectedMuatan.divisi,
+              posoMw: selectedMuatan.posoMw || 'Poso',
+              pic: selectedMuatan.pic,
+              dTeam: selectedMuatan.dTeam,
+              tglMuat: selectedMuatan.tglMuat,
+            }}
+            onClose={() => setShowImportKanvasModal(false)}
+            onImported={(addedItems, allPenjualan, skippedDuplicates) =>
+              handleKanvasInvoicesCommitted(addedItems, allPenjualan, skippedDuplicates)
+            }
+          />
+        )}
 
       {/* Modal Tautkan Faktur Resmi (dari Panel Pelunasan Setoran Pengantaran) */}
-      <TautkanFakturModal
-        isOpen={Boolean(linkTargetDelivery)}
-        targetDelivery={linkTargetDelivery}
-        allDeliveries={loadDeliveryFromStorage()}
-        allPenjualan={loadPenjualanFromStorage()}
-        onClose={() => setLinkTargetDelivery(null)}
-        onLinked={handleFakturMenyusulLinked}
-      />
+      {canEditOperational && (
+        <TautkanFakturModal
+          isOpen={Boolean(linkTargetDelivery)}
+          targetDelivery={linkTargetDelivery}
+          allDeliveries={loadDeliveryFromStorage()}
+          allPenjualan={loadPenjualanFromStorage()}
+          onClose={() => setLinkTargetDelivery(null)}
+          onLinked={handleFakturMenyusulLinked}
+        />
+      )}
     </div>
   );
 }

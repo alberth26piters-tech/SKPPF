@@ -1,3 +1,5 @@
+import { canRoleEditOperational, canRoleManageUsers, UserRole } from './auth';
+
 export type MenuKey =
   | 'beranda'
   | 'penjualan'
@@ -16,21 +18,47 @@ export type MenuKey =
   | 'laporan-lk'
   | 'laporan-setoran-kas'
   | 'import'
-  | 'setup';
+  | 'setup'
+  | 'manajemen-user'
+  | 'history-edit';
 
 export type ParentGroupKey = 'setoran' | 'laporan';
+
+export type MenuAccessLevel = 'all' | 'operational' | 'administrator';
 
 export interface SubMenuItem {
   key: MenuKey;
   label: string;
   pageTitle: string;
+  access?: MenuAccessLevel;
 }
 
 export interface NavItem {
   key: MenuKey | ParentGroupKey;
   label: string;
   isGroup?: boolean;
+  access?: MenuAccessLevel;
   children?: SubMenuItem[];
+}
+
+export const OPERATIONAL_ONLY_MENUS: ReadonlySet<MenuKey> = new Set<MenuKey>([
+  'import',
+  'setup',
+]);
+
+export const ADMINISTRATOR_ONLY_MENUS: ReadonlySet<MenuKey> = new Set<MenuKey>([
+  'manajemen-user',
+  'history-edit',
+]);
+
+export function canAccessMenu(menu: MenuKey, role: UserRole | null | undefined): boolean {
+  if (ADMINISTRATOR_ONLY_MENUS.has(menu)) {
+    return canRoleManageUsers(role);
+  }
+  if (OPERATIONAL_ONLY_MENUS.has(menu)) {
+    return canRoleEditOperational(role);
+  }
+  return Boolean(role);
 }
 
 export const NAVIGATION_ITEMS: NavItem[] = [
@@ -92,6 +120,8 @@ export const NAVIGATION_ITEMS: NavItem[] = [
       },
     ],
   },
-  { key: 'import', label: 'Import' },
-  { key: 'setup', label: 'Setup' },
+  { key: 'import', label: 'Import', access: 'operational' },
+  { key: 'setup', label: 'Setup', access: 'operational' },
+  { key: 'manajemen-user', label: 'Manajemen User', access: 'administrator' },
+  { key: 'history-edit', label: 'History Edit', access: 'administrator' },
 ];

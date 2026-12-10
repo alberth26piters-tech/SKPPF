@@ -20,6 +20,7 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import { recordModuleImportBatch } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
@@ -28,6 +29,12 @@ import {
   saveTandaTerimaToStorage,
   syncTandaTerimaStoreNamesToDownstream,
 } from '../../data/tandaTerimaStorage';
+import {
+  diffAndLogRecordList,
+  recordAuditLog,
+  recordAuditLogsBatch,
+} from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../../types/tandaTerima';
 import { exportTandaTerimaToExcel } from '../../utils/excelExports';
 import { downloadTandaTerimaTemplate } from '../../utils/excelTandaTerima';
@@ -36,7 +43,17 @@ import { AddTandaTerimaDrawer } from './AddTandaTerimaDrawer';
 import { ImportTandaTerimaModal } from './ImportTandaTerimaModal';
 import { PrintTandaTerimaModal } from './PrintTandaTerimaModal';
 
+const TANDA_TERIMA_AUDIT_FIELDS: AuditFieldDef<TandaTerimaItem>[] = [
+  { key: 'tglTandaTerima', label: 'Tgl Tanda Terima', type: 'date' },
+  { key: 'noTandaTerima', label: 'No Tanda Terima', type: 'text' },
+  { key: 'namaToko', label: 'Nama Toko', type: 'text' },
+  { key: 'jumlahFaktur', label: 'Jumlah Faktur', type: 'currency' },
+  { key: 'jumlahManual', label: 'Jumlah Manual', type: 'currency' },
+  { key: 'keterangan', label: 'Keterangan', type: 'text' },
+];
+
 export function TandaTerimaModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<TandaTerimaItem[]>(() => loadTandaTerimaFromStorage());
   const [knownStoreNames, setKnownStoreNames] = useState<string[]>(() =>
     loadAllKnownStoreNames()
@@ -260,6 +277,16 @@ export function TandaTerimaModule() {
     setItems(sanitized);
     saveTandaTerimaToStorage(sanitized);
     syncTandaTerimaStoreNamesToDownstream(sanitized, previousSnapshot);
+    diffAndLogRecordList({
+      modul: 'Tanda Terima',
+      beforeItems: previousSnapshot,
+      afterItems: sanitized,
+      getId: (r) => r.id,
+      getReferensi: (r) => `${r.noTandaTerima} / ${r.noFaktur} (${r.namaToko})`,
+      fields: TANDA_TERIMA_AUDIT_FIELDS,
+      formatDeletedSummary: (r) =>
+        `Tanda Terima dihapus (Tgl: ${formatDateDDMMYYYY(r.tglTandaTerima)}; Manual: ${formatNominal(r.jumlahManual)})`,
+    });
     setKnownStoreNames(loadAllKnownStoreNames());
     setDraftItems([]);
     setEditError(null);
@@ -279,6 +306,7 @@ export function TandaTerimaModule() {
   };
 
   const handleDeleteDraftRow = (id: string) => {
+    if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
   };
 
@@ -286,6 +314,26 @@ export function TandaTerimaModule() {
     const updated = [...newEntries, ...items];
     setItems(updated);
     saveTandaTerimaToStorage(updated);
+    if (newEntries.length > 0) {
+      if (newEntries.length <= 10) {
+        void recordAuditLogsBatch(
+          newEntries.map((entry) => ({
+            modul: 'Tanda Terima',
+            aksi: 'TAMBAH',
+            referensi: `${entry.noTandaTerima} / ${entry.noFaktur} (${entry.namaToko})`,
+            ringkasanPerubahan: `Tgl TT: ${formatDateDDMMYYYY(entry.tglTandaTerima)}; Faktur: ${formatNominal(entry.jumlahFaktur)}; Manual: ${formatNominal(entry.jumlahManual)}`,
+          }))
+        );
+      } else {
+        const totalManual = newEntries.reduce((s, r) => s + (Number(r.jumlahManual) || 0), 0);
+        void recordAuditLog({
+          modul: 'Tanda Terima',
+          aksi: 'TAMBAH',
+          referensi: `${newEntries[0]?.noTandaTerima ?? '-'} (${newEntries.length} faktur)`,
+          ringkasanPerubahan: `Tgl TT: ${formatDateDDMMYYYY(newEntries[0]?.tglTandaTerima ?? '')}; Jumlah Faktur: ${newEntries.length}; Total Manual: ${formatNominal(totalManual)}`,
+        });
+      }
+    }
     setKnownStoreNames(loadAllKnownStoreNames());
     if (isEditing) {
       setDraftItems(updated.map((row) => ({ ...row })));
@@ -313,6 +361,13 @@ export function TandaTerimaModule() {
     const updated = mode === 'replace' ? taggedItems : [...taggedItems, ...items];
     setItems(updated);
     saveTandaTerimaToStorage(updated);
+    const totalManual = taggedItems.reduce((s, r) => s + (Number(r.jumlahManual) || 0), 0);
+    void recordAuditLog({
+      modul: 'Tanda Terima',
+      aksi: 'IMPORT',
+      referensi: `${batchId} · ${fileName}`,
+      ringkasanPerubahan: `Import ${taggedItems.length} baris Tanda Terima (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total Manual: ${formatNominal(totalManual)})`,
+    });
     setKnownStoreNames(loadAllKnownStoreNames());
     if (isEditing) {
       setDraftItems(updated.map((row) => ({ ...row })));
@@ -365,23 +420,27 @@ export function TandaTerimaModule() {
           {/* 2. Baris Tombol Aksi Utama (ADD Tanda Terima, Import, Export Excel, Template Excel) */}
           <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowAddDrawer(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Plus className="w-4 h-4" />
-                ADD Tanda Terima
-              </button>
+              {canEditOperational && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddDrawer(true)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    ADD Tanda Terima
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => setShowImportModal(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Upload className="w-4 h-4 text-blue-700" />
-                Import
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 text-blue-700" />
+                    Import
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"
@@ -393,14 +452,16 @@ export function TandaTerimaModule() {
                 Export Excel
               </button>
 
-              <button
-                type="button"
-                onClick={downloadTandaTerimaTemplate}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Template Excel
-              </button>
+              {canEditOperational && (
+                <button
+                  type="button"
+                  onClick={downloadTandaTerimaTemplate}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Template Excel
+                </button>
+              )}
             </div>
           </div>
 
@@ -482,7 +543,9 @@ export function TandaTerimaModule() {
                 <span className="text-red-700 font-semibold">{editError}</span>
               ) : isEditing ? (
                 <span className="text-amber-700 font-medium">
-                  Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, Keterangan, atau hapus baris, lalu klik Save.
+                  {canDeleteData
+                    ? 'Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, Keterangan, atau hapus baris, lalu klik Save.'
+                    : 'Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, atau Keterangan, lalu klik Save.'}
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5">
@@ -492,37 +555,39 @@ export function TandaTerimaModule() {
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {isEditing ? (
-                <>
+            {canEditOperational && (
+              <div className="flex items-center gap-2">
+                {isEditing ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleCancelEdit}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveEdit}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      Save
+                    </button>
+                  </>
+                ) : (
                   <button
                     type="button"
-                    onClick={handleCancelEdit}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={handleStartEdit}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <X className="w-3.5 h-3.5" />
-                    Batal
+                    <Pencil className="w-3.5 h-3.5 text-slate-600" />
+                    Edit
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleSaveEdit}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    Save
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleStartEdit}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5 text-slate-600" />
-                  Edit
-                </button>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
 
           <datalist id="tt-module-known-stores">
@@ -564,7 +629,7 @@ export function TandaTerimaModule() {
                     Keterangan
                   </th>
                   <th className="px-2 py-2.5 text-center whitespace-nowrap w-16">
-                    {isEditing ? 'Hapus' : 'Cetak'}
+                    {isEditing && canDeleteData ? 'Hapus' : 'Cetak'}
                   </th>
                 </tr>
               </thead>
@@ -592,7 +657,7 @@ export function TandaTerimaModule() {
                           <RotateCcw className="w-3.5 h-3.5" />
                           Reset Filter
                         </button>
-                      ) : (
+                      ) : canEditOperational ? (
                         <div className="inline-flex items-center gap-2">
                           <button
                             type="button"
@@ -611,7 +676,7 @@ export function TandaTerimaModule() {
                             Import Excel
                           </button>
                         </div>
-                      )}
+                      ) : null}
                     </td>
                   </tr>
                 ) : (
@@ -791,9 +856,9 @@ export function TandaTerimaModule() {
                           )}
                         </td>
 
-                        {/* 10. Hapus (Edit mode) / Cetak TT (Read-only mode) */}
+                        {/* 10. Hapus (Edit mode & Administrator) / Cetak TT */}
                         <td className="px-2 py-2 text-center">
-                          {isEditing ? (
+                          {isEditing && canDeleteData ? (
                             <button
                               type="button"
                               onClick={() => handleDeleteDraftRow(row.id)}
@@ -862,15 +927,17 @@ export function TandaTerimaModule() {
       </div>
 
       {/* 4. Panel / Drawer Form ADD (Kanan) */}
-      <AddTandaTerimaDrawer
-        open={showAddDrawer}
-        existingItems={items}
-        onClose={() => setShowAddDrawer(false)}
-        onSave={handleSaveNewTandaTerima}
-      />
+      {canEditOperational && (
+        <AddTandaTerimaDrawer
+          open={showAddDrawer}
+          existingItems={items}
+          onClose={() => setShowAddDrawer(false)}
+          onSave={handleSaveNewTandaTerima}
+        />
+      )}
 
       {/* 5. Modal Import Excel/CSV */}
-      {showImportModal && (
+      {canEditOperational && showImportModal && (
         <ImportTandaTerimaModal
           onClose={() => setShowImportModal(false)}
           onImport={handleImportTandaTerima}

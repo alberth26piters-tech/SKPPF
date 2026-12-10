@@ -163,7 +163,20 @@ interface ChunkPacket {
 }
 
 let isApplyingRemoteSnapshot = false;
+let firestoreWriteAllowed = false;
 const debounceTimers = new Map<string, number>();
+
+/**
+ * Enforce role-based write guard at the sync layer:
+ * Only authenticated Admin sessions may push operational writes to Firestore.
+ */
+export function setFirestoreWriteAllowed(allowed: boolean): void {
+  firestoreWriteAllowed = allowed;
+  if (!allowed) {
+    debounceTimers.forEach((timerId) => window.clearTimeout(timerId));
+    debounceTimers.clear();
+  }
+}
 
 // In-memory cache of chunks per storage key so delta updates merge cleanly without re-reading unchanged chunks
 const memoryChunkMap = new Map<string, Map<number, unknown[]>>();
@@ -658,6 +671,7 @@ function recomputeCachedChunkCount(): void {
  */
 export function notifySkppfStorageChange(key: string): void {
   if (isApplyingRemoteSnapshot) return;
+  if (!firestoreWriteAllowed) return;
   if (!SYNCED_KEY_SET.has(key)) return;
 
   const existingTimer = debounceTimers.get(key);
@@ -1068,6 +1082,10 @@ export async function pushAllLocalDataToCloud(options?: {
   writesPerformed: number;
   failedKeys: string[];
 }> {
+  if (!firestoreWriteAllowed) {
+    return { uploadedCount: 0, writesPerformed: 0, failedKeys: [] };
+  }
+
   let uploadedCount = 0;
   let totalWrites = 0;
   const failedKeys: string[] = [];

@@ -17,6 +17,7 @@ import {
   Truck,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { loadCutoffAuditDate, saveCutoffAuditDate } from '../../data/auditStorage';
 import { MenuKey } from '../../types/navigation';
 import { buildBerandaSummary } from '../../utils/berandaAudit';
@@ -38,6 +39,7 @@ export function BerandaModule({
   onFollowUpPending,
   onProcessSetoranDelivery,
 }: BerandaModuleProps) {
+  const { canEditOperational } = useAuth();
   const [activeTab, setActiveTab] = useState<BerandaTab>('monitoring');
   const [cutoffDate, setCutoffDate] = useState<string>(() => loadCutoffAuditDate());
   const [refreshTick, setRefreshTick] = useState(0);
@@ -63,6 +65,7 @@ export function BerandaModule({
   };
 
   const handleCutoffChange = (nextIso: string) => {
+    if (!canEditOperational) return;
     setCutoffDate(nextIso);
     saveCutoffAuditDate(nextIso);
     triggerNotice(
@@ -146,24 +149,32 @@ export function BerandaModule({
             >
               Cutoff Audit:
             </label>
-            <input
-              id="beranda-cutoff-date"
-              type="date"
-              value={cutoffDate}
-              onChange={(e) => handleCutoffChange(e.target.value)}
-              title="Tgl Mulai Audit Nomor Urut (Cutoff Saldo Awal)"
-              className="text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded px-2 py-0.5 focus:outline-none focus:ring-2 focus:ring-blue-600"
-            />
-            {cutoffDate && (
-              <button
-                type="button"
-                onClick={() => handleCutoffChange('')}
-                title="Kosongkan tanggal cutoff"
-                aria-label="Kosongkan tanggal cutoff"
-                className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+            {canEditOperational ? (
+              <>
+                <input
+                  id="beranda-cutoff-date"
+                  type="date"
+                  value={cutoffDate}
+                  onChange={(e) => handleCutoffChange(e.target.value)}
+                  title="Tgl Mulai Audit Nomor Urut (Cutoff Saldo Awal)"
+                  className="text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded px-2 py-0.5 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                {cutoffDate && (
+                  <button
+                    type="button"
+                    onClick={() => handleCutoffChange('')}
+                    title="Kosongkan tanggal cutoff"
+                    aria-label="Kosongkan tanggal cutoff"
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            ) : (
+              <span className="text-xs font-mono font-semibold text-slate-800 px-1">
+                {cutoffDate ? formatDateDDMMYYYY(cutoffDate) : 'Semua Data'}
+              </span>
             )}
           </div>
 

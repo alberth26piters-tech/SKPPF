@@ -14,6 +14,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
   loadFakturPendingStatusMap,
@@ -30,7 +31,9 @@ import {
 } from '../../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { buildFieldDiffSummary, recordAuditLog } from '../../services/auditLogService';
 import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
+import { AuditFieldDef } from '../../types/auditLog';
 import {
   FakturPendingManualStatus,
   FakturPendingRow,
@@ -60,6 +63,13 @@ interface RowEditDraft {
   status: FakturPendingManualStatus;
 }
 
+const PENDING_ROW_AUDIT_FIELDS: AuditFieldDef<RowEditDraft>[] = [
+  { key: 'status', label: 'Status', type: 'text' },
+  { key: 'keteranganPending', label: 'Keterangan Pending', type: 'text' },
+  { key: 'keteranganBarang', label: 'Keterangan Barang', type: 'text' },
+  { key: 'ketJumlahPending', label: 'Ket Jumlah Pending', type: 'text' },
+];
+
 interface FakturPendingModuleProps {
   initialSearchQuery?: string;
 }
@@ -75,6 +85,7 @@ function formatReloadTeamLabel(dTeam: string, rit?: string): string {
 }
 
 export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleProps) {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [deliveryList, setDeliveryList] = useState(() => loadDeliveryFromStorage());
   const [penjualanList, setPenjualanList] = useState(() => loadPenjualanFromStorage());
   const [setoranList, setSetoranList] = useState(() => loadSetoranPengantaranFromStorage());
@@ -225,7 +236,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   );
 
   const handleStartRowEdit = (row: FakturPendingRow) => {
-    if (row.status === 'Selesai') return;
+    if (!canEditOperational || row.status === 'Selesai') return;
     setEditingDrafts((prev) => ({
       ...prev,
       [row.key]: {
@@ -264,6 +275,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   };
 
   const handleSaveRow = (row: FakturPendingRow) => {
+    if (!canEditOperational) return;
     const draft = editingDrafts[row.key];
     if (!draft) return;
 
@@ -276,6 +288,20 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       keteranganBarang: draft.keteranganBarang.trim(),
       ketJumlahPending: draft.ketJumlahPending.trim(),
     };
+
+    const beforeDraft: RowEditDraft = {
+      keteranganPending: row.keteranganPending,
+      keteranganBarang: row.keteranganBarang,
+      ketJumlahPending: row.ketJumlahPending,
+      status: statusMap[row.key]?.status === 'Selesai' ? 'Selesai' : 'Masih Pending',
+    };
+    const afterDraft: RowEditDraft = {
+      keteranganPending: record.keteranganPending,
+      keteranganBarang: record.keteranganBarang,
+      ketJumlahPending: record.ketJumlahPending,
+      status: record.status,
+    };
+    const diffSummary = buildFieldDiffSummary(beforeDraft, afterDraft, PENDING_ROW_AUDIT_FIELDS);
 
     const nextMap = upsertFakturPendingStatus(record);
     setStatusMap(nextMap);
@@ -291,6 +317,15 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       setOpeningPendingList(updatedOpening);
     }
 
+    if (diffSummary) {
+      void recordAuditLog({
+        modul: 'Pending',
+        aksi: 'EDIT',
+        referensi: `${row.noFaktur} (${row.namaToko})`,
+        ringkasanPerubahan: diffSummary,
+      });
+    }
+
     handleCancelRowEdit(row.key);
     const effectiveStatusLabel =
       record.status === 'Selesai'
@@ -302,10 +337,16 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   };
 
   const handleDeleteOpeningRow = (row: FakturPendingRow) => {
-    if (!row.deliveryId.startsWith('awal_')) return;
+    if (!canDeleteData || !row.deliveryId.startsWith('awal_')) return;
     const openingId = row.deliveryId.slice('awal_'.length);
     const updatedOpening = deleteOpeningPendingItem(openingId);
     setOpeningPendingList(updatedOpening);
+    void recordAuditLog({
+      modul: 'Pending',
+      aksi: 'HAPUS',
+      referensi: `${row.noFaktur} (${row.namaToko})`,
+      ringkasanPerubahan: `Faktur pending saldo awal dihapus (Divisi: ${row.divisi}; Jumlah Pending: ${formatNominal(row.jumlahPending)})`,
+    });
     handleCancelRowEdit(row.key);
     triggerNotice(`Data Saldo Awal pending ${row.noFaktur} berhasil dihapus.`);
   };
@@ -317,17 +358,26 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     skippedDuplicates: number,
     addedDivisiCount?: number
   ) => {
+    if (!canEditOperational) return;
+    const safeMode: 'append' | 'replace' = canDeleteData ? mode : 'append';
     const { batchId, taggedItems } = recordModuleImportBatch<OpeningPendingItem>({
       modul: 'Faktur Pending',
       fileName,
       importedItems: imported,
-      mode,
+      mode: safeMode,
       previousSnapshot: openingPendingList,
       storageKey: FAKTUR_PENDING_AWAL_STORAGE_KEY,
     });
-    const nextList = mode === 'replace' ? taggedItems : [...openingPendingList, ...taggedItems];
+    const nextList = safeMode === 'replace' ? taggedItems : [...openingPendingList, ...taggedItems];
     saveOpeningPendingItems(nextList);
     setOpeningPendingList(nextList);
+    const totalPendingImported = taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+    void recordAuditLog({
+      modul: 'Pending',
+      aksi: 'IMPORT',
+      referensi: `${batchId} · ${fileName}`,
+      ringkasanPerubahan: `Import ${taggedItems.length} Faktur Pending Saldo Awal (Mode: ${safeMode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalPendingImported)})`,
+    });
     if (addedDivisiCount && addedDivisiCount > 0) {
       setMasterDivisi(loadMasterDivisi());
     }
@@ -388,23 +438,27 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
             </span>
           )}
 
-          <button
-            type="button"
-            onClick={downloadFakturPendingTemplate}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-            Template Excel
-          </button>
+          {canEditOperational && (
+            <>
+              <button
+                type="button"
+                onClick={downloadFakturPendingTemplate}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                Template Excel
+              </button>
 
-          <button
-            type="button"
-            onClick={() => setIsImportModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Import
-          </button>
+              <button
+                type="button"
+                onClick={() => setIsImportModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -579,7 +633,9 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
 
                 {/* 9. Status Pengantaran & Aksi (Print hanya menampilkan Status Pengantaran) */}
                 <th className="px-3 py-2.5 text-center bg-slate-100 text-slate-700 whitespace-nowrap min-w-[235px]">
-                  <span className="print:hidden">Status / Aksi</span>
+                  <span className="print:hidden">
+                    {canEditOperational ? 'Status / Aksi' : 'Status Pengantaran'}
+                  </span>
                   <span className="hidden print:inline">Status Pengantaran</span>
                 </th>
               </tr>
@@ -604,7 +660,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
               ) : (
                 filteredRows.map((row, idx) => {
                   const draft = editingDrafts[row.key];
-                  const isRowEditing = Boolean(draft);
+                  const isRowEditing = canEditOperational && Boolean(draft);
                   const isSettled = row.status === 'Selesai';
                   const isInDelivery = row.status === 'Dalam Pengantaran';
 
@@ -775,7 +831,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                               >
                                 <X className="w-3.5 h-3.5" />
                               </button>
-                              {row.deliveryId.startsWith('awal_') && (
+                              {canDeleteData && row.deliveryId.startsWith('awal_') && (
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteOpeningRow(row)}
@@ -848,20 +904,22 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                               )}
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => handleStartRowEdit(row)}
-                              disabled={isSettled}
-                              title={
-                                isSettled
-                                  ? 'Faktur berstatus Selesai tidak dapat diedit'
-                                  : `Edit keterangan ${row.noFaktur}`
-                              }
-                              className="no-print inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed border border-slate-300 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              Edit
-                            </button>
+                            {canEditOperational && (
+                              <button
+                                type="button"
+                                onClick={() => handleStartRowEdit(row)}
+                                disabled={isSettled}
+                                title={
+                                  isSettled
+                                    ? 'Faktur berstatus Selesai tidak dapat diedit'
+                                    : `Edit keterangan ${row.noFaktur}`
+                                }
+                                className="no-print inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed border border-slate-300 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                Edit
+                              </button>
+                            )}
                           </div>
                         )}
                       </td>
@@ -888,7 +946,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
         </div>
       </div>
 
-      {isImportModalOpen && (
+      {canEditOperational && isImportModalOpen && (
         <ImportFakturPendingModal
           existingItems={openingPendingList}
           existingSetoranFakturSet={existingSetoranPendingFakturSet}

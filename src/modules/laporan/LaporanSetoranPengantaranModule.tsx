@@ -18,11 +18,14 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import { loadMasterKas } from '../../data/masterDataStorage';
 import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from '../../data/setoranPengantaranStorage';
+import { diffAndLogRecordList } from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import {
   computeSetoranSaldo,
   SetoranNumericField,
@@ -42,7 +45,21 @@ const NUMERIC_COLUMNS: { key: SetoranNumericField; label: string }[] = [
   { key: 'aje', label: 'Aje' },
 ];
 
+const LAP_SETORAN_PENGANTARAN_AUDIT_FIELDS: AuditFieldDef<SetoranPengantaranItem>[] = [
+  { key: 'tglSetor', label: 'Tgl Setor', type: 'date' },
+  { key: 'pending', label: 'Pending', type: 'currency' },
+  { key: 'retur', label: 'Retur', type: 'currency' },
+  { key: 'kredit', label: 'Kredit', type: 'currency' },
+  { key: 'tunai', label: 'Tunai', type: 'currency' },
+  { key: 'transfer', label: 'Transfer', type: 'currency' },
+  { key: 'cek', label: 'Cek', type: 'currency' },
+  { key: 'aje', label: 'Aje', type: 'currency' },
+  { key: 'kas', label: 'Kas', type: 'text' },
+  { key: 'ketPending', label: 'Ket Pending', type: 'text' },
+];
+
 export function LaporanSetoranPengantaranModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [allStoredItems, setAllStoredItems] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
   );
@@ -319,7 +336,7 @@ export function LaporanSetoranPengantaranModule() {
   }, [activeRows]);
 
   const handleStartEdit = () => {
-    if (!hasSearched || rows.length === 0) return;
+    if (!canEditOperational || !hasSearched || rows.length === 0) return;
     setMasterKas(loadMasterKas());
     setDraftRows(rows.map((r) => ({ ...r })));
     setDeletedDeliveryIds([]);
@@ -335,6 +352,7 @@ export function LaporanSetoranPengantaranModule() {
   };
 
   const handleSaveEdit = () => {
+    if (!canEditOperational) return;
     const sanitized: SetoranPengantaranItem[] = draftRows.map((row) => ({
       ...row,
       pending: Math.max(0, Math.round(Number(row.pending) || 0)),
@@ -349,7 +367,7 @@ export function LaporanSetoranPengantaranModule() {
     }));
 
     // Merge updates & explicit deletions cleanly without disturbing records outside active filter
-    const deletedSet = new Set(deletedDeliveryIds);
+    const deletedSet = new Set(canDeleteData ? deletedDeliveryIds : []);
     const updatedByDeliveryId = new Map<string, SetoranPengantaranItem>();
     sanitized.forEach((item) => {
       updatedByDeliveryId.set(item.deliveryId, item);
@@ -372,6 +390,16 @@ export function LaporanSetoranPengantaranModule() {
 
     saveSetoranPengantaranToStorage(merged);
     syncDeliveryStatusesFromSetoran(merged);
+    diffAndLogRecordList({
+      modul: 'Setoran Pengantaran',
+      beforeItems: rows,
+      afterItems: sanitized,
+      getId: (r) => r.deliveryId,
+      getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+      fields: LAP_SETORAN_PENGANTARAN_AUDIT_FIELDS,
+      formatDeletedSummary: (r) =>
+        `Setoran pengantaran dihapus via Laporan (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic})`,
+    });
     setAllStoredItems(merged);
     setRows(sanitized);
     setDraftRows([]);
@@ -533,6 +561,7 @@ export function LaporanSetoranPengantaranModule() {
   };
 
   const handleDeleteDraftRow = (deliveryId: string) => {
+    if (!canDeleteData) return;
     setDraftRows((prev) => prev.filter((row) => row.deliveryId !== deliveryId));
     setDeletedDeliveryIds((prev) =>
       prev.includes(deliveryId) ? prev : [...prev, deliveryId]
@@ -552,6 +581,7 @@ export function LaporanSetoranPengantaranModule() {
   };
 
   const canExport = hasSearched && activeRows.length > 0;
+  const showDeleteCol = isEditing && canDeleteData;
 
   return (
     <div className="flex flex-col flex-1 min-h-full">
@@ -785,7 +815,9 @@ export function LaporanSetoranPengantaranModule() {
               <span className="text-xs text-slate-500">
                 {isEditing ? (
                   <span className="text-amber-800 font-medium">
-                    Mode Edit aktif — koreksi nominal, Kas, Ket Pending, atau hapus baris, lalu klik Save.
+                    {canDeleteData
+                      ? 'Mode Edit aktif — koreksi nominal, Kas, Ket Pending, atau hapus baris, lalu klik Save.'
+                      : 'Mode Edit aktif — koreksi nominal, Kas, atau Ket Pending, lalu klik Save.'}
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5">
@@ -797,84 +829,86 @@ export function LaporanSetoranPengantaranModule() {
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {isEditing ? (
-              <>
-                <button
-                  type="button"
-                  onClick={handleBulkSetAllTunai}
-                  disabled={draftRows.length === 0}
-                  title="Isi otomatis sisa Saldo ke kolom Tunai untuk seluruh faktur hasil pencarian"
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  Set Semua Tunai
-                </button>
-                <button
-                  type="button"
-                  onClick={handleBulkResetZero}
-                  disabled={draftRows.length === 0}
-                  title="Kembalikan seluruh nominal pelunasan ke 0"
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Reset 0
-                </button>
-                <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-blue-50/75 border border-blue-200 rounded-md">
-                  <label
-                    htmlFor="lsp-bulk-kas"
-                    className="text-xs font-semibold text-blue-900 whitespace-nowrap"
+          {canEditOperational && (
+            <div className="flex flex-wrap items-center gap-2">
+              {isEditing ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleBulkSetAllTunai}
+                    disabled={draftRows.length === 0}
+                    title="Isi otomatis sisa Saldo ke kolom Tunai untuk seluruh faktur hasil pencarian"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 disabled:text-slate-400 disabled:bg-slate-50 disabled:cursor-not-allowed border border-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    Set Semua Kas
-                  </label>
-                  <select
-                    id="lsp-bulk-kas"
-                    value={bulkKasValue}
-                    onChange={(e) => handleBulkSetKas(e.target.value)}
-                    aria-label="Set Semua Kas untuk seluruh faktur hasil pencarian"
-                    className="px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 cursor-pointer"
+                    <Zap className="w-3.5 h-3.5" />
+                    Set Semua Tunai
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBulkResetZero}
+                    disabled={draftRows.length === 0}
+                    title="Kembalikan seluruh nominal pelunasan ke 0"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <option value="">-- Pilih Kas --</option>
-                    {bulkKasValue && !masterKas.includes(bulkKasValue) && (
-                      <option value={bulkKasValue}>{bulkKasValue}</option>
-                    )}
-                    {masterKas.map((kasOpt) => (
-                      <option key={kasOpt} value={kasOpt}>
-                        {kasOpt}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Reset 0
+                  </button>
+                  <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-blue-50/75 border border-blue-200 rounded-md">
+                    <label
+                      htmlFor="lsp-bulk-kas"
+                      className="text-xs font-semibold text-blue-900 whitespace-nowrap"
+                    >
+                      Set Semua Kas
+                    </label>
+                    <select
+                      id="lsp-bulk-kas"
+                      value={bulkKasValue}
+                      onChange={(e) => handleBulkSetKas(e.target.value)}
+                      aria-label="Set Semua Kas untuk seluruh faktur hasil pencarian"
+                      className="px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 cursor-pointer"
+                    >
+                      <option value="">-- Pilih Kas --</option>
+                      {bulkKasValue && !masterKas.includes(bulkKasValue) && (
+                        <option value={bulkKasValue}>{bulkKasValue}</option>
+                      )}
+                      {masterKas.map((kasOpt) => (
+                        <option key={kasOpt} value={kasOpt}>
+                          {kasOpt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveEdit}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelEdit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleStartEdit}
+                  disabled={!hasSearched || rows.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
-                  Batal
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEdit}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartEdit}
-                disabled={!hasSearched || rows.length === 0}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                Edit
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 4. Tabel Laporan Setoran Pengantaran (15 Kolom — tidak tampil sebelum Search diklik) */}
@@ -928,7 +962,7 @@ export function LaporanSetoranPengantaranModule() {
                     <th className="px-2.5 py-2.5 text-left bg-amber-200/85 text-amber-950 border-r border-amber-300/90 whitespace-nowrap w-48">
                       Ket Pending
                     </th>
-                    {isEditing && (
+                    {showDeleteCol && (
                       <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 whitespace-nowrap w-14">
                         Hapus
                       </th>
@@ -940,7 +974,7 @@ export function LaporanSetoranPengantaranModule() {
                   {activeRows.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={isEditing ? 16 : 15}
+                        colSpan={showDeleteCol ? 16 : 15}
                         className="px-6 py-12 text-center text-slate-500"
                       >
                         <p className="text-sm font-medium text-slate-700 mb-1">
@@ -1112,8 +1146,8 @@ export function LaporanSetoranPengantaranModule() {
                           {/* 15. Ket Pending (Header Kuning) */}
                           <td
                             className={`px-2 py-1.5 ${
-                              isEditing ? 'bg-amber-50/50 border-r border-slate-200' : ''
-                            }`}
+                              isEditing ? 'bg-amber-50/50' : ''
+                            }${showDeleteCol ? ' border-r border-slate-200' : ''}`}
                           >
                             {isEditing ? (
                               <input
@@ -1135,8 +1169,8 @@ export function LaporanSetoranPengantaranModule() {
                             )}
                           </td>
 
-                          {/* Hapus (Mode Edit) */}
-                          {isEditing && (
+                          {/* Hapus (Mode Edit - khusus Administrator) */}
+                          {showDeleteCol && (
                             <td className="px-2 py-1.5 text-center">
                               <button
                                 type="button"
@@ -1192,7 +1226,7 @@ export function LaporanSetoranPengantaranModule() {
                     >
                       {formatNominal(totals.saldo)}
                     </td>
-                    <td colSpan={isEditing ? 3 : 2} className="px-2.5 py-2.5" />
+                    <td colSpan={showDeleteCol ? 3 : 2} className="px-2.5 py-2.5" />
                   </tr>
                 </tfoot>
               </table>

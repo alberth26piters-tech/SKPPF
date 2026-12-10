@@ -16,12 +16,14 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   deleteSetoranPengantaranByMuatanGroup,
   loadSetoranPengantaranFromStorage,
 } from '../../data/setoranPengantaranStorage';
+import { recordAuditLog } from '../../services/auditLogService';
 import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
@@ -63,6 +65,7 @@ interface SetoranPengantaranModuleProps {
 export function SetoranPengantaranModule({
   initialSelectedGroupKey,
 }: SetoranPengantaranModuleProps = {}) {
+  const { canDeleteData } = useAuth();
   // Live Delivery, Penjualan (for dynamic Kanvas linking) & saved Setoran data
   const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>(() =>
     loadDeliveryFromStorage()
@@ -402,7 +405,7 @@ export function SetoranPengantaranModule({
   };
 
   const handleConfirmDeleteGroupSetoran = () => {
-    if (!confirmDeleteMuatan) return;
+    if (!canDeleteData || !confirmDeleteMuatan) return;
     const { remaining, removedCount } = deleteSetoranPengantaranByMuatanGroup(
       confirmDeleteMuatan.deliveryIds,
       confirmDeleteMuatan
@@ -418,6 +421,15 @@ export function SetoranPengantaranModule({
 
     if (selectedGroupKey === confirmDeleteMuatan.groupKey) {
       setDetailSyncVersion((v) => v + 1);
+    }
+
+    if (removedCount > 0) {
+      void recordAuditLog({
+        modul: 'Setoran Pengantaran',
+        aksi: 'HAPUS',
+        referensi: `${confirmDeleteMuatan.pic} · ${confirmDeleteMuatan.rit} · ${confirmDeleteMuatan.divisi} (${formatDateDDMMYYYY(confirmDeleteMuatan.tglMuat)})`,
+        ringkasanPerubahan: `Seluruh setoran muatan dihapus (${removedCount} faktur; Total Nilai Muatan: ${formatNominal(confirmDeleteMuatan.totalMuatan)})`,
+      });
     }
 
     triggerNotice(
@@ -782,17 +794,26 @@ export function SetoranPengantaranModule({
                     <th className="px-2.5 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-28">
                       Saldo
                     </th>
-                    <th className="px-2.5 py-2.5 text-center border-r border-slate-200 whitespace-nowrap w-32">
+                    <th
+                      className={`px-2.5 py-2.5 text-center whitespace-nowrap w-32 ${
+                        canDeleteData ? 'border-r border-slate-200' : ''
+                      }`}
+                    >
                       Status
                     </th>
-                    <th className="px-2.5 py-2.5 text-center whitespace-nowrap w-32">Aksi</th>
+                    {canDeleteData && (
+                      <th className="px-2.5 py-2.5 text-center whitespace-nowrap w-32">Aksi</th>
+                    )}
                   </tr>
                 </thead>
 
                 <tbody className="divide-y divide-slate-200">
                   {filteredMuatan.length === 0 ? (
                     <tr>
-                      <td colSpan={16} className="px-6 py-14 text-center text-slate-500">
+                      <td
+                        colSpan={canDeleteData ? 16 : 15}
+                        className="px-6 py-14 text-center text-slate-500"
+                      >
                         <p className="text-sm font-semibold text-slate-700 mb-1">
                           {allMuatanSummaries.length === 0
                             ? 'Belum ada data muatan dari modul Delivery.'
@@ -972,7 +993,11 @@ export function SetoranPengantaranModule({
                           </td>
 
                           {/* 15. Status */}
-                          <td className="px-2.5 py-2.5 border-r border-slate-200 text-center whitespace-nowrap">
+                          <td
+                            className={`px-2.5 py-2.5 text-center whitespace-nowrap ${
+                              canDeleteData ? 'border-r border-slate-200' : ''
+                            }`}
+                          >
                             {row.isAllMerged ? (
                               <span
                                 title={`Seluruh pengiriman pada muatan ini digabungkan ke faktur ${row.mergedFakturRefs?.join(', ') || '-'}`}
@@ -1002,25 +1027,27 @@ export function SetoranPengantaranModule({
                             )}
                           </td>
 
-                          {/* 16. Aksi: Hapus Setoran satu kelompok muatan */}
-                          <td className="px-2.5 py-2 text-center whitespace-nowrap">
-                            {row.savedSetoranCount > 0 ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setConfirmDeleteMuatan(row);
-                                }}
-                                title={`Hapus seluruh setoran (${row.savedSetoranCount} faktur) untuk ${row.pic}`}
-                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition-colors cursor-pointer whitespace-nowrap"
-                              >
-                                <Trash2 className="w-3 h-3 shrink-0" />
-                                Hapus Setoran
-                              </button>
-                            ) : (
-                              <span className="text-slate-300">-</span>
-                            )}
-                          </td>
+                          {/* 16. Aksi: Hapus Setoran satu kelompok muatan (Administrator only) */}
+                          {canDeleteData && (
+                            <td className="px-2.5 py-2 text-center whitespace-nowrap">
+                              {row.savedSetoranCount > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteMuatan(row);
+                                  }}
+                                  title={`Hapus seluruh setoran (${row.savedSetoranCount} faktur) untuk ${row.pic}`}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded transition-colors cursor-pointer whitespace-nowrap"
+                                >
+                                  <Trash2 className="w-3 h-3 shrink-0" />
+                                  Hapus Setoran
+                                </button>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                          )}
                         </tr>
                       );
                     })
@@ -1064,7 +1091,7 @@ export function SetoranPengantaranModule({
                     >
                       {formatNominal(summaryTotals.saldo)}
                     </td>
-                    <td colSpan={2} className="px-2.5 py-2.5" />
+                    <td colSpan={canDeleteData ? 2 : 1} className="px-2.5 py-2.5" />
                   </tr>
                 </tfoot>
               </table>
@@ -1122,8 +1149,8 @@ export function SetoranPengantaranModule({
         )}
       </div>
 
-      {/* Dialog Konfirmasi Hapus Setoran Satu Kelompok Muatan */}
-      {confirmDeleteMuatan && (
+      {/* Dialog Konfirmasi Hapus Setoran Satu Kelompok Muatan (Administrator only) */}
+      {canDeleteData && confirmDeleteMuatan && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
           role="dialog"

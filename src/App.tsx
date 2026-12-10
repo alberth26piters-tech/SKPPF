@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Header } from './components/Header';
+import { LoginScreen } from './components/LoginScreen';
 import { Sidebar } from './components/Sidebar';
+import { useAuth } from './context/AuthContext';
+import { HistoryEditModule } from './modules/audit-log/HistoryEditModule';
 import { BerandaModule } from './modules/beranda/BerandaModule';
 import { DeliveryModule } from './modules/delivery/DeliveryModule';
 import { ImportModule } from './modules/import/ImportModule';
@@ -19,7 +22,8 @@ import { SetoranPenagihanModule } from './modules/setoran/SetoranPenagihanModule
 import { SetoranPengantaranModule } from './modules/setoran/SetoranPengantaranModule';
 import { SetupModule } from './modules/setup/SetupModule';
 import { TandaTerimaModule } from './modules/tanda-terima/TandaTerimaModule';
-import { MenuKey } from './types/navigation';
+import { UserManagementModule } from './modules/users/UserManagementModule';
+import { canAccessMenu, MenuKey } from './types/navigation';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from './types/penjualan';
 import {
   CLOUD_SYNC_EVENT_NAME,
@@ -39,6 +43,7 @@ function loadCompanyName(): string {
 }
 
 export default function App() {
+  const { session, isAdministrator, canEditOperational, canManageUsers, logout } = useAuth();
   const [activeMenu, setActiveMenu] = useState<MenuKey>('beranda');
   const [focusedPendingFaktur, setFocusedPendingFaktur] = useState<string>('');
   const [focusedSetoranGroupKey, setFocusedSetoranGroupKey] = useState<string | null>(null);
@@ -50,6 +55,13 @@ export default function App() {
   useEffect(() => {
     document.title = `SKPPF - ${companyName}`;
   }, [companyName]);
+
+  // Redirect user automatically if active menu is outside their role's allowed menus
+  useEffect(() => {
+    if (session && !canAccessMenu(activeMenu, session.role)) {
+      setActiveMenu('beranda');
+    }
+  }, [session, activeMenu]);
 
   // Listen to real-time updates from Firestore and refresh active view safely
   useEffect(() => {
@@ -90,7 +102,12 @@ export default function App() {
     };
   }, []);
 
+  if (!session) {
+    return <LoginScreen companyName={companyName} />;
+  }
+
   const handleUpdateCompanyName = (newName: string) => {
+    if (!canEditOperational) return;
     setCompanyName(newName);
     try {
       localStorage.setItem(COMPANY_NAME_STORAGE_KEY, newName);
@@ -101,6 +118,9 @@ export default function App() {
   };
 
   const handleSelectMenu = (menu: MenuKey) => {
+    if (!canAccessMenu(menu, session.role)) {
+      return;
+    }
     if (pendingCloudRefreshRef.current) {
       pendingCloudRefreshRef.current = false;
       setCloudSyncVersion((v) => v + 1);
@@ -122,6 +142,12 @@ export default function App() {
   const handleProcessSetoranDelivery = (groupKey: string) => {
     setFocusedSetoranGroupKey(groupKey);
     setActiveMenu('setoran-pengantaran');
+  };
+
+  const handleLogout = () => {
+    setMobileMenuOpen(false);
+    setActiveMenu('beranda');
+    logout();
   };
 
   const renderActiveModule = () => {
@@ -167,15 +193,19 @@ export default function App() {
       case 'laporan-setoran-kas':
         return <LaporanSetoranKasModule />;
       case 'import':
-        return <ImportModule />;
+        return canEditOperational ? <ImportModule /> : null;
       case 'setup':
-        return (
+        return canEditOperational ? (
           <SetupModule
             companyName={companyName}
             onUpdateCompanyName={handleUpdateCompanyName}
             onDatabaseChanged={() => setCompanyName(loadCompanyName())}
           />
-        );
+        ) : null;
+      case 'manajemen-user':
+        return canManageUsers ? <UserManagementModule /> : null;
+      case 'history-edit':
+        return isAdministrator ? <HistoryEditModule /> : null;
     }
   };
 
@@ -183,12 +213,16 @@ export default function App() {
     <div className="h-screen flex flex-col bg-slate-100 text-slate-900 overflow-hidden">
       <Header
         companyName={companyName}
+        session={session}
+        onLogout={handleLogout}
         onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
       />
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <Sidebar
           activeMenu={activeMenu}
+          canEditOperational={canEditOperational}
+          canManageUsers={canManageUsers}
           onSelectMenu={handleSelectMenu}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
@@ -197,7 +231,13 @@ export default function App() {
         {/* Panel Kanan (Area Preview / Konten Utama) */}
         <main className="flex-1 min-w-0 min-h-0 p-3 sm:p-4 overflow-y-auto overflow-x-hidden flex flex-col">
           <div
-            key={activeMenu === 'setup' ? 'setup' : `v-${cloudSyncVersion}`}
+            key={
+              activeMenu === 'setup' ||
+              activeMenu === 'manajemen-user' ||
+              activeMenu === 'history-edit'
+                ? activeMenu
+                : `v-${cloudSyncVersion}`
+            }
             className="flex-1 min-h-full w-full max-w-full min-w-0 overflow-x-hidden bg-white border border-slate-300 rounded-lg flex flex-col"
           >
             {renderActiveModule()}

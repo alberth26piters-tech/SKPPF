@@ -11,6 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
   addMissingDivisiToMaster,
@@ -47,6 +48,7 @@ type InputSourceTab = 'file' | 'paste';
 type PreviewTab = 'valid' | 'duplicate';
 
 export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModalProps) {
+  const { canDeleteData } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [sourceTab, setSourceTab] = useState<InputSourceTab>('file');
   const [pastedText, setPastedText] = useState('');
@@ -434,17 +436,19 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
                     />
                     Tambahkan ke data
                   </label>
-                  <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="import-mode"
-                      value="replace"
-                      checked={importMode === 'replace'}
-                      onChange={() => setImportMode('replace')}
-                      className="accent-blue-700"
-                    />
-                    Ganti semua data
-                  </label>
+                  {canDeleteData && (
+                    <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="import-mode"
+                        value="replace"
+                        checked={importMode === 'replace'}
+                        onChange={() => setImportMode('replace')}
+                        className="accent-blue-700"
+                      />
+                      Ganti semua data
+                    </label>
+                  )}
                 </div>
               </div>
 

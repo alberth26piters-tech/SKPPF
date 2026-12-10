@@ -1,5 +1,6 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import {
   addMissingDivisiToMaster,
   findUnregisteredDivisi,
@@ -26,6 +27,7 @@ export function ImportTandaTerimaModal({
   onClose,
   onImport,
 }: ImportTandaTerimaModalProps) {
+  const { canDeleteData } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [fileName, setFileName] = useState('');
   const [parsedItems, setParsedItems] = useState<TandaTerimaItem[]>([]);
@@ -219,17 +221,19 @@ export function ImportTandaTerimaModal({
                     />
                     Tambahkan ke data
                   </label>
-                  <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="tt-import-mode"
-                      value="replace"
-                      checked={importMode === 'replace'}
-                      onChange={() => setImportMode('replace')}
-                      className="accent-blue-700"
-                    />
-                    Ganti semua data
-                  </label>
+                  {canDeleteData && (
+                    <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="tt-import-mode"
+                        value="replace"
+                        checked={importMode === 'replace'}
+                        onChange={() => setImportMode('replace')}
+                        className="accent-blue-700"
+                      />
+                      Ganti semua data
+                    </label>
+                  )}
                 </div>
               </div>
 

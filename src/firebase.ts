@@ -21,6 +21,8 @@ export interface FirebaseProjectConfig {
 
 export const FIREBASE_CONFIG_STORAGE_KEY = 'skppf_firebase_config';
 export const SKPPF_FIRESTORE_COLLECTION = 'skppf_data';
+export const SKPPF_USERS_COLLECTION = 'skppf_users';
+export const SKPPF_AUDIT_LOGS_COLLECTION = 'skppf_audit_logs';
 
 export const DEFAULT_FIREBASE_CONFIG: FirebaseProjectConfig = {
   apiKey: 'AIzaSyB0Na5aBJiM4KN7gqdNHvi0E2JtokkYD0g',

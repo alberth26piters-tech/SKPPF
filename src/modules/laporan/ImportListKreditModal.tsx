@@ -1,5 +1,6 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import {
   addMissingDivisiToMaster,
   findUnregisteredDivisi,
@@ -32,6 +33,7 @@ export function ImportListKreditModal({
   onClose,
   onImport,
 }: ImportListKreditModalProps) {
+  const { canDeleteData } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [fileName, setFileName] = useState('');
   const [parsedItems, setParsedItems] = useState<OpeningKreditItem[]>([]);
@@ -43,6 +45,8 @@ export function ImportListKreditModal({
   const [isParsing, setIsParsing] = useState(false);
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [autoAddDivisi, setAutoAddDivisi] = useState(true);
+
+  const effectiveMode: 'append' | 'replace' = canDeleteData ? importMode : 'append';
 
   const existingOpeningKeySet = useMemo(() => {
     const set = new Set<string>();
@@ -60,7 +64,7 @@ export function ImportListKreditModal({
     parsedItems.forEach((row) => {
       const key = makeOpeningFakturKey(row.noFaktur);
       const dupInSetoran = existingSetoranFakturSet.has(key);
-      const dupInOpening = importMode === 'append' && existingOpeningKeySet.has(key);
+      const dupInOpening = effectiveMode === 'append' && existingOpeningKeySet.has(key);
       if (dupInSetoran || dupInOpening) {
         dupCount += 1;
       } else {
@@ -69,7 +73,7 @@ export function ImportListKreditModal({
     });
 
     return { itemsToImport: fresh, existingDuplicateCount: dupCount };
-  }, [parsedItems, importMode, existingOpeningKeySet, existingSetoranFakturSet]);
+  }, [parsedItems, effectiveMode, existingOpeningKeySet, existingSetoranFakturSet]);
 
   const unregisteredDivisi = useMemo(() => {
     if (itemsToImport.length === 0) return [];
@@ -133,7 +137,7 @@ export function ImportListKreditModal({
       addedDivisiCount = unregisteredDivisi.length;
     }
     const totalDupSkipped = existingDuplicateCount + intraFileDuplicates;
-    onImport(itemsToImport, importMode, fileName, totalDupSkipped, addedDivisiCount);
+    onImport(itemsToImport, effectiveMode, fileName, totalDupSkipped, addedDivisiCount);
     onClose();
   };
 
@@ -266,22 +270,24 @@ export function ImportListKreditModal({
                     <input
                       type="radio"
                       name="lkImportMode"
-                      checked={importMode === 'append'}
+                      checked={effectiveMode === 'append'}
                       onChange={() => setImportMode('append')}
                       className="accent-blue-700"
                     />
                     Tambahkan ke Saldo Awal
                   </label>
-                  <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="lkImportMode"
-                      checked={importMode === 'replace'}
-                      onChange={() => setImportMode('replace')}
-                      className="accent-blue-700"
-                    />
-                    Ganti Saldo Awal Lama
-                  </label>
+                  {canDeleteData && (
+                    <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="lkImportMode"
+                        checked={effectiveMode === 'replace'}
+                        onChange={() => setImportMode('replace')}
+                        className="accent-blue-700"
+                      />
+                      Ganti Saldo Awal Lama
+                    </label>
+                  )}
                 </div>
               </div>
 

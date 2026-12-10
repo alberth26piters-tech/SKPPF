@@ -16,17 +16,32 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import {
   loadPengeluaranFromStorage,
   savePengeluaranToStorage,
 } from '../../data/kasTransaksiStorage';
 import { loadMasterKas } from '../../data/masterDataStorage';
+import {
+  diffAndLogRecordList,
+  recordAuditLog,
+  recordAuditLogsBatch,
+} from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import { PengeluaranItem } from '../../types/kasTransaksi';
 import { exportPengeluaranToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { AddPengeluaranDrawer } from './AddPengeluaranDrawer';
 
+const PENGELUARAN_AUDIT_FIELDS: AuditFieldDef<PengeluaranItem>[] = [
+  { key: 'tglSetor', label: 'Tgl Setor', type: 'date' },
+  { key: 'keterangan', label: 'Keterangan', type: 'text' },
+  { key: 'jumlah', label: 'Jumlah', type: 'currency' },
+  { key: 'kas', label: 'Kas', type: 'text' },
+];
+
 export function PengeluaranModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<PengeluaranItem[]>(() => loadPengeluaranFromStorage());
   const [masterKas] = useState<string[]>(() => loadMasterKas());
 
@@ -120,6 +135,16 @@ export function PengeluaranModule() {
 
     setItems(sanitized);
     savePengeluaranToStorage(sanitized);
+    diffAndLogRecordList({
+      modul: 'Pengeluaran',
+      beforeItems: items,
+      afterItems: sanitized,
+      getId: (r) => r.id,
+      getReferensi: (r) => `${r.keterangan} (${formatDateDDMMYYYY(r.tglSetor)})`,
+      fields: PENGELUARAN_AUDIT_FIELDS,
+      formatDeletedSummary: (r) =>
+        `Pengeluaran dihapus (Jumlah: ${formatNominal(r.jumlah)}; Kas: ${r.kas || '-'})`,
+    });
     setDraftItems([]);
     setIsEditing(false);
     triggerNotice('Perubahan data Pengeluaran berhasil disimpan.');
@@ -136,6 +161,7 @@ export function PengeluaranModule() {
   };
 
   const handleDeleteDraftRow = (id: string) => {
+    if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
   };
 
@@ -143,6 +169,26 @@ export function PengeluaranModule() {
     const updated = [...newItems, ...items];
     setItems(updated);
     savePengeluaranToStorage(updated);
+    if (newItems.length > 0) {
+      if (newItems.length <= 10) {
+        void recordAuditLogsBatch(
+          newItems.map((entry) => ({
+            modul: 'Pengeluaran',
+            aksi: 'TAMBAH',
+            referensi: `${entry.keterangan} (${formatDateDDMMYYYY(entry.tglSetor)})`,
+            ringkasanPerubahan: `Jumlah: ${formatNominal(entry.jumlah)}${entry.kas ? `; Kas: ${entry.kas}` : ''}`,
+          }))
+        );
+      } else {
+        const total = newItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+        void recordAuditLog({
+          modul: 'Pengeluaran',
+          aksi: 'TAMBAH',
+          referensi: `${newItems.length} transaksi pengeluaran`,
+          ringkasanPerubahan: `Total Pengeluaran: ${formatNominal(total)}`,
+        });
+      }
+    }
     if (isEditing) {
       setDraftItems(updated.map((row) => ({ ...row })));
     }
@@ -177,14 +223,18 @@ export function PengeluaranModule() {
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
         {/* Baris Tombol Utama Add & Export */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowAddDrawer(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Add
-          </button>
+          {canEditOperational ? (
+            <button
+              type="button"
+              onClick={() => setShowAddDrawer(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add
+            </button>
+          ) : (
+            <span className="text-xs font-medium text-slate-500">Mode Lihat (Read-only)</span>
+          )}
 
           <button
             type="button"
@@ -273,7 +323,9 @@ export function PengeluaranModule() {
           <div className="flex items-center gap-2 text-xs text-slate-500">
             {isEditing ? (
               <span className="text-amber-700 font-medium">
-                Mode Edit aktif — koreksi Tgl Setor, Keterangan, Jumlah, Kas, atau hapus baris, lalu klik Save.
+                {canDeleteData
+                  ? 'Mode Edit aktif — koreksi Tgl Setor, Keterangan, Jumlah, Kas, atau hapus baris, lalu klik Save.'
+                  : 'Mode Edit aktif — koreksi Tgl Setor, Keterangan, Jumlah, atau Kas, lalu klik Save.'}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5">
@@ -283,38 +335,40 @@ export function PengeluaranModule() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {isEditing ? (
-              <>
+          {canEditOperational && (
+            <div className="flex items-center gap-2">
+              {isEditing ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveEdit}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelEdit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleStartEdit}
+                  disabled={items.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
-                  Batal
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEdit}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartEdit}
-                disabled={items.length === 0}
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                Edit
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Tabel Utama Daftar Pengeluaran (4 Kolom persis) */}
@@ -332,7 +386,7 @@ export function PengeluaranModule() {
                   Jumlah
                 </th>
                 <th className="px-3 py-2.5 text-left whitespace-nowrap w-32">Kas</th>
-                {isEditing && (
+                {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
                   </th>
@@ -344,7 +398,7 @@ export function PengeluaranModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing ? 5 : 4}
+                    colSpan={isEditing && canDeleteData ? 5 : 4}
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -355,7 +409,9 @@ export function PengeluaranModule() {
                     <p className="text-xs text-slate-500 mb-4 max-w-md mx-auto">
                       {hasActiveFilter
                         ? 'Ubah kata kunci pencarian atau rentang Periode untuk melihat data lainnya.'
-                        : 'Klik tombol Add untuk mencatat pengeluaran operasional seperti uang jalan, BBM, bongkar muat, atau ATK.'}
+                        : canEditOperational
+                          ? 'Klik tombol Add untuk mencatat pengeluaran operasional seperti uang jalan, BBM, bongkar muat, atau ATK.'
+                          : 'Belum ada transaksi pengeluaran yang tercatat.'}
                     </p>
                     {hasActiveFilter ? (
                       <button
@@ -366,7 +422,7 @@ export function PengeluaranModule() {
                         <RotateCcw className="w-3.5 h-3.5" />
                         Reset Filter
                       </button>
-                    ) : (
+                    ) : canEditOperational ? (
                       <button
                         type="button"
                         onClick={() => setShowAddDrawer(true)}
@@ -375,7 +431,7 @@ export function PengeluaranModule() {
                         <Plus className="w-3.5 h-3.5" />
                         Add
                       </button>
-                    )}
+                    ) : null}
                   </td>
                 </tr>
               ) : (
@@ -472,8 +528,8 @@ export function PengeluaranModule() {
                       )}
                     </td>
 
-                    {/* Hapus (Mode Edit) */}
-                    {isEditing && (
+                    {/* Hapus (Mode Edit, Administrator only) */}
+                    {isEditing && canDeleteData && (
                       <td className="px-2 py-2 text-center border-l border-slate-200">
                         <button
                           type="button"
@@ -500,7 +556,7 @@ export function PengeluaranModule() {
                 <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap text-red-700">
                   {formatNominal(totalPengeluaran)}
                 </td>
-                <td colSpan={isEditing ? 2 : 1} className="px-3 py-2.5" />
+                <td colSpan={isEditing && canDeleteData ? 2 : 1} className="px-3 py-2.5" />
               </tr>
             </tfoot>
           </table>
@@ -520,11 +576,13 @@ export function PengeluaranModule() {
       </div>
 
       {/* Panel Form Add (Kanan — 4 Kolom Input Mendatar) */}
-      <AddPengeluaranDrawer
-        open={showAddDrawer}
-        onClose={() => setShowAddDrawer(false)}
-        onSave={handleSaveNewItems}
-      />
+      {canEditOperational && (
+        <AddPengeluaranDrawer
+          open={showAddDrawer}
+          onClose={() => setShowAddDrawer(false)}
+          onSave={handleSaveNewItems}
+        />
+      )}
     </div>
   );
 }

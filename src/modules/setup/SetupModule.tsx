@@ -13,6 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { loadCutoffAuditDate, saveCutoffAuditDate } from '../../data/auditStorage';
 import {
   loadMasterDivisi,
@@ -20,7 +21,9 @@ import {
   saveMasterDivisi,
   saveMasterKas,
 } from '../../data/masterDataStorage';
+import { recordAuditLog } from '../../services/auditLogService';
 import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
+import { AuditLogModule } from '../../types/auditLog';
 import { DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { getBackupReminderStatus, getLastBackupTimestamp } from '../../utils/backupRestore';
 import { formatDateDDMMYYYY } from '../../utils/format';
@@ -32,6 +35,7 @@ interface MasterListSectionProps {
   itemLabel: string;
   placeholder: string;
   items: string[];
+  canDelete?: boolean;
   onChangeItems: (next: string[]) => void;
 }
 
@@ -40,6 +44,7 @@ function MasterListSection({
   itemLabel,
   placeholder,
   items,
+  canDelete = true,
   onChangeItems,
 }: MasterListSectionProps) {
   const [isAdding, setIsAdding] = useState(false);
@@ -122,6 +127,7 @@ function MasterListSection({
   };
 
   const handleDelete = (idx: number) => {
+    if (!canDelete) return;
     const updated = items.filter((_, i) => i !== idx);
     onChangeItems(updated);
     setConfirmDeleteIndex(null);
@@ -276,7 +282,7 @@ function MasterListSection({
                       <span className="text-sm font-medium text-slate-800 truncate">{item}</span>
                     </div>
 
-                    {isConfirmingDelete ? (
+                    {canDelete && isConfirmingDelete ? (
                       <div className="flex items-center gap-1.5 shrink-0">
                         <span className="text-xs text-red-700 font-medium">Hapus?</span>
                         <button
@@ -305,18 +311,20 @@ function MasterListSection({
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConfirmDeleteIndex(idx);
-                            setEditingIndex(null);
-                          }}
-                          title={`Hapus ${item}`}
-                          aria-label={`Hapus ${item}`}
-                          className="inline-flex items-center justify-center w-7 h-7 rounded text-slate-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteIndex(idx);
+                              setEditingIndex(null);
+                            }}
+                            title={`Hapus ${item}`}
+                            aria-label={`Hapus ${item}`}
+                            className="inline-flex items-center justify-center w-7 h-7 rounded text-slate-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     )}
                   </>
@@ -343,6 +351,7 @@ export function SetupModule({
   onUpdateCompanyName,
   onDatabaseChanged,
 }: SetupModuleProps) {
+  const { canDeleteData } = useAuth();
   const [activeTab, setActiveTab] = useState<SetupTab>('general');
   const [nameInput, setNameInput] = useState(companyName);
   const [companyError, setCompanyError] = useState('');
@@ -354,6 +363,12 @@ export function SetupModule({
   const [backupReminderDue, setBackupReminderDue] = useState<boolean>(
     () => getBackupReminderStatus(getLastBackupTimestamp()).isOverdue
   );
+
+  useEffect(() => {
+    if (!canDeleteData && activeTab === 'backup') {
+      setActiveTab('general');
+    }
+  }, [canDeleteData, activeTab]);
 
   useEffect(() => {
     setNameInput(companyName);
@@ -384,6 +399,53 @@ export function SetupModule({
     }, 3000);
   };
 
+  const logMasterListChange = (
+    modul: AuditLogModule,
+    label: string,
+    prev: string[],
+    next: string[]
+  ) => {
+    if (next.length === prev.length + 1) {
+      const added = next.find((item) => !prev.includes(item)) ?? next[next.length - 1];
+      if (added) {
+        void recordAuditLog({
+          modul,
+          aksi: 'TAMBAH',
+          referensi: added,
+          ringkasanPerubahan: `${label} baru ditambahkan: ${added}`,
+        });
+      }
+      return;
+    }
+
+    if (next.length === prev.length - 1) {
+      const removed = prev.find((item) => !next.includes(item));
+      if (removed) {
+        void recordAuditLog({
+          modul,
+          aksi: 'HAPUS',
+          referensi: removed,
+          ringkasanPerubahan: `${label} dihapus: ${removed}`,
+        });
+      }
+      return;
+    }
+
+    if (next.length === prev.length) {
+      for (let i = 0; i < prev.length; i += 1) {
+        if (prev[i] !== next[i]) {
+          void recordAuditLog({
+            modul,
+            aksi: 'EDIT',
+            referensi: next[i],
+            ringkasanPerubahan: `Nama ${label}: ${prev[i]} → ${next[i]}`,
+          });
+          return;
+        }
+      }
+    }
+  };
+
   const handleSaveCompany = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = nameInput.trim();
@@ -392,6 +454,14 @@ export function SetupModule({
       return;
     }
     setCompanyError('');
+    if (trimmed !== companyName) {
+      void recordAuditLog({
+        modul: 'Setup',
+        aksi: 'EDIT',
+        referensi: 'Identitas Perusahaan',
+        ringkasanPerubahan: `Nama Perusahaan: ${companyName} → ${trimmed}`,
+      });
+    }
     onUpdateCompanyName(trimmed);
     triggerNotice('Nama Perusahaan berhasil diperbarui.');
   };
@@ -399,13 +469,30 @@ export function SetupModule({
   const handleResetCompany = () => {
     setNameInput(DEFAULT_COMPANY_NAME);
     setCompanyError('');
+    if (companyName !== DEFAULT_COMPANY_NAME) {
+      void recordAuditLog({
+        modul: 'Setup',
+        aksi: 'EDIT',
+        referensi: 'Identitas Perusahaan',
+        ringkasanPerubahan: `Nama Perusahaan: ${companyName} → ${DEFAULT_COMPANY_NAME}`,
+      });
+    }
     onUpdateCompanyName(DEFAULT_COMPANY_NAME);
     triggerNotice('Nama Perusahaan dikembalikan ke default.');
   };
 
   const handleSaveCutoffDate = (e: FormEvent) => {
     e.preventDefault();
+    const prevCutoff = loadCutoffAuditDate();
     saveCutoffAuditDate(cutoffAuditDate);
+    if (prevCutoff !== cutoffAuditDate) {
+      void recordAuditLog({
+        modul: 'Setup',
+        aksi: 'EDIT',
+        referensi: 'Tanggal Cutoff Audit',
+        ringkasanPerubahan: `Cutoff Audit: ${prevCutoff ? formatDateDDMMYYYY(prevCutoff) : '-'} → ${cutoffAuditDate ? formatDateDDMMYYYY(cutoffAuditDate) : '-'}`,
+      });
+    }
     triggerNotice(
       cutoffAuditDate
         ? `Tanggal mulai audit nomor urut ditetapkan: ${formatDateDDMMYYYY(cutoffAuditDate)}.`
@@ -414,18 +501,29 @@ export function SetupModule({
   };
 
   const handleClearCutoffDate = () => {
+    const prevCutoff = loadCutoffAuditDate();
     setCutoffAuditDate('');
     saveCutoffAuditDate('');
+    if (prevCutoff) {
+      void recordAuditLog({
+        modul: 'Setup',
+        aksi: 'EDIT',
+        referensi: 'Tanggal Cutoff Audit',
+        ringkasanPerubahan: `Cutoff Audit: ${formatDateDDMMYYYY(prevCutoff)} → -`,
+      });
+    }
     triggerNotice('Tanggal cutoff audit dikosongkan.');
   };
 
   const handleUpdateDivisi = (next: string[]) => {
+    logMasterListChange('Master Divisi', 'Divisi', divisiList, next);
     setDivisiList(next);
     saveMasterDivisi(next);
     triggerNotice('Master Data Divisi diperbarui.');
   };
 
   const handleUpdateKas = (next: string[]) => {
+    logMasterListChange('Master Kas', 'Kas', kasList, next);
     setKasList(next);
     saveMasterKas(next);
     triggerNotice('Master Data Kas diperbarui.');
@@ -472,29 +570,31 @@ export function SetupModule({
             Pengaturan Umum &amp; Master
           </button>
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'backup'}
-            onClick={() => {
-              setActiveTab('backup');
-              setBackupReminderDue(getBackupReminderStatus(getLastBackupTimestamp()).isOverdue);
-            }}
-            className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
-              activeTab === 'backup'
-                ? 'border-blue-700 text-blue-800'
-                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-            }`}
-          >
-            <Database className="w-4 h-4 shrink-0" />
-            Backup &amp; Restore Data
-            {backupReminderDue && (
-              <span
-                className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
-                title="Disarankan melakukan Backup data berkala"
-              />
-            )}
-          </button>
+          {canDeleteData && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'backup'}
+              onClick={() => {
+                setActiveTab('backup');
+                setBackupReminderDue(getBackupReminderStatus(getLastBackupTimestamp()).isOverdue);
+              }}
+              className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                activeTab === 'backup'
+                  ? 'border-blue-700 text-blue-800'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+              }`}
+            >
+              <Database className="w-4 h-4 shrink-0" />
+              Backup &amp; Restore Data
+              {backupReminderDue && (
+                <span
+                  className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                  title="Disarankan melakukan Backup data berkala"
+                />
+              )}
+            </button>
+          )}
           <button
             type="button"
             role="tab"
@@ -514,7 +614,7 @@ export function SetupModule({
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-5 space-y-6">
-        {activeTab === 'backup' ? (
+        {canDeleteData && activeTab === 'backup' ? (
           <BackupRestorePanel
             onNotify={(msg) => {
               triggerNotice(msg);
@@ -652,6 +752,7 @@ export function SetupModule({
             itemLabel="Divisi"
             placeholder="Ketik nama divisi baru..."
             items={divisiList}
+            canDelete={canDeleteData}
             onChangeItems={handleUpdateDivisi}
           />
 
@@ -660,6 +761,7 @@ export function SetupModule({
             itemLabel="Kas"
             placeholder="Ketik nama kas baru..."
             items={kasList}
+            canDelete={canDeleteData}
             onChangeItems={handleUpdateKas}
           />
         </div>

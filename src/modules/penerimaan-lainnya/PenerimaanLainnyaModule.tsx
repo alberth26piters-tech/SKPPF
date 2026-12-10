@@ -16,17 +16,34 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import {
   loadPenerimaanLainnyaFromStorage,
   savePenerimaanLainnyaToStorage,
 } from '../../data/kasTransaksiStorage';
 import { loadMasterKas } from '../../data/masterDataStorage';
+import {
+  diffAndLogRecordList,
+  recordAuditLog,
+  recordAuditLogsBatch,
+} from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import { PenerimaanLainnyaItem } from '../../types/kasTransaksi';
 import { exportPenerimaanLainnyaToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { AddPenerimaanLainnyaDrawer } from './AddPenerimaanLainnyaDrawer';
 
+const PENERIMAAN_LAIN_AUDIT_FIELDS: AuditFieldDef<PenerimaanLainnyaItem>[] = [
+  { key: 'tglSetor', label: 'Tgl Setor', type: 'date' },
+  { key: 'keterangan', label: 'Keterangan', type: 'text' },
+  { key: 'tunai', label: 'Tunai', type: 'currency' },
+  { key: 'transfer', label: 'Transfer', type: 'currency' },
+  { key: 'cek', label: 'Cek', type: 'currency' },
+  { key: 'kas', label: 'Kas', type: 'text' },
+];
+
 export function PenerimaanLainnyaModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<PenerimaanLainnyaItem[]>(() =>
     loadPenerimaanLainnyaFromStorage()
   );
@@ -131,6 +148,16 @@ export function PenerimaanLainnyaModule() {
 
     setItems(sanitized);
     savePenerimaanLainnyaToStorage(sanitized);
+    diffAndLogRecordList({
+      modul: 'Penerimaan Lain',
+      beforeItems: items,
+      afterItems: sanitized,
+      getId: (r) => r.id,
+      getReferensi: (r) => `${r.keterangan} (${formatDateDDMMYYYY(r.tglSetor)})`,
+      fields: PENERIMAAN_LAIN_AUDIT_FIELDS,
+      formatDeletedSummary: (r) =>
+        `Transaksi dihapus (Tunai: ${formatNominal(r.tunai)}; Transfer: ${formatNominal(r.transfer)}; Cek: ${formatNominal(r.cek)}; Kas: ${r.kas || '-'})`,
+    });
     setDraftItems([]);
     setIsEditing(false);
     triggerNotice('Perubahan data Penerimaan Lainnya berhasil disimpan.');
@@ -147,6 +174,7 @@ export function PenerimaanLainnyaModule() {
   };
 
   const handleDeleteDraftRow = (id: string) => {
+    if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
   };
 
@@ -154,6 +182,36 @@ export function PenerimaanLainnyaModule() {
     const updated = [...newItems, ...items];
     setItems(updated);
     savePenerimaanLainnyaToStorage(updated);
+    if (newItems.length > 0) {
+      if (newItems.length <= 10) {
+        void recordAuditLogsBatch(
+          newItems.map((entry) => ({
+            modul: 'Penerimaan Lain',
+            aksi: 'TAMBAH',
+            referensi: `${entry.keterangan} (${formatDateDDMMYYYY(entry.tglSetor)})`,
+            ringkasanPerubahan: [
+              entry.tunai ? `Tunai: ${formatNominal(entry.tunai)}` : '',
+              entry.transfer ? `Transfer: ${formatNominal(entry.transfer)}` : '',
+              entry.cek ? `Cek: ${formatNominal(entry.cek)}` : '',
+              entry.kas ? `Kas: ${entry.kas}` : '',
+            ]
+              .filter(Boolean)
+              .join('; ') || 'Transaksi penerimaan ditambahkan',
+          }))
+        );
+      } else {
+        const total = newItems.reduce(
+          (s, r) => s + (Number(r.tunai) || 0) + (Number(r.transfer) || 0) + (Number(r.cek) || 0),
+          0
+        );
+        void recordAuditLog({
+          modul: 'Penerimaan Lain',
+          aksi: 'TAMBAH',
+          referensi: `${newItems.length} transaksi penerimaan`,
+          ringkasanPerubahan: `Total Penerimaan: ${formatNominal(total)}`,
+        });
+      }
+    }
     if (isEditing) {
       setDraftItems(updated.map((row) => ({ ...row })));
     }
@@ -196,14 +254,18 @@ export function PenerimaanLainnyaModule() {
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
         {/* Baris Tombol Utama Add & Export */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowAddDrawer(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Add
-          </button>
+          {canEditOperational ? (
+            <button
+              type="button"
+              onClick={() => setShowAddDrawer(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add
+            </button>
+          ) : (
+            <span className="text-xs font-medium text-slate-500">Mode Lihat (Read-only)</span>
+          )}
 
           <button
             type="button"
@@ -292,7 +354,9 @@ export function PenerimaanLainnyaModule() {
           <div className="flex items-center gap-2 text-xs text-slate-500">
             {isEditing ? (
               <span className="text-amber-700 font-medium">
-                Mode Edit aktif — koreksi Tgl Setor, Keterangan, nominal, Kas, atau hapus baris, lalu klik Save.
+                {canDeleteData
+                  ? 'Mode Edit aktif — koreksi Tgl Setor, Keterangan, nominal, Kas, atau hapus baris, lalu klik Save.'
+                  : 'Mode Edit aktif — koreksi Tgl Setor, Keterangan, nominal, atau Kas, lalu klik Save.'}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5">
@@ -302,38 +366,40 @@ export function PenerimaanLainnyaModule() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {isEditing ? (
-              <>
+          {canEditOperational && (
+            <div className="flex items-center gap-2">
+              {isEditing ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveEdit}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelEdit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleStartEdit}
+                  disabled={items.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
-                  Batal
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEdit}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartEdit}
-                disabled={items.length === 0}
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                Edit
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Tabel Utama Daftar Penerimaan Lainnya (6 Kolom persis) */}
@@ -357,7 +423,7 @@ export function PenerimaanLainnyaModule() {
                   Cek
                 </th>
                 <th className="px-3 py-2.5 text-left whitespace-nowrap w-32">Kas</th>
-                {isEditing && (
+                {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
                   </th>
@@ -369,7 +435,7 @@ export function PenerimaanLainnyaModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing ? 7 : 6}
+                    colSpan={isEditing && canDeleteData ? 7 : 6}
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -380,7 +446,9 @@ export function PenerimaanLainnyaModule() {
                     <p className="text-xs text-slate-500 mb-4 max-w-md mx-auto">
                       {hasActiveFilter
                         ? 'Ubah kata kunci pencarian atau rentang Periode untuk melihat data lainnya.'
-                        : 'Klik tombol Add untuk mencatat transaksi penerimaan kas di luar faktur penjualan.'}
+                        : canEditOperational
+                          ? 'Klik tombol Add untuk mencatat transaksi penerimaan kas di luar faktur penjualan.'
+                          : 'Belum ada transaksi penerimaan lainnya yang tercatat.'}
                     </p>
                     {hasActiveFilter ? (
                       <button
@@ -391,7 +459,7 @@ export function PenerimaanLainnyaModule() {
                         <RotateCcw className="w-3.5 h-3.5" />
                         Reset Filter
                       </button>
-                    ) : (
+                    ) : canEditOperational ? (
                       <button
                         type="button"
                         onClick={() => setShowAddDrawer(true)}
@@ -400,7 +468,7 @@ export function PenerimaanLainnyaModule() {
                         <Plus className="w-3.5 h-3.5" />
                         Add
                       </button>
-                    )}
+                    ) : null}
                   </td>
                 </tr>
               ) : (
@@ -555,8 +623,8 @@ export function PenerimaanLainnyaModule() {
                       )}
                     </td>
 
-                    {/* Hapus (Mode Edit) */}
-                    {isEditing && (
+                    {/* Hapus (Mode Edit, Administrator only) */}
+                    {isEditing && canDeleteData && (
                       <td className="px-2 py-2 text-center border-l border-slate-200">
                         <button
                           type="button"
@@ -589,7 +657,7 @@ export function PenerimaanLainnyaModule() {
                 <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
                   {formatNominal(totals.cek)}
                 </td>
-                <td colSpan={isEditing ? 2 : 1} className="px-3 py-2.5" />
+                <td colSpan={isEditing && canDeleteData ? 2 : 1} className="px-3 py-2.5" />
               </tr>
             </tfoot>
           </table>
@@ -609,11 +677,13 @@ export function PenerimaanLainnyaModule() {
       </div>
 
       {/* Panel Form ADD (Kanan — 6 Kolom Input Mendatar) */}
-      <AddPenerimaanLainnyaDrawer
-        open={showAddDrawer}
-        onClose={() => setShowAddDrawer(false)}
-        onSave={handleSaveNewItems}
-      />
+      {canEditOperational && (
+        <AddPenerimaanLainnyaDrawer
+          open={showAddDrawer}
+          onClose={() => setShowAddDrawer(false)}
+          onSave={handleSaveNewItems}
+        />
+      )}
     </div>
   );
 }

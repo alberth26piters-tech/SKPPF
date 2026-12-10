@@ -19,10 +19,17 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage, saveDeliveryToStorage } from '../../data/deliveryStorage';
 import { recordModuleImportBatch } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { deleteSetoranPengantaranForDeliveries } from '../../data/setoranPengantaranStorage';
+import {
+  diffAndLogRecordList,
+  recordAuditLog,
+  recordAuditLogsBatch,
+} from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import {
   DELIVERY_KETERANGAN_SUGGESTIONS,
   DELIVERY_STORAGE_KEY,
@@ -51,7 +58,21 @@ import { AddDeliveryDrawer } from './AddDeliveryDrawer';
 import { ImportDeliveryModal } from './ImportDeliveryModal';
 import { TautkanFakturModal } from './TautkanFakturModal';
 
+const DELIVERY_AUDIT_FIELDS: AuditFieldDef<DeliveryItem>[] = [
+  { key: 'tglMuat', label: 'Tgl Muat', type: 'date' },
+  { key: 'rit', label: 'Rit', type: 'text' },
+  { key: 'pic', label: 'PIC', type: 'text' },
+  { key: 'dTeam', label: 'D Team', type: 'text' },
+  { key: 'divisi', label: 'Divisi', type: 'text' },
+  { key: 'noRekap', label: 'No Rekap', type: 'text' },
+  { key: 'noFaktur', label: 'No Faktur', type: 'text' },
+  { key: 'namaToko', label: 'Nama Toko', type: 'text' },
+  { key: 'jumlah', label: 'Jumlah', type: 'currency' },
+  { key: 'keterangan', label: 'Keterangan', type: 'text' },
+];
+
 export function DeliveryModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<DeliveryItem[]>(() => {
     const initial = loadDeliveryFromStorage();
     return syncDeliveryStatusesFromSetoran(undefined, initial).deliveries;
@@ -211,6 +232,16 @@ export function DeliveryModule() {
     }
 
     saveDeliveryToStorage(sanitized);
+    diffAndLogRecordList({
+      modul: 'Delivery',
+      beforeItems: items,
+      afterItems: sanitized,
+      getId: (r) => r.id,
+      getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+      fields: DELIVERY_AUDIT_FIELDS,
+      formatDeletedSummary: (r) =>
+        `Muatan dihapus (Tgl Muat: ${formatDateDDMMYYYY(r.tglMuat)}; ${r.rit}; PIC: ${r.pic}; Jumlah: ${formatNominal(r.jumlah)})`,
+    });
     const { deliveries: syncedAfterEdit } = syncDeliveryStatusesFromSetoran(undefined, sanitized);
     setItems(syncedAfterEdit);
     setDraftItems([]);
@@ -240,12 +271,34 @@ export function DeliveryModule() {
   };
 
   const handleDeleteDraftRow = (id: string) => {
+    if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
   };
 
   const handleSaveNewDelivery = (newEntries: DeliveryItem[]) => {
     const updated = [...newEntries, ...items];
     saveDeliveryToStorage(updated);
+    if (newEntries.length > 0) {
+      if (newEntries.length <= 10) {
+        void recordAuditLogsBatch(
+          newEntries.map((entry) => ({
+            modul: 'Delivery',
+            aksi: 'TAMBAH',
+            referensi: `${entry.noFaktur} (${entry.namaToko})`,
+            ringkasanPerubahan: `Tgl Muat: ${formatDateDDMMYYYY(entry.tglMuat)}; ${entry.rit}; PIC: ${entry.pic}; D Team: ${entry.dTeam}; Jumlah: ${formatNominal(entry.jumlah)}`,
+          }))
+        );
+      } else {
+        const firstEntry = newEntries[0];
+        const totalNominal = newEntries.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+        void recordAuditLog({
+          modul: 'Delivery',
+          aksi: 'TAMBAH',
+          referensi: `${firstEntry.rit} · ${firstEntry.pic} (${newEntries.length} faktur)`,
+          ringkasanPerubahan: `Tgl Muat: ${formatDateDDMMYYYY(firstEntry.tglMuat)}; D Team: ${firstEntry.dTeam}; Jumlah Faktur: ${newEntries.length}; Total: ${formatNominal(totalNominal)}`,
+        });
+      }
+    }
     const { deliveries: syncedAfterAdd } = syncDeliveryStatusesFromSetoran(undefined, updated);
     setItems(syncedAfterAdd);
     if (isEditing) {
@@ -274,6 +327,15 @@ export function DeliveryModule() {
   };
 
   const handleFakturMenyusulLinked = (result: LinkFakturMenyusulResult) => {
+    const targetRef = linkTargetDelivery
+      ? `${linkTargetDelivery.noFaktur} (${linkTargetDelivery.namaToko})`
+      : 'Faktur Menyusul';
+    void recordAuditLog({
+      modul: 'Delivery',
+      aksi: 'EDIT',
+      referensi: targetRef,
+      ringkasanPerubahan: result.summaryMessage,
+    });
     setItems(result.updatedDeliveries);
     if (isEditing) {
       setDraftItems(result.updatedDeliveries.map((row) => ({ ...row })));
@@ -331,6 +393,15 @@ export function DeliveryModule() {
 
     setItems(updated);
     saveDeliveryToStorage(updated);
+    if (actualAddedCount > 0 || mode === 'replace') {
+      const importedTotal = rowsToCommit.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+      void recordAuditLog({
+        modul: 'Delivery',
+        aksi: 'IMPORT',
+        referensi: `${batchBadge.replace(/[()]/g, '').trim() || 'IMPORT'} · ${fileName}`,
+        ringkasanPerubahan: `Import ${actualAddedCount} baris Delivery (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(importedTotal)})`,
+      });
+    }
     if (isEditing) {
       setDraftItems(updated.map((row) => ({ ...row })));
     }
@@ -373,33 +444,41 @@ export function DeliveryModule() {
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
         {/* 2. Tombol Add Delivery & Import / Template / Export */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowAddDrawer(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Add Delivery
-          </button>
+          {canEditOperational ? (
+            <button
+              type="button"
+              onClick={() => setShowAddDrawer(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add Delivery
+            </button>
+          ) : (
+            <div />
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={downloadDeliveryTemplate}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5 text-emerald-700" />
-              Template Excel
-            </button>
+            {canEditOperational && (
+              <>
+                <button
+                  type="button"
+                  onClick={downloadDeliveryTemplate}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-700" />
+                  Template Excel
+                </button>
 
-            <button
-              type="button"
-              onClick={() => setShowImportModal(true)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Upload className="w-4 h-4 text-blue-700" />
-              Import
-            </button>
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Upload className="w-4 h-4 text-blue-700" />
+                  Import
+                </button>
+              </>
+            )}
 
             <button
               type="button"
@@ -511,8 +590,10 @@ export function DeliveryModule() {
           <div className="flex items-center gap-2 text-xs text-slate-500">
             {isEditing ? (
               <span className="text-amber-700 font-medium">
-                Mode Edit aktif — menghapus baris Delivery akan otomatis menghapus data Setoran Pengantaran terkait saat Save.
-                {items.length > draftItems.length && (
+                {canDeleteData
+                  ? 'Mode Edit aktif — menghapus baris Delivery akan otomatis menghapus data Setoran Pengantaran terkait saat Save.'
+                  : 'Mode Edit aktif — ubah Tgl Muat, Rit, PIC, D Team, atau Keterangan, lalu klik Save.'}
+                {canDeleteData && items.length > draftItems.length && (
                   <strong className="ml-1.5 text-red-700">
                     ({items.length - draftItems.length} baris akan dihapus)
                   </strong>
@@ -526,37 +607,39 @@ export function DeliveryModule() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {isEditing ? (
-              <>
+          {canEditOperational && (
+            <div className="flex items-center gap-2">
+              {isEditing ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveEdit}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelEdit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleStartEdit}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
-                  Batal
+                  <Pencil className="w-3.5 h-3.5 text-slate-600" />
+                  Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEdit}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartEdit}
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5 text-slate-600" />
-                Edit
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 3. Tabel Utama Daftar Delivery */}
@@ -608,7 +691,7 @@ export function DeliveryModule() {
                 <th className="px-3 py-2.5 text-left whitespace-nowrap w-44">
                   Keterangan
                 </th>
-                {isEditing && (
+                {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
                   </th>
@@ -620,7 +703,7 @@ export function DeliveryModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing ? 12 : 11}
+                    colSpan={isEditing && canDeleteData ? 12 : 11}
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -642,7 +725,7 @@ export function DeliveryModule() {
                         <RotateCcw className="w-3.5 h-3.5" />
                         Reset Filter
                       </button>
-                    ) : (
+                    ) : canEditOperational ? (
                       <div className="inline-flex items-center gap-2">
                         <button
                           type="button"
@@ -661,7 +744,7 @@ export function DeliveryModule() {
                           Import Excel
                         </button>
                       </div>
-                    )}
+                    ) : null}
                   </td>
                 </tr>
               ) : (
@@ -790,7 +873,7 @@ export function DeliveryModule() {
                           <span className="text-[11px] font-semibold text-amber-900">
                             {row.noFaktur}
                           </span>
-                          {!isEditing && (
+                          {canEditOperational && !isEditing && (
                             <button
                               type="button"
                               onClick={() => setLinkTargetDelivery(row)}
@@ -932,8 +1015,8 @@ export function DeliveryModule() {
                       })()}
                     </td>
 
-                    {/* Hapus baris (Mode Edit) */}
-                    {isEditing && (
+                    {/* Hapus baris (Mode Edit, Administrator only) */}
+                    {isEditing && canDeleteData && (
                       <td className="px-2 py-2 text-center border-l border-slate-200">
                         <button
                           type="button"
@@ -962,7 +1045,7 @@ export function DeliveryModule() {
                   {formatNominal(totalJumlah)}
                 </td>
                 <td className="px-3 py-2.5" />
-                {isEditing && <td className="border-l border-slate-200" />}
+                {isEditing && canDeleteData && <td className="border-l border-slate-200" />}
               </tr>
             </tfoot>
           </table>
@@ -982,15 +1065,17 @@ export function DeliveryModule() {
       </div>
 
       {/* 4. Drawer Form Add Delivery (Kanan) */}
-      <AddDeliveryDrawer
-        open={showAddDrawer}
-        existingItems={items}
-        onClose={() => setShowAddDrawer(false)}
-        onSave={handleSaveNewDelivery}
-      />
+      {canEditOperational && (
+        <AddDeliveryDrawer
+          open={showAddDrawer}
+          existingItems={items}
+          onClose={() => setShowAddDrawer(false)}
+          onSave={handleSaveNewDelivery}
+        />
+      )}
 
       {/* 5. Modal Import Delivery (Excel / CSV) */}
-      {showImportModal && (
+      {canEditOperational && showImportModal && (
         <ImportDeliveryModal
           existingItems={items}
           onClose={() => setShowImportModal(false)}
@@ -999,14 +1084,16 @@ export function DeliveryModule() {
       )}
 
       {/* 6. Modal Tautkan Faktur Resmi (untuk Kirim Dulu / Faktur Menyusul) */}
-      <TautkanFakturModal
-        isOpen={Boolean(linkTargetDelivery)}
-        targetDelivery={linkTargetDelivery}
-        allDeliveries={items}
-        allPenjualan={penjualanList}
-        onClose={() => setLinkTargetDelivery(null)}
-        onLinked={handleFakturMenyusulLinked}
-      />
+      {canEditOperational && (
+        <TautkanFakturModal
+          isOpen={Boolean(linkTargetDelivery)}
+          targetDelivery={linkTargetDelivery}
+          allDeliveries={items}
+          allPenjualan={penjualanList}
+          onClose={() => setLinkTargetDelivery(null)}
+          onLinked={handleFakturMenyusulLinked}
+        />
+      )}
     </div>
   );
 }

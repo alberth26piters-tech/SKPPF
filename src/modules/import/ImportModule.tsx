@@ -10,10 +10,13 @@ import {
   Search,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import {
   loadImportHistory,
   rollbackImportBatch,
 } from '../../data/importHistoryStorage';
+import { recordAuditLog } from '../../services/auditLogService';
+import { AuditLogModule } from '../../types/auditLog';
 import {
   IMPORT_MODULE_LIST,
   ImportHistoryRecord,
@@ -84,6 +87,7 @@ function safeNum(val: unknown): number {
 }
 
 export function ImportModule() {
+  const { canDeleteData } = useAuth();
   const [history, setHistory] = useState<ImportHistoryRecord[]>(() => loadImportHistory());
   const [searchQuery, setSearchQuery] = useState('');
   const [moduleFilter, setModuleFilter] = useState<ModuleFilter>('all');
@@ -153,10 +157,34 @@ export function ImportModule() {
     });
   }, [history, searchQuery, moduleFilter, statusFilter]);
 
+  const mapImportModuleToAuditModule = (modul: ImportModuleName): AuditLogModule => {
+    switch (modul) {
+      case 'Retur Full':
+        return 'Retur';
+      case 'Faktur Pending':
+        return 'Pending';
+      case 'List Kredit':
+        return 'Kredit';
+      case 'Kanvas':
+        return 'Penjualan';
+      case 'Delivery':
+      case 'Tanda Terima':
+      case 'Penjualan':
+        return modul;
+    }
+  };
+
   const handleConfirmRollback = () => {
-    if (!rollbackTarget) return;
+    if (!canDeleteData || !rollbackTarget) return;
     const result = rollbackImportBatch(rollbackTarget.batch_id);
     setHistory(result.history);
+
+    void recordAuditLog({
+      modul: mapImportModuleToAuditModule(rollbackTarget.modul),
+      aksi: 'HAPUS',
+      referensi: `${rollbackTarget.batch_id} · ${rollbackTarget.nama_file}`,
+      ringkasanPerubahan: `Rollback import: ${result.summaryMessage}`,
+    });
 
     if (detailRecord?.batch_id === rollbackTarget.batch_id) {
       const updatedDetail =
@@ -711,14 +739,16 @@ export function ImportModule() {
                           </button>
 
                           {!isRolledBack ? (
-                            <button
-                              type="button"
-                              onClick={() => setRollbackTarget(record)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-red-700 bg-white hover:bg-red-50 border border-red-300 rounded transition-colors cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              Rollback / Batalkan Import
-                            </button>
+                            canDeleteData && (
+                              <button
+                                type="button"
+                                onClick={() => setRollbackTarget(record)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-red-700 bg-white hover:bg-red-50 border border-red-300 rounded transition-colors cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                Rollback / Batalkan Import
+                              </button>
+                            )
                           ) : (
                             <span className="px-2 py-1 text-xs text-slate-400 select-none">
                               Dibatalkan
@@ -794,7 +824,7 @@ export function ImportModule() {
 
             <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
               <div>
-                {detailRecord.status === 'active' && (
+                {canDeleteData && detailRecord.status === 'active' && (
                   <button
                     type="button"
                     onClick={() => setRollbackTarget(detailRecord)}
@@ -818,7 +848,7 @@ export function ImportModule() {
       )}
 
       {/* Modal Konfirmasi Rollback */}
-      {rollbackTarget && (
+      {canDeleteData && rollbackTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4"
           role="dialog"

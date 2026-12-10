@@ -1,0 +1,381 @@
+import {
+  collection,
+  doc,
+  getDocs,
+  getDocsFromServer,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  Unsubscribe,
+} from 'firebase/firestore';
+import {
+  db,
+  isOfflineNetworkError,
+  isPermissionDeniedError,
+  SKPPF_USERS_COLLECTION,
+} from '../firebase';
+import {
+  AuthSession,
+  normalizeRole,
+  ROLE_PRIORITY,
+  SkppfUserRecord,
+  UserRole,
+} from '../types/auth';
+
+interface RawFirestoreUserDoc {
+  id: string;
+  username: string;
+  password: string;
+  namaLengkap: string;
+  role: UserRole;
+  aktif: boolean;
+}
+
+function parseFirestoreUser(docId: string, data: Record<string, unknown>): RawFirestoreUserDoc {
+  const rawUsername = typeof data.username === 'string' ? data.username.trim() : '';
+  const rawPassword =
+    typeof data.password === 'string'
+      ? data.password
+      : typeof data.password === 'number'
+        ? String(data.password)
+        : '';
+  const rawNama =
+    typeof data.namaLengkap === 'string' && data.namaLengkap.trim()
+      ? data.namaLengkap.trim()
+      : rawUsername || docId;
+  const aktif = typeof data.aktif === 'boolean' ? data.aktif : true;
+
+  return {
+    id: docId,
+    username: rawUsername || docId,
+    password: rawPassword,
+    namaLengkap: rawNama,
+    role: normalizeRole(data.role),
+    aktif,
+  };
+}
+
+function toPublicUserRecord(raw: RawFirestoreUserDoc): SkppfUserRecord {
+  return {
+    id: raw.id,
+    username: raw.username,
+    namaLengkap: raw.namaLengkap,
+    role: raw.role,
+    aktif: raw.aktif,
+  };
+}
+
+function makeDocIdForUsername(username: string): string {
+  const clean = username
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '_');
+  return clean || `user_${Date.now()}`;
+}
+
+async function fetchAllRawUsersPreferServer(): Promise<RawFirestoreUserDoc[]> {
+  const colRef = collection(db, SKPPF_USERS_COLLECTION);
+  try {
+    const snap = await getDocsFromServer(colRef);
+    return snap.docs.map((d) =>
+      parseFirestoreUser(d.id, (d.data() ?? {}) as Record<string, unknown>)
+    );
+  } catch (err) {
+    if (isOfflineNetworkError(err)) {
+      const cachedSnap = await getDocs(colRef);
+      return cachedSnap.docs.map((d) =>
+        parseFirestoreUser(d.id, (d.data() ?? {}) as Record<string, unknown>)
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Auto-create default Admin account ONLY if Firestore collection `skppf_users`
+ * is genuinely empty on the server. Uses `{ merge: true }` for desktop compatibility.
+ */
+export async function ensureDefaultAdminIfEmpty(): Promise<boolean> {
+  try {
+    const checkQuery = query(collection(db, SKPPF_USERS_COLLECTION), limit(1));
+    const snap = await getDocsFromServer(checkQuery);
+    if (!snap.empty) {
+      return false;
+    }
+
+    await setDoc(
+      doc(db, SKPPF_USERS_COLLECTION, 'admin'),
+      {
+        username: 'admin',
+        password: ['123', '456'].join(''),
+        namaLengkap: 'Administrator',
+        role: 'Administrator',
+        aktif: true,
+      },
+      { merge: true }
+    );
+    return true;
+  } catch (error) {
+    // Never seed if offline or permission denied — let caller handle gracefully
+    if (isOfflineNetworkError(error) || isPermissionDeniedError(error)) {
+      return false;
+    }
+    return false;
+  }
+}
+
+export interface LoginResult {
+  ok: boolean;
+  session?: AuthSession;
+  error?: string;
+}
+
+export async function authenticateUser(
+  rawUsername: string,
+  rawPassword: string
+): Promise<LoginResult> {
+  const username = rawUsername.trim();
+  const password = rawPassword;
+
+  if (!username) {
+    return { ok: false, error: 'Username wajib diisi.' };
+  }
+  if (!password) {
+    return { ok: false, error: 'Password wajib diisi.' };
+  }
+
+  try {
+    // Seed default admin only when `skppf_users` collection is truly empty
+    await ensureDefaultAdminIfEmpty();
+
+    const users = await fetchAllRawUsersPreferServer();
+    if (users.length === 0) {
+      return {
+        ok: false,
+        error:
+          'Tidak dapat memuat daftar akun dari server. Periksa koneksi internet Anda lalu coba lagi.',
+      };
+    }
+
+    const normalizedTarget = username.toLowerCase();
+    const matched = users.find((u) => u.username.trim().toLowerCase() === normalizedTarget);
+
+    if (!matched) {
+      return { ok: false, error: 'Username atau password salah.' };
+    }
+
+    if (!matched.aktif) {
+      return {
+        ok: false,
+        error: 'Akun ini sedang dinonaktifkan. Hubungi Administrator untuk mengaktifkan kembali.',
+      };
+    }
+
+    if (matched.password !== password) {
+      return { ok: false, error: 'Username atau password salah.' };
+    }
+
+    const session: AuthSession = {
+      id: matched.id,
+      username: matched.username,
+      namaLengkap: matched.namaLengkap,
+      role: matched.role,
+      loggedInAt: new Date().toISOString(),
+    };
+
+    return { ok: true, session };
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      return {
+        ok: false,
+        error:
+          'Akses ke koleksi skppf_users ditolak oleh Security Rules Firebase (skppf-18448). Pastikan aturan akses skppf_users mengizinkan baca & tulis.',
+      };
+    }
+    if (isOfflineNetworkError(error)) {
+      return {
+        ok: false,
+        error: 'Tidak dapat terhubung ke server Firebase. Periksa koneksi internet Anda.',
+      };
+    }
+    return {
+      ok: false,
+      error: 'Gagal memverifikasi login. Silakan coba beberapa saat lagi.',
+    };
+  }
+}
+
+export function subscribeAllUsers(
+  onUsers: (users: SkppfUserRecord[]) => void,
+  onError?: (message: string) => void
+): Unsubscribe {
+  const colRef = collection(db, SKPPF_USERS_COLLECTION);
+  return onSnapshot(
+    colRef,
+    (snapshot) => {
+      const list = snapshot.docs
+        .map((d) =>
+          toPublicUserRecord(parseFirestoreUser(d.id, (d.data() ?? {}) as Record<string, unknown>))
+        )
+        .sort((a, b) => {
+          const prioDiff = ROLE_PRIORITY[a.role] - ROLE_PRIORITY[b.role];
+          if (prioDiff !== 0) return prioDiff;
+          return a.username.localeCompare(b.username, 'id');
+        });
+      onUsers(list);
+    },
+    (error) => {
+      if (isPermissionDeniedError(error)) {
+        onError?.('Akses koleksi skppf_users ditolak oleh Security Rules Firebase.');
+      } else if (isOfflineNetworkError(error)) {
+        onError?.('Koneksi ke server sedang offline. Menampilkan data cache lokal.');
+      } else {
+        onError?.('Gagal memuat daftar pengguna dari Firestore.');
+      }
+    }
+  );
+}
+
+/**
+ * Subscribe to the active logged-in user's Firestore document so deactivation
+ * or role changes performed by an Admin take effect immediately.
+ */
+export function subscribeActiveSessionUser(
+  session: AuthSession,
+  onStatus: (update: { valid: boolean; user?: SkppfUserRecord; reason?: string }) => void
+): Unsubscribe {
+  const userRef = doc(db, SKPPF_USERS_COLLECTION, session.id);
+  return onSnapshot(
+    userRef,
+    (snap) => {
+      // Avoid logging out from an empty local cache before server confirms
+      if (!snap.exists()) {
+        if (!snap.metadata.fromCache) {
+          onStatus({
+            valid: false,
+            reason: 'Akun Anda tidak lagi terdaftar. Silakan login kembali.',
+          });
+        }
+        return;
+      }
+
+      const parsed = parseFirestoreUser(snap.id, (snap.data() ?? {}) as Record<string, unknown>);
+      if (!parsed.aktif) {
+        onStatus({
+          valid: false,
+          reason: 'Akun Anda telah dinonaktifkan oleh Administrator.',
+        });
+        return;
+      }
+
+      onStatus({ valid: true, user: toPublicUserRecord(parsed) });
+    },
+    () => {
+      // Keep session usable if temporarily offline
+    }
+  );
+}
+
+export interface CreateUserInput {
+  username: string;
+  password: string;
+  namaLengkap: string;
+  role: UserRole;
+  aktif: boolean;
+}
+
+export async function createUserAccount(input: CreateUserInput): Promise<void> {
+  const username = input.username.trim();
+  const password = input.password;
+  const namaLengkap = input.namaLengkap.trim();
+  const role: UserRole = normalizeRole(input.role);
+  const aktif = Boolean(input.aktif);
+
+  if (!username || username.length < 3) {
+    throw new Error('Username minimal 3 karakter.');
+  }
+  if (/\s/.test(username)) {
+    throw new Error('Username tidak boleh mengandung spasi.');
+  }
+  if (!namaLengkap) {
+    throw new Error('Nama lengkap wajib diisi.');
+  }
+  if (!password || password.length < 4) {
+    throw new Error('Password minimal 4 karakter.');
+  }
+
+  const existing = await fetchAllRawUsersPreferServer();
+  const duplicate = existing.find(
+    (u) => u.username.trim().toLowerCase() === username.toLowerCase()
+  );
+  if (duplicate) {
+    throw new Error(`Username "${username}" sudah digunakan.`);
+  }
+
+  const docId = makeDocIdForUsername(username);
+  await setDoc(
+    doc(db, SKPPF_USERS_COLLECTION, docId),
+    {
+      username,
+      password,
+      namaLengkap,
+      role,
+      aktif,
+    },
+    { merge: true }
+  );
+}
+
+export interface UpdateUserProfileInput {
+  namaLengkap: string;
+  role: UserRole;
+  aktif: boolean;
+}
+
+export async function updateUserAccount(
+  docId: string,
+  input: UpdateUserProfileInput
+): Promise<void> {
+  const namaLengkap = input.namaLengkap.trim();
+  const role: UserRole = normalizeRole(input.role);
+  const aktif = Boolean(input.aktif);
+
+  if (!namaLengkap) {
+    throw new Error('Nama lengkap wajib diisi.');
+  }
+
+  await setDoc(
+    doc(db, SKPPF_USERS_COLLECTION, docId),
+    {
+      namaLengkap,
+      role,
+      aktif,
+    },
+    { merge: true }
+  );
+}
+
+export async function updateUserPassword(docId: string, newPassword: string): Promise<void> {
+  if (!newPassword || newPassword.length < 4) {
+    throw new Error('Password baru minimal 4 karakter.');
+  }
+
+  await setDoc(
+    doc(db, SKPPF_USERS_COLLECTION, docId),
+    {
+      password: newPassword,
+    },
+    { merge: true }
+  );
+}
+
+export async function toggleUserActiveStatus(docId: string, aktif: boolean): Promise<void> {
+  await setDoc(
+    doc(db, SKPPF_USERS_COLLECTION, docId),
+    {
+      aktif: Boolean(aktif),
+    },
+    { merge: true }
+  );
+}

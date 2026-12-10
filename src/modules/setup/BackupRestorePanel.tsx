@@ -13,6 +13,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import {
   collectLiveSkppfData,
   computeModuleStats,
@@ -38,6 +39,7 @@ export function BackupRestorePanel({
   onNotify,
   onDatabaseChanged,
 }: BackupRestorePanelProps) {
+  const { canDeleteData } = useAuth();
   const [refreshTick, setRefreshTick] = useState(0);
   const [lastBackupIso, setLastBackupIso] = useState<string | null>(() =>
     getLastBackupTimestamp()
@@ -75,6 +77,10 @@ export function BackupRestorePanel({
     setRefreshTick((t) => t + 1);
     setLastBackupIso(getLastBackupTimestamp());
   };
+
+  if (!canDeleteData) {
+    return null;
+  }
 
   const handleDownloadBackup = () => {
     const result = downloadFullBackup();

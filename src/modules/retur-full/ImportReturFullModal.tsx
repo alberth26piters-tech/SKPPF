@@ -1,6 +1,7 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import {
   addMissingDivisiToMaster,
   findUnregisteredDivisi,
@@ -150,6 +151,7 @@ export function ImportReturFullModal({
   onClose,
   onImport,
 }: ImportReturFullModalProps) {
+  const { canDeleteData } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [fileName, setFileName] = useState('');
   const [parsedItems, setParsedItems] = useState<ReturFullRecord[]>([]);
@@ -159,13 +161,15 @@ export function ImportReturFullModal({
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
 
+  const effectiveMode: ImportMode = canDeleteData ? mode : 'append';
+
   const existingFakturSet = useMemo(
     () => new Set(existingItems.map((r) => r.noFaktur.trim().toLowerCase())),
     [existingItems]
   );
 
   const { itemsToImport, duplicateCount } = useMemo(() => {
-    const seen = new Set<string>(mode === 'append' ? existingFakturSet : []);
+    const seen = new Set<string>(effectiveMode === 'append' ? existingFakturSet : []);
     const unique: ReturFullRecord[] = [];
     let dup = 0;
 
@@ -180,7 +184,7 @@ export function ImportReturFullModal({
     });
 
     return { itemsToImport: unique, duplicateCount: dup };
-  }, [parsedItems, existingFakturSet, mode]);
+  }, [parsedItems, existingFakturSet, effectiveMode]);
 
   const totalNominal = useMemo(
     () => itemsToImport.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0),
@@ -229,7 +233,7 @@ export function ImportReturFullModal({
     }
     onImport(
       itemsToImport,
-      mode,
+      effectiveMode,
       fileName || 'Import_Retur_Full.xlsx',
       duplicateCount,
       missingDivisi.length
@@ -337,20 +341,22 @@ export function ImportReturFullModal({
                     <input
                       type="radio"
                       name="rf-import-mode"
-                      checked={mode === 'append'}
+                      checked={effectiveMode === 'append'}
                       onChange={() => setMode('append')}
                     />
                     <span>Tambahkan</span>
                   </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="rf-import-mode"
-                      checked={mode === 'replace'}
-                      onChange={() => setMode('replace')}
-                    />
-                    <span>Ganti Semua</span>
-                  </label>
+                  {canDeleteData && (
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="rf-import-mode"
+                        checked={effectiveMode === 'replace'}
+                        onChange={() => setMode('replace')}
+                      />
+                      <span>Ganti Semua</span>
+                    </label>
+                  )}
                 </div>
               </div>
 

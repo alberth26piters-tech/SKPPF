@@ -14,6 +14,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileUp,
+  History,
   LayoutDashboard,
   Package,
   PackageCheck,
@@ -21,6 +22,7 @@ import {
   RotateCcw,
   Settings,
   Truck,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -28,6 +30,8 @@ import { MenuKey, NAVIGATION_ITEMS, ParentGroupKey } from '../types/navigation';
 
 interface SidebarProps {
   activeMenu: MenuKey;
+  canEditOperational: boolean;
+  canManageUsers: boolean;
   onSelectMenu: (menu: MenuKey) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -77,11 +81,17 @@ function getMenuIcon(key: MenuKey | ParentGroupKey, isActive: boolean) {
       return <FileUp className={iconClass} />;
     case 'setup':
       return <Settings className={iconClass} />;
+    case 'manajemen-user':
+      return <Users className={iconClass} />;
+    case 'history-edit':
+      return <History className={iconClass} />;
   }
 }
 
 export function Sidebar({
   activeMenu,
+  canEditOperational,
+  canManageUsers,
   onSelectMenu,
   mobileOpen,
   onCloseMobile,
@@ -119,7 +129,11 @@ export function Sidebar({
       </div>
 
       <nav aria-label="Navigasi Utama" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
-        {NAVIGATION_ITEMS.map((item) => {
+        {NAVIGATION_ITEMS.filter((item) => {
+          if (item.access === 'administrator') return canManageUsers;
+          if (item.access === 'operational') return canEditOperational;
+          return true;
+        }).map((item) => {
           if (item.isGroup && item.children) {
             const groupKey = item.key as ParentGroupKey;
             const isExpanded = expandedGroups[groupKey];

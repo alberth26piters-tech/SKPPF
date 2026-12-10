@@ -27,6 +27,7 @@ import {
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterKas } from '../../data/masterDataStorage';
 import { loadOpeningKreditItems } from '../../data/openingBalanceStorage';
@@ -35,6 +36,12 @@ import {
   loadSetoranPenagihanFromStorage,
   saveSetoranPenagihanToStorage,
 } from '../../data/setoranPenagihanStorage';
+import {
+  diffAndLogRecordList,
+  recordAuditLog,
+  recordAuditLogsBatch,
+} from '../../services/auditLogService';
+import { AuditFieldDef } from '../../types/auditLog';
 import {
   computePelunasanTotal,
   getPenagihanTagihanNominal,
@@ -53,7 +60,20 @@ const YELLOW_SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }
   { key: 'aje', label: 'Aje' },
 ];
 
+const SETORAN_PENAGIHAN_AUDIT_FIELDS: AuditFieldDef<SetoranPenagihanItem>[] = [
+  { key: 'tglSetor', label: 'Tgl Setor', type: 'date' },
+  { key: 'pic', label: 'PIC', type: 'text' },
+  { key: 'retur', label: 'Retur', type: 'currency' },
+  { key: 'tunai', label: 'Tunai', type: 'currency' },
+  { key: 'transfer', label: 'Transfer', type: 'currency' },
+  { key: 'cek', label: 'Cek', type: 'currency' },
+  { key: 'aje', label: 'Aje', type: 'currency' },
+  { key: 'kas', label: 'Kas', type: 'text' },
+  { key: 'keterangan', label: 'Keterangan', type: 'text' },
+];
+
 export function SetoranPenagihanModule() {
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<SetoranPenagihanItem[]>(() =>
     loadSetoranPenagihanFromStorage()
   );
@@ -366,6 +386,16 @@ export function SetoranPenagihanModule() {
     const deletedCount = Math.max(0, items.length - sanitized.length);
     setItems(sanitized);
     saveSetoranPenagihanToStorage(sanitized);
+    diffAndLogRecordList({
+      modul: 'Setoran Penagihan',
+      beforeItems: items,
+      afterItems: sanitized,
+      getId: (r) => r.id,
+      getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+      fields: SETORAN_PENAGIHAN_AUDIT_FIELDS,
+      formatDeletedSummary: (r) =>
+        `Setoran penagihan dihapus (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic}; Disetor: ${formatNominal(computePelunasanTotal(r))})`,
+    });
     setDraftItems([]);
     setSmartTunaiIds(new Set());
     setSelectedRowIds(new Set());
@@ -674,6 +704,7 @@ export function SetoranPenagihanModule() {
   };
 
   const handleDeleteDraftRow = (id: string) => {
+    if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
     setSmartTunaiIds((prev) => {
       if (!prev.has(id)) return prev;
@@ -693,6 +724,38 @@ export function SetoranPenagihanModule() {
     const updated = [...newEntries, ...items];
     setItems(updated);
     saveSetoranPenagihanToStorage(updated);
+    if (newEntries.length > 0) {
+      if (newEntries.length <= 10) {
+        void recordAuditLogsBatch(
+          newEntries.map((entry) => {
+            const parts = [
+              `Tgl Setor: ${formatDateDDMMYYYY(entry.tglSetor)}`,
+              `PIC: ${entry.pic}`,
+              entry.retur ? `Retur: ${formatNominal(entry.retur)}` : '',
+              entry.tunai ? `Tunai: ${formatNominal(entry.tunai)}` : '',
+              entry.transfer ? `Transfer: ${formatNominal(entry.transfer)}` : '',
+              entry.cek ? `Cek: ${formatNominal(entry.cek)}` : '',
+              entry.aje ? `Aje: ${formatNominal(entry.aje)}` : '',
+              entry.kas ? `Kas: ${entry.kas}` : '',
+            ].filter(Boolean);
+            return {
+              modul: 'Setoran Penagihan',
+              aksi: 'TAMBAH',
+              referensi: `${entry.noFaktur} (${entry.namaToko})`,
+              ringkasanPerubahan: parts.join('; '),
+            };
+          })
+        );
+      } else {
+        const totalDisetor = newEntries.reduce((s, r) => s + computePelunasanTotal(r), 0);
+        void recordAuditLog({
+          modul: 'Setoran Penagihan',
+          aksi: 'TAMBAH',
+          referensi: `${newEntries[0]?.pic ?? '-'} (${newEntries.length} faktur)`,
+          ringkasanPerubahan: `Tgl Setor: ${formatDateDDMMYYYY(newEntries[0]?.tglSetor ?? '')}; Jumlah Faktur: ${newEntries.length}; Total Disetor: ${formatNominal(totalDisetor)}`,
+        });
+      }
+    }
     if (isEditing) {
       setDraftItems(updated.map((row) => ({ ...row })));
     }
@@ -700,7 +763,7 @@ export function SetoranPenagihanModule() {
     triggerNotice(`${newEntries.length} setoran penagihan berhasil disimpan.`);
   };
 
-  const colCount = isEditing ? 16 : 14;
+  const colCount = 14 + (isEditing ? 1 : 0) + (isEditing && canDeleteData ? 1 : 0);
 
   return (
     <div className="flex flex-col flex-1 min-h-full w-full max-w-full min-w-0 overflow-x-hidden">
@@ -744,14 +807,16 @@ export function SetoranPenagihanModule() {
         {/* Tombol Utama Add Setoran Tagihan & Export */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setShowAddDrawer(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              Add Setoran Tagihan
-            </button>
+            {canEditOperational && (
+              <button
+                type="button"
+                onClick={() => setShowAddDrawer(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Add Setoran Tagihan
+              </button>
+            )}
 
             <span className="text-xs text-slate-500">
               Seluruh rincian pelunasan (Retur, Tunai, Transfer, Cek, Aje, Saldo, Kas, Keterangan) tampil langsung di tabel.
@@ -882,7 +947,7 @@ export function SetoranPenagihanModule() {
             {isEditing ? (
               <span className="text-amber-800 font-medium">
                 Mode Edit aktif — edit langsung kolom kuning, Kas, Tgl Setor, PIC, atau Keterangan (double-click Tunai/Transfer untuk isi sisa Saldo).
-                {items.length > draftItems.length && (
+                {canDeleteData && items.length > draftItems.length && (
                   <strong className="ml-1.5 text-red-700">
                     ({items.length - draftItems.length} baris akan dihapus saat Save)
                   </strong>
@@ -891,83 +956,87 @@ export function SetoranPenagihanModule() {
             ) : (
               <span className="inline-flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-400" />
-                Read-only · Menampilkan {filteredItems.length} dari {items.length} data · Klik Edit untuk ubah pelunasan
+                {canEditOperational
+                  ? `Read-only · Menampilkan ${filteredItems.length} dari ${items.length} data · Klik Edit untuk ubah pelunasan`
+                  : `Mode Viewer (Read-only) · Menampilkan ${filteredItems.length} dari ${items.length} data`}
               </span>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {isEditing ? (
-              <>
-                <button
-                  type="button"
-                  onClick={handleBulkResetZero}
-                  disabled={filteredItems.length === 0}
-                  title="Kembalikan seluruh nominal pelunasan yang tampil ke 0"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Reset 0
-                </button>
-                <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-blue-50/80 border border-blue-200 rounded-md">
-                  <label
-                    htmlFor="spn-bulk-kas"
-                    className="text-xs font-semibold text-blue-900 whitespace-nowrap"
+          {canEditOperational && (
+            <div className="flex flex-wrap items-center gap-2">
+              {isEditing ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleBulkResetZero}
+                    disabled={filteredItems.length === 0}
+                    title="Kembalikan seluruh nominal pelunasan yang tampil ke 0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    Set Semua Kas
-                  </label>
-                  <select
-                    id="spn-bulk-kas"
-                    value={bulkKasValue}
-                    onChange={(e) => handleBulkSetKas(e.target.value)}
-                    aria-label="Set Semua Kas untuk faktur yang tampil"
-                    className="px-2 py-0.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Reset 0
+                  </button>
+                  <div className="inline-flex items-center gap-1.5 px-2 py-1 bg-blue-50/80 border border-blue-200 rounded-md">
+                    <label
+                      htmlFor="spn-bulk-kas"
+                      className="text-xs font-semibold text-blue-900 whitespace-nowrap"
+                    >
+                      Set Semua Kas
+                    </label>
+                    <select
+                      id="spn-bulk-kas"
+                      value={bulkKasValue}
+                      onChange={(e) => handleBulkSetKas(e.target.value)}
+                      aria-label="Set Semua Kas untuk faktur yang tampil"
+                      className="px-2 py-0.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+                    >
+                      <option value="">-- Pilih Kas --</option>
+                      {masterKas.map((kasOpt) => (
+                        <option key={kasOpt} value={kasOpt}>
+                          {kasOpt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <BulkSetTargetDropdown
+                    options={PENAGIHAN_BULK_OPTIONS}
+                    isFiltered={hasActiveFilter}
+                    disabled={filteredItems.length === 0}
+                    getPreview={getBulkAllocationPreview}
+                    onEmptyNotice={triggerNotice}
+                    onConfirmApply={handleBulkAllocateTarget}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCancelEdit}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <option value="">-- Pilih Kas --</option>
-                    {masterKas.map((kasOpt) => (
-                      <option key={kasOpt} value={kasOpt}>
-                        {kasOpt}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <BulkSetTargetDropdown
-                  options={PENAGIHAN_BULK_OPTIONS}
-                  isFiltered={hasActiveFilter}
-                  disabled={filteredItems.length === 0}
-                  getPreview={getBulkAllocationPreview}
-                  onEmptyNotice={triggerNotice}
-                  onConfirmApply={handleBulkAllocateTarget}
-                />
+                    <X className="w-3.5 h-3.5" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveEdit}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    Save
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={handleCancelEdit}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={handleStartEdit}
+                  disabled={items.length === 0}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
-                  Batal
+                  <Pencil className="w-3.5 h-3.5" />
+                  Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={handleSaveEdit}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  Save
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleStartEdit}
-                disabled={items.length === 0}
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                Edit
-              </button>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Bilah Aksi Massal Baris Terpilih (muncul saat Mode Edit & minimal 1 faktur dicentang) */}
@@ -1040,7 +1109,7 @@ export function SetoranPenagihanModule() {
                 <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 whitespace-nowrap min-w-[160px]">
                   Keterangan
                 </th>
-                {isEditing && (
+                {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center bg-slate-100 text-slate-700 border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
                   </th>
@@ -1060,7 +1129,9 @@ export function SetoranPenagihanModule() {
                     <p className="text-xs text-slate-500 mb-4 max-w-md mx-auto">
                       {hasActiveFilter
                         ? 'Ubah kata kunci pencarian atau rentang Tgl Setor untuk melihat transaksi lainnya.'
-                        : 'Klik tombol Add Setoran Tagihan untuk mencatat pelunasan faktur Kredit dari Setoran Pengantaran.'}
+                        : canEditOperational
+                          ? 'Klik tombol Add Setoran Tagihan untuk mencatat pelunasan faktur Kredit dari Setoran Pengantaran.'
+                          : 'Belum ada transaksi setoran penagihan yang tercatat.'}
                     </p>
                     {hasActiveFilter ? (
                       <button
@@ -1071,7 +1142,7 @@ export function SetoranPenagihanModule() {
                         <RotateCcw className="w-3.5 h-3.5" />
                         Reset Filter
                       </button>
-                    ) : (
+                    ) : canEditOperational ? (
                       <button
                         type="button"
                         onClick={() => setShowAddDrawer(true)}
@@ -1080,7 +1151,7 @@ export function SetoranPenagihanModule() {
                         <Plus className="w-3.5 h-3.5" />
                         Add Setoran Tagihan
                       </button>
-                    )}
+                    ) : null}
                   </td>
                 </tr>
               ) : (
@@ -1332,8 +1403,8 @@ export function SetoranPenagihanModule() {
                         )}
                       </td>
 
-                      {/* Kolom Hapus (hanya saat Mode Edit) */}
-                      {isEditing && (
+                      {/* Kolom Hapus (hanya saat Mode Edit & Administrator) */}
+                      {isEditing && canDeleteData && (
                         <td className="px-2 py-1.5 text-center border-l border-slate-200">
                           <button
                             type="button"
@@ -1394,7 +1465,7 @@ export function SetoranPenagihanModule() {
                 </td>
                 <td className="px-2.5 py-2.5 border-r border-slate-200" />
                 <td className="px-2.5 py-2.5" />
-                {isEditing && <td className="border-l border-slate-200" />}
+                {isEditing && canDeleteData && <td className="border-l border-slate-200" />}
               </tr>
             </tfoot>
           </table>
@@ -1414,12 +1485,14 @@ export function SetoranPenagihanModule() {
       </div>
 
       {/* 3. Modal Form Add Setoran Tagihan */}
-      <AddSetoranPenagihanDrawer
-        open={showAddDrawer}
-        existingItems={items}
-        onClose={() => setShowAddDrawer(false)}
-        onSave={handleSaveNewPenagihan}
-      />
+      {canEditOperational && (
+        <AddSetoranPenagihanDrawer
+          open={showAddDrawer}
+          existingItems={items}
+          onClose={() => setShowAddDrawer(false)}
+          onSave={handleSaveNewPenagihan}
+        />
+      )}
     </div>
   );
 }
