@@ -22,6 +22,7 @@ import { SetoranPenagihanModule } from './modules/setoran/SetoranPenagihanModule
 import { SetoranPengantaranModule } from './modules/setoran/SetoranPengantaranModule';
 import { SetupModule } from './modules/setup/SetupModule';
 import { TandaTerimaModule } from './modules/tanda-terima/TandaTerimaModule';
+import { TutupBukuModule } from './modules/tutup-buku/TutupBukuModule';
 import { UserManagementModule } from './modules/users/UserManagementModule';
 import { canAccessMenu, MenuKey } from './types/navigation';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from './types/penjualan';
@@ -206,6 +207,8 @@ export default function App() {
         return canManageUsers ? <UserManagementModule /> : null;
       case 'history-edit':
         return isAdministrator ? <HistoryEditModule /> : null;
+      case 'tutup-buku':
+        return isAdministrator ? <TutupBukuModule /> : null;
     }
   };
 
@@ -234,7 +237,8 @@ export default function App() {
             key={
               activeMenu === 'setup' ||
               activeMenu === 'manajemen-user' ||
-              activeMenu === 'history-edit'
+              activeMenu === 'history-edit' ||
+              activeMenu === 'tutup-buku'
                 ? activeMenu
                 : `v-${cloudSyncVersion}`
             }

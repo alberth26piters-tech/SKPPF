@@ -39,6 +39,7 @@ import {
 import { SETORAN_PENAGIHAN_STORAGE_KEY } from '../types/setoranPenagihan';
 import { SETORAN_PENGANTARAN_STORAGE_KEY } from '../types/setoranPengantaran';
 import { TANDA_TERIMA_STORAGE_KEY } from '../types/tandaTerima';
+import { TUTUP_BUKU_META_STORAGE_KEY } from '../types/tutupBuku';
 import {
   FAKTUR_PENDING_AWAL_STORAGE_KEY,
   LIST_KREDIT_AWAL_STORAGE_KEY,
@@ -70,6 +71,7 @@ export const SYNCED_SKPPF_KEYS: readonly string[] = [
   AUDIT_NOMOR_NOTES_STORAGE_KEY,
   CUTOFF_AUDIT_DATE_STORAGE_KEY,
   COMPANY_NAME_STORAGE_KEY,
+  TUTUP_BUKU_META_STORAGE_KEY,
 ] as const;
 
 const SYNCED_KEY_SET = new Set<string>(SYNCED_SKPPF_KEYS);
@@ -1213,3 +1215,280 @@ export async function resetCacheAndFullPull(): Promise<{
     return { pulledDocs: 0, updatedKeys: [] };
   }
 }
+
+export interface ChunkedBatchCommitOptions {
+  maxOpsPerBatch?: number;
+  delayMsBetweenBatches?: number;
+  onBatchProgress?: (currentBatch: number, totalBatches: number, opsInBatch: number) => void;
+}
+
+export interface ChunkedBatchCommitResult {
+  totalBatches: number;
+  totalOps: number;
+  updatedKeys: string[];
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Commits multiple SKPPF storage keys directly to Firestore using chunked `writeBatch`
+ * (max 350 ops per batch, 500ms delay between batches, `{ merge: true }` writes) and
+ * updates localStorage + chunk caches atomically after Firestore succeeds.
+ * Designed for heavy maintenance operations such as Tutup Buku Periode Kontrol Faktur.
+ */
+export async function commitStorageKeysInChunkedBatches(
+  updates: Record<string, unknown>,
+  options?: ChunkedBatchCommitOptions
+): Promise<ChunkedBatchCommitResult> {
+  if (!firestoreWriteAllowed) {
+    throw new Error('Akses tulis Firestore tidak diizinkan untuk peran pengguna saat ini.');
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('Koneksi internet terputus. Tutup Buku wajib dijalankan dalam kondisi online.');
+  }
+
+  const maxOpsPerBatch = Math.min(350, Math.max(1, Math.round(options?.maxOpsPerBatch ?? 350)));
+  const delayMs = Math.max(0, Math.round(options?.delayMsBetweenBatches ?? 500));
+
+  const validEntries = Object.entries(updates).filter(([key]) => SYNCED_KEY_SET.has(key));
+  if (validEntries.length === 0) {
+    return { totalBatches: 0, totalOps: 0, updatedKeys: [] };
+  }
+
+  // Cancel any pending debounced writes on affected keys to prevent race conditions
+  validEntries.forEach(([key]) => {
+    const existingTimer = debounceTimers.get(key);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      debounceTimers.delete(key);
+    }
+  });
+
+  const nowIso = new Date().toISOString();
+  const registry = loadHashRegistry();
+
+  interface PreparedWriteOp {
+    docId: string;
+    payload: Record<string, unknown>;
+  }
+
+  interface PreparedKeyLocalState {
+    key: string;
+    value: unknown;
+    isChunked: boolean;
+    orderMode: ChunkOrderMode;
+    packets?: ChunkPacket[];
+    singleDocHash?: string;
+  }
+
+  const allOps: PreparedWriteOp[] = [];
+  const preparedLocalStates: PreparedKeyLocalState[] = [];
+
+  for (const [key, rawValue] of validEntries) {
+    const prevMeta = registry[key];
+
+    if (CHUNKED_SKPPF_KEYS.has(key)) {
+      const arr = Array.isArray(rawValue) ? rawValue : [];
+      const orderMode = getOrderModeForKey(key);
+      const packets = partitionArrayIntoChunks(arr, orderMode);
+      const prevTotalChunks = Math.max(
+        prevMeta?.totalChunks ?? 0,
+        memoryChunkMeta.get(key)?.totalChunks ?? 0
+      );
+
+      packets.forEach((pkt) => {
+        allOps.push({
+          docId: makeChunkDocId(key, pkt.chunkIndex),
+          payload: {
+            storageKey: key,
+            key,
+            isChunk: true,
+            chunkIndex: pkt.chunkIndex,
+            totalChunks: packets.length,
+            orderMode,
+            items: pkt.items,
+            chunkHash: pkt.hash,
+            deleted: false,
+            updatedAt: serverTimestamp(),
+            updatedAtIso: nowIso,
+            updatedBySession: SESSION_ID,
+          },
+        });
+      });
+
+      if (prevTotalChunks > packets.length) {
+        for (let obsoleteIdx = packets.length; obsoleteIdx < prevTotalChunks; obsoleteIdx += 1) {
+          allOps.push({
+            docId: makeChunkDocId(key, obsoleteIdx),
+            payload: {
+              storageKey: key,
+              key,
+              isChunk: true,
+              chunkIndex: obsoleteIdx,
+              totalChunks: packets.length,
+              orderMode,
+              items: [],
+              chunkHash: 'deleted',
+              deleted: true,
+              updatedAt: serverTimestamp(),
+              updatedAtIso: nowIso,
+              updatedBySession: SESSION_ID,
+            },
+          });
+        }
+      }
+
+      preparedLocalStates.push({
+        key,
+        value: arr,
+        isChunked: true,
+        orderMode,
+        packets,
+      });
+    } else {
+      const sanitizedVal =
+        rawValue === null || rawValue === undefined
+          ? STRING_STORAGE_KEYS.has(key)
+            ? ''
+            : null
+          : sanitizeForFirestore(rawValue);
+      const singleDocHash = fastHashString(JSON.stringify(sanitizedVal));
+
+      allOps.push({
+        docId: key,
+        payload: {
+          storageKey: key,
+          key,
+          isChunk: false,
+          value: sanitizedVal,
+          chunkIndex: 0,
+          totalChunks: 1,
+          updatedAt: serverTimestamp(),
+          updatedAtIso: nowIso,
+          updatedBySession: SESSION_ID,
+        },
+      });
+
+      preparedLocalStates.push({
+        key,
+        value: rawValue,
+        isChunked: false,
+        orderMode: 'head-first',
+        singleDocHash,
+      });
+    }
+  }
+
+  const totalOps = allOps.length;
+  const totalBatches = Math.max(1, Math.ceil(totalOps / maxOpsPerBatch));
+
+  try {
+    for (let batchIdx = 0; batchIdx < totalBatches; batchIdx += 1) {
+      const start = batchIdx * maxOpsPerBatch;
+      const slice = allOps.slice(start, start + maxOpsPerBatch);
+
+      options?.onBatchProgress?.(batchIdx + 1, totalBatches, slice.length);
+
+      if (slice.length > 0) {
+        const batch = writeBatch(db);
+        slice.forEach((op) => {
+          const ref = doc(db, SKPPF_FIRESTORE_COLLECTION, op.docId);
+          batch.set(ref, op.payload, { merge: true });
+        });
+        await batch.commit();
+        sessionMetrics.serverWrites += slice.length;
+      }
+
+      if (batchIdx < totalBatches - 1 && delayMs > 0) {
+        await sleepMs(delayMs);
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, SKPPF_FIRESTORE_COLLECTION);
+    if (isPermissionDeniedError(error)) {
+      throw new Error(
+        `Akses tulis ke koleksi "${SKPPF_FIRESTORE_COLLECTION}" ditolak oleh Firestore Rules.`
+      );
+    }
+    if (isOfflineNetworkError(error)) {
+      throw new Error(
+        'Koneksi ke server Firebase terputus saat memproses batch. Data lokal tidak diubah.'
+      );
+    }
+    throw new Error(
+      error instanceof Error ? error.message : 'Gagal menyimpan batch Tutup Buku ke Firestore.'
+    );
+  }
+
+  // Firestore commits succeeded — now update localStorage, memory caches, and hash registry cleanly
+  const updatedKeys: string[] = [];
+  isApplyingRemoteSnapshot = true;
+  try {
+    for (const item of preparedLocalStates) {
+      const serialized = serializeForLocalStorage(item.key, item.value);
+      if (serialized === null) {
+        localStorage.removeItem(item.key);
+      } else {
+        localStorage.setItem(item.key, serialized);
+      }
+      updatedKeys.push(item.key);
+
+      if (item.isChunked && item.packets) {
+        const nextMap = new Map<number, unknown[]>();
+        const nextHashes: Record<string, string> = {};
+        item.packets.forEach((pkt) => {
+          nextMap.set(pkt.chunkIndex, pkt.items);
+          nextHashes[String(pkt.chunkIndex)] = pkt.hash;
+        });
+        memoryChunkMap.set(item.key, nextMap);
+        memoryChunkMeta.set(item.key, {
+          totalChunks: item.packets.length,
+          orderMode: item.orderMode,
+        });
+        registry[item.key] = {
+          totalChunks: item.packets.length,
+          orderMode: item.orderMode,
+          chunkHashes: nextHashes,
+        };
+      } else {
+        registry[item.key] = {
+          totalChunks: 1,
+          orderMode: 'head-first',
+          chunkHashes: {},
+          singleDocHash: item.singleDocHash,
+        };
+      }
+    }
+  } finally {
+    isApplyingRemoteSnapshot = false;
+  }
+
+  saveHashRegistry(registry);
+  recomputeCachedChunkCount();
+  advanceLastSyncAt(Date.now());
+  emitStateUpdate({
+    status: 'connected',
+    fromCache: false,
+    lastSyncedAt: nowIso,
+    errorMessage: null,
+  });
+
+  if (updatedKeys.length > 0) {
+    window.dispatchEvent(
+      new CustomEvent(CLOUD_SYNC_EVENT_NAME, {
+        detail: { keys: updatedKeys, fromCache: false },
+      })
+    );
+  }
+
+  return {
+    totalBatches,
+    totalOps,
+    updatedKeys,
+  };
+}
+

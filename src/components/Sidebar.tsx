@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Archive,
   ArrowDownLeft,
   ArrowUpRight,
   Banknote,
@@ -85,6 +86,8 @@ function getMenuIcon(key: MenuKey | ParentGroupKey, isActive: boolean) {
       return <Users className={iconClass} />;
     case 'history-edit':
       return <History className={iconClass} />;
+    case 'tutup-buku':
+      return <Archive className={iconClass} />;
   }
 }
 

@@ -22,6 +22,10 @@ export interface SetoranPengantaranItem {
   ketPending: string;
   /** ID batch sesi import (khususnya Kanvas / cascade Delivery) untuk pelacakan & rollback */
   import_batch_id?: string;
+  /** Penanda otomatis apabila riwayat setoran dibawa sebagai Saldo Awal setelah Tutup Buku */
+  saldoAwalPeriode?: string;
+  /** Timestamp ISO saat Tutup Buku menandai baris ini */
+  tutupBukuAt?: string;
 }
 
 export const SETORAN_PENGANTARAN_STORAGE_KEY = 'skppf_setoran_pengantaran';

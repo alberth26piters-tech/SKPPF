@@ -83,6 +83,7 @@ function clampString(raw: string, maxLen: number): string {
 
 function normalizeAuditAction(raw: unknown): AuditLogAction {
   const upper = String(raw ?? '').trim().toUpperCase();
+  if (upper === 'TUTUP_BUKU' || upper === 'TUTUP BUKU') return 'TUTUP_BUKU';
   if (upper === 'TAMBAH' || upper === 'ADD' || upper === 'CREATE') return 'TAMBAH';
   if (upper === 'IMPORT') return 'IMPORT';
   if (upper === 'HAPUS' || upper === 'DELETE') return 'HAPUS';

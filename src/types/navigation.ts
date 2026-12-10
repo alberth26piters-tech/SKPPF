@@ -20,7 +20,8 @@ export type MenuKey =
   | 'import'
   | 'setup'
   | 'manajemen-user'
-  | 'history-edit';
+  | 'history-edit'
+  | 'tutup-buku';
 
 export type ParentGroupKey = 'setoran' | 'laporan';
 
@@ -49,6 +50,7 @@ export const OPERATIONAL_ONLY_MENUS: ReadonlySet<MenuKey> = new Set<MenuKey>([
 export const ADMINISTRATOR_ONLY_MENUS: ReadonlySet<MenuKey> = new Set<MenuKey>([
   'manajemen-user',
   'history-edit',
+  'tutup-buku',
 ]);
 
 export function canAccessMenu(menu: MenuKey, role: UserRole | null | undefined): boolean {
@@ -124,4 +126,5 @@ export const NAVIGATION_ITEMS: NavItem[] = [
   { key: 'setup', label: 'Setup', access: 'operational' },
   { key: 'manajemen-user', label: 'Manajemen User', access: 'administrator' },
   { key: 'history-edit', label: 'History Edit', access: 'administrator' },
+  { key: 'tutup-buku', label: 'Tutup Buku', access: 'administrator' },
 ];

@@ -21,6 +21,8 @@ export interface OpeningPendingItem {
   status: 'Masih Pending' | 'Selesai';
   source: 'Saldo Awal';
   import_batch_id?: string;
+  saldoAwalPeriode?: string;
+  tutupBukuAt?: string;
 }
 
 export interface OpeningKreditItem {
@@ -38,6 +40,8 @@ export interface OpeningKreditItem {
   keterangan: string;
   source: 'Saldo Awal';
   import_batch_id?: string;
+  saldoAwalPeriode?: string;
+  tutupBukuAt?: string;
 }
 
 export function loadOpeningPendingItems(): OpeningPendingItem[] {
@@ -75,6 +79,14 @@ export function loadOpeningPendingItems(): OpeningPendingItem[] {
         status: String(r.status ?? '').trim() === 'Selesai' ? 'Selesai' : 'Masih Pending',
         source: 'Saldo Awal',
         import_batch_id: r.import_batch_id ? String(r.import_batch_id).trim() : undefined,
+        saldoAwalPeriode:
+          typeof r.saldoAwalPeriode === 'string' && r.saldoAwalPeriode.trim()
+            ? r.saldoAwalPeriode.trim()
+            : undefined,
+        tutupBukuAt:
+          typeof r.tutupBukuAt === 'string' && r.tutupBukuAt.trim()
+            ? r.tutupBukuAt.trim()
+            : undefined,
       });
     });
 
@@ -147,6 +159,14 @@ export function loadOpeningKreditItems(): OpeningKreditItem[] {
         keterangan: String(r.keterangan ?? r.ketPending ?? '').trim(),
         source: 'Saldo Awal',
         import_batch_id: r.import_batch_id ? String(r.import_batch_id).trim() : undefined,
+        saldoAwalPeriode:
+          typeof r.saldoAwalPeriode === 'string' && r.saldoAwalPeriode.trim()
+            ? r.saldoAwalPeriode.trim()
+            : undefined,
+        tutupBukuAt:
+          typeof r.tutupBukuAt === 'string' && r.tutupBukuAt.trim()
+            ? r.tutupBukuAt.trim()
+            : undefined,
       });
     });
 

@@ -13,6 +13,10 @@ export interface PenjualanItem {
   jumlah: number;
   /** ID batch sesi import Excel/CSV untuk pelacakan & rollback */
   import_batch_id?: string;
+  /** Penanda otomatis apabila faktur dibawa sebagai Saldo Awal setelah Tutup Buku */
+  saldoAwalPeriode?: string;
+  /** Timestamp ISO saat Tutup Buku menandai faktur ini */
+  tutupBukuAt?: string;
 }
 
 export const PENJUALAN_STORAGE_KEY = 'skppf_penjualan';

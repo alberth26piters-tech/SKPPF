@@ -158,7 +158,8 @@ export function PenjualanModule() {
           row.namaToko.toLowerCase().includes(query) ||
           row.area.toLowerCase().includes(query) ||
           row.noRekap.toLowerCase().includes(query) ||
-          row.posoMw.toLowerCase().includes(query);
+          row.posoMw.toLowerCase().includes(query) ||
+          (row.saldoAwalPeriode || '').toLowerCase().includes(query);
 
         if (!matchesText) return false;
       }
@@ -1018,7 +1019,14 @@ export function PenjualanModule() {
                           className="w-full px-2 py-1 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                         />
                       ) : (
-                        <span className="font-medium text-slate-900">{row.noFaktur}</span>
+                        <div className="flex flex-col">
+                          <span className="font-medium text-slate-900">{row.noFaktur}</span>
+                          {row.saldoAwalPeriode && (
+                            <span className="font-sans text-[10px] font-medium text-indigo-700">
+                              {row.saldoAwalPeriode}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
 

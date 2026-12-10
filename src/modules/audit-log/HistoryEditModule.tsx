@@ -65,6 +65,12 @@ function renderActionBadge(aksi: AuditLogAction) {
           HAPUS
         </span>
       );
+    case 'TUTUP_BUKU':
+      return (
+        <span className="inline-flex items-center px-2 py-0.5 text-[11px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded whitespace-nowrap">
+          TUTUP BUKU
+        </span>
+      );
   }
 }
 

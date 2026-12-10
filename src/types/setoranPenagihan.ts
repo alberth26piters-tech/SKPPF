@@ -28,6 +28,10 @@ export interface SetoranPenagihanItem {
   keterangan?: string;
   /** Optional Tanda Terima number if credit originated from a Tanda Terima */
   noTandaTerima?: string;
+  /** Penanda otomatis apabila riwayat setoran dibawa sebagai Saldo Awal setelah Tutup Buku */
+  saldoAwalPeriode?: string;
+  /** Timestamp ISO saat Tutup Buku menandai baris ini */
+  tutupBukuAt?: string;
 }
 
 export interface CreditInvoiceCandidate {

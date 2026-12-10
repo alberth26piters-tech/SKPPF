@@ -1,8 +1,14 @@
 import { UserRole } from './auth';
 
-export type AuditLogAction = 'EDIT' | 'TAMBAH' | 'IMPORT' | 'HAPUS';
+export type AuditLogAction = 'EDIT' | 'TAMBAH' | 'IMPORT' | 'HAPUS' | 'TUTUP_BUKU';
 
-export const AUDIT_LOG_ACTIONS: AuditLogAction[] = ['EDIT', 'TAMBAH', 'IMPORT', 'HAPUS'];
+export const AUDIT_LOG_ACTIONS: AuditLogAction[] = [
+  'EDIT',
+  'TAMBAH',
+  'IMPORT',
+  'HAPUS',
+  'TUTUP_BUKU',
+];
 
 export const AUDIT_LOG_MODULES = [
   'Penjualan',
@@ -19,6 +25,7 @@ export const AUDIT_LOG_MODULES = [
   'Master Divisi',
   'Setup',
   'Manajemen User',
+  'Tutup Buku',
 ] as const;
 
 export type AuditLogModule = (typeof AUDIT_LOG_MODULES)[number] | string;

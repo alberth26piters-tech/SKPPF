@@ -22,6 +22,10 @@ export interface TandaTerimaItem {
   source?: 'penjualan' | 'manual' | 'import';
   /** ID batch sesi import Excel/CSV untuk pelacakan & rollback */
   import_batch_id?: string;
+  /** Penanda otomatis apabila dokumen dibawa sebagai Saldo Awal setelah Tutup Buku */
+  saldoAwalPeriode?: string;
+  /** Timestamp ISO saat Tutup Buku menandai dokumen ini */
+  tutupBukuAt?: string;
 }
 
 export const TANDA_TERIMA_STORAGE_KEY = 'skppf_tanda_terima';

@@ -44,6 +44,10 @@ export interface DeliveryItem {
   import_batch_id?: string;
   /** ID baris Delivery sebelumnya apabila baris ini merupakan muat ulang dari faktur Pending */
   reloadedFromDeliveryId?: string;
+  /** Penanda otomatis apabila pengiriman dibawa sebagai Saldo Awal setelah Tutup Buku */
+  saldoAwalPeriode?: string;
+  /** Timestamp ISO saat Tutup Buku menandai pengiriman ini */
+  tutupBukuAt?: string;
 }
 
 export function isKanvasParentDelivery(
