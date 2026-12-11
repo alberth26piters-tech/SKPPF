@@ -26,6 +26,23 @@ export interface TandaTerimaItem {
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai dokumen ini */
   tutupBukuAt?: string;
+  /** Penanda konfirmasi manual bahwa Tanda Terima ini sudah selesai */
+  isConfirmedSelesai?: boolean;
+  /** Alias eksplisit konfirmasi selesai Tanda Terima (disinkronkan dengan isConfirmedSelesai) */
+  isConfirmedTT?: boolean;
+  /** Status konfirmasi Tanda Terima ('Aktif / Berjalan' | 'Selesai') */
+  status?: 'Aktif / Berjalan' | 'Selesai' | string;
+  /** Timestamp ISO saat Tanda Terima dikonfirmasi selesai */
+  confirmedSelesaiAt?: string;
+  /** Nama user yang mengonfirmasi Tanda Terima selesai */
+  confirmedSelesaiBy?: string;
+}
+
+export function isTandaTerimaConfirmedSelesai(
+  tt: Pick<TandaTerimaItem, 'isConfirmedSelesai' | 'isConfirmedTT' | 'status'> | null | undefined
+): boolean {
+  if (!tt) return false;
+  return tt.isConfirmedSelesai === true || tt.isConfirmedTT === true || tt.status === 'Selesai';
 }
 
 export const TANDA_TERIMA_STORAGE_KEY = 'skppf_tanda_terima';

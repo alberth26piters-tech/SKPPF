@@ -11,16 +11,22 @@ import {
   X,
 } from 'lucide-react';
 import { FreeTextAutocompleteInput } from '../../components/FreeTextAutocompleteInput';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   generateNextNoTandaTerima,
   loadAllKnownStoreNames,
 } from '../../data/tandaTerimaStorage';
+import {
+  buildLockedInvoiceLookup,
+  isInvoiceLockedAsSelesai,
+} from '../../services/konfirmasiSelesaiService';
+import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
 import { TandaTerimaItem } from '../../types/tandaTerima';
 import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
-import { buildInvoiceAllocationMap } from '../../utils/partialInvoice';
+import { buildInvoiceAllocationMap, normInvoiceKey } from '../../utils/partialInvoice';
 import { SearchableSelect, SelectOption } from './SearchableSelect';
 
 interface AddTandaTerimaDrawerProps {
@@ -60,6 +66,7 @@ export function AddTandaTerimaDrawer({
 }: AddTandaTerimaDrawerProps) {
   const [activeTab, setActiveTab] = useState<InputSourceTab>('penjualan');
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
+  const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>([]);
   const [masterDivisi, setMasterDivisi] = useState<string[]>([]);
   const [knownStoreNames, setKnownStoreNames] = useState<string[]>([]);
 
@@ -98,6 +105,7 @@ export function AddTandaTerimaDrawer({
 
     setActiveTab('penjualan');
     setPenjualanList(loadPenjualanFromStorage());
+    setDeliveryList(loadDeliveryFromStorage());
     setMasterDivisi(divisiList);
     setKnownStoreNames(loadAllKnownStoreNames());
     setTglTandaTerima(today);
@@ -136,17 +144,28 @@ export function AddTandaTerimaDrawer({
   const getAllocatedManual = (inv: PenjualanItem): number =>
     allocationMap.get(inv.id)?.allocatedManual ?? 0;
 
-  // Keep all invoices that have NOT been manually confirmed Selesai (including sisaNominal === 0 so admin can add split/bonus TT)
+  // Lookup nomor faktur yang sudah dikonfirmasi "Selesai" (di TT, Delivery FM, atau Penjualan) agar terkunci
+  const lockedLookup = useMemo(
+    () =>
+      buildLockedInvoiceLookup({
+        penjualanList,
+        tandaTerimaList: existingItems,
+        deliveryList,
+      }),
+    [penjualanList, existingItems, deliveryList]
+  );
+
+  // Keep all invoices that are NOT locked as "Selesai" (including sisaNominal === 0 so admin can add split/bonus TT before confirming)
   const availableInvoices = useMemo(
     () =>
       penjualanList
-        .filter((inv) => !inv.isConfirmedSelesai)
+        .filter((inv) => !isInvoiceLockedAsSelesai(inv, lockedLookup))
         .sort((a, b) => {
           const sisaA = getSisaNominal(a) > 0 ? 0 : 1;
           const sisaB = getSisaNominal(b) > 0 ? 0 : 1;
           return sisaA - sisaB;
         }),
-    [penjualanList, allocationMap]
+    [penjualanList, allocationMap, lockedLookup]
   );
 
   // Unique No Rekap options from available Penjualan invoices
@@ -409,8 +428,18 @@ export function AddTandaTerimaDrawer({
 
     // Optional soft-link if No Faktur happens to exist in skppf_penjualan
     const matchedPenjualan = penjualanList.find(
-      (inv) => (inv.noFaktur || '').trim().toLowerCase() === noFaktur.toLowerCase()
+      (inv) => normInvoiceKey(inv.noFaktur) === normInvoiceKey(noFaktur)
     );
+
+    const noFakturKey = normInvoiceKey(noFaktur);
+    if (
+      (noFakturKey && lockedLookup.lockedFakturKeys.has(noFakturKey)) ||
+      (matchedPenjualan && isInvoiceLockedAsSelesai(matchedPenjualan, lockedLookup))
+    ) {
+      return {
+        error: `No Faktur "${noFaktur}" sudah dikonfirmasi Selesai (terkunci) sehingga tidak dapat ditarik lagi. Batalkan status Selesai dari Beranda jika perlu koreksi.`,
+      };
+    }
 
     return {
       item: {

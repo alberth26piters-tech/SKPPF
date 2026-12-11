@@ -24,6 +24,7 @@ import { buildBerandaSummary } from '../../utils/berandaAudit';
 import { exportOverdueDeliveryToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { AuditNomorModal } from './AuditNomorModal';
+import { KonfirmasiSelesaiPanel } from './KonfirmasiSelesaiPanel';
 import { KpiDTeamSection } from './KpiDTeamSection';
 
 type BerandaTab = 'monitoring' | 'kpi-dteam';
@@ -527,6 +528,13 @@ export function BerandaModule({
             </div>
           </div>
         </section>
+
+        {/* A2. Panel 2-Tab: Peringatan & Koreksi Konfirmasi Selesai (Administrator & Admin Staf) */}
+        <KonfirmasiSelesaiPanel
+          refreshTick={refreshTick}
+          onDataChanged={() => setRefreshTick((t) => t + 1)}
+          onNotify={triggerNotice}
+        />
 
         {/* B. Panel Peringatan: Pengantaran Belum Setoran > 6 Hari */}
         <section

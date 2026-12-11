@@ -15,8 +15,10 @@ import { AuthSession, canRoleManageUsers } from '../types/auth';
 import {
   DELIVERY_STORAGE_KEY,
   DeliveryItem,
+  isDeliveryConfirmedSelesai,
   isFakturMenyusulDelivery,
   isKanvasParentDelivery,
+  isLinkedFromFakturMenyusul,
   isMergedDelivery,
 } from '../types/delivery';
 import {
@@ -26,6 +28,7 @@ import {
 import {
   COMPANY_NAME_STORAGE_KEY,
   DEFAULT_COMPANY_NAME,
+  isPenjualanConfirmedSelesai,
   PENJUALAN_STORAGE_KEY,
   PenjualanItem,
 } from '../types/penjualan';
@@ -39,7 +42,11 @@ import {
   SETORAN_PENGANTARAN_STORAGE_KEY,
   SetoranPengantaranItem,
 } from '../types/setoranPengantaran';
-import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../types/tandaTerima';
+import {
+  isTandaTerimaConfirmedSelesai,
+  TANDA_TERIMA_STORAGE_KEY,
+  TandaTerimaItem,
+} from '../types/tandaTerima';
 import {
   ActiveInvoiceSummaryItem,
   FilteredDeliveryManifestSummary,
@@ -560,22 +567,81 @@ function buildTutupBukuPlan(
     }
   });
 
-  // A6. From Penjualan invoices that have Tanda Terima (including Sisa Alokasi 0 or > Nilai Faktur)
-  //     and have NOT been manually confirmed Selesai (`isConfirmedSelesai !== true`).
-  //     These invoices and ALL their related Tanda Terima, Delivery, and Setoran history MUST be
-  //     retained during Tutup Buku until BOTH manually confirmed Selesai AND all TT are settled.
+  // A6. STRICT RULE — Tanda Terima:
+  //     Every Tanda Terima that has NOT been manually confirmed "Selesai" (`!isTandaTerimaConfirmedSelesai`)
+  //     MUST BE RETAINED along with its parent Faktur Penjualan & ENTIRE history chain,
+  //     even if remaining balance is Rp 0 or exceeds original invoice amount.
+  const unconfirmedTTIds = new Set<string>();
+  tandaTerimaList.forEach((tt) => {
+    if (isTandaTerimaConfirmedSelesai(tt)) return;
+    unconfirmedTTIds.add(tt.id);
+    markActiveFaktur(tt.noFaktur, 'Tanda Terima Belum Konfirmasi Selesai');
+    if (tt.penjualanId && penjualanById.has(tt.penjualanId)) {
+      markActiveFaktur(
+        penjualanById.get(tt.penjualanId)!.noFaktur,
+        'Tanda Terima Belum Konfirmasi Selesai'
+      );
+    }
+  });
+
+  // A7. STRICT RULE — Faktur Menyusul (Delivery, including multi-SJ & merged supporting rows):
+  //     Every linked Faktur Menyusul Delivery row that has NOT been manually confirmed "Selesai"
+  //     MUST BE RETAINED along with its parent Faktur Penjualan & ENTIRE history chain.
+  const unconfirmedFMDeliveryIds = new Set<string>();
+  const faktursWithLinkedFM = new Set<string>();
+  const penjualanIdsWithLinkedFM = new Set<string>();
+  deliveryList.forEach((dlv) => {
+    if (!isLinkedFromFakturMenyusul(dlv)) return;
+    if (dlv.penjualanId) penjualanIdsWithLinkedFM.add(dlv.penjualanId);
+    const fk = normInvoiceKey(dlv.noFaktur);
+    if (fk && fk !== '-') faktursWithLinkedFM.add(fk);
+    if (dlv.merged_into_faktur) {
+      dlv.merged_into_faktur
+        .split(',')
+        .map((part) => normInvoiceKey(part))
+        .filter((part) => part && part !== '-')
+        .forEach((part) => faktursWithLinkedFM.add(part));
+    }
+
+    if (isDeliveryConfirmedSelesai(dlv)) return;
+    unconfirmedFMDeliveryIds.add(dlv.id);
+    markActiveFaktur(dlv.noFaktur, 'Faktur Menyusul Belum Konfirmasi Selesai');
+    if (dlv.merged_into_faktur) {
+      dlv.merged_into_faktur
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .forEach((part) => markActiveFaktur(part, 'Faktur Menyusul Belum Konfirmasi Selesai'));
+    }
+    if (dlv.penjualanId && penjualanById.has(dlv.penjualanId)) {
+      markActiveFaktur(
+        penjualanById.get(dlv.penjualanId)!.noFaktur,
+        'Faktur Menyusul Belum Konfirmasi Selesai'
+      );
+    }
+  });
+
+  // A8. STRICT RULE — Faktur Penjualan Induk:
+  //     A parent Penjualan invoice with any linked Tanda Terima or linked Faktur Menyusul (Delivery)
+  //     may ONLY be deleted if 100% of linked TT & FM are confirmed Selesai AND the parent invoice
+  //     itself is confirmed Selesai (`isPenjualanConfirmedSelesai === true`).
   const invoiceAllocationMap = buildInvoiceAllocationMap(penjualanList, tandaTerimaList);
   penjualanList.forEach((inv) => {
     const alloc = invoiceAllocationMap.get(inv.id);
-    if (!alloc || alloc.entries.length === 0) return;
-    if (inv.isConfirmedSelesai === true) return;
+    const hasTT = Boolean(alloc && alloc.entries.length > 0);
     const fk = normInvoiceKey(inv.noFaktur);
+    const hasFM =
+      penjualanIdsWithLinkedFM.has(inv.id) || (fk !== '' && faktursWithLinkedFM.has(fk));
+
+    if (!hasTT && !hasFM) return;
+    if (isPenjualanConfirmedSelesai(inv)) return;
     if (!fk || fk === '-') return;
+
     markActiveFaktur(
       inv.noFaktur,
-      alloc.sisaNominal === 0
-        ? 'Dalam Tanda Terima (Belum Konfirmasi Selesai)'
-        : 'Tanda Terima Parsial (Belum Konfirmasi Selesai)'
+      hasTT && alloc!.sisaNominal > 0
+        ? 'Tanda Terima Parsial (Belum Konfirmasi Selesai)'
+        : 'Faktur Induk Belum Konfirmasi Selesai'
     );
   });
 
@@ -687,13 +753,19 @@ function buildTutupBukuPlan(
     const total = Math.round(kreditSisa + pendingSisa + gudangOrDeliverySisa);
     if (total > 0) return total;
 
-    // If retained solely because all TT are settled (Sisa Alokasi 0) and awaiting manual Konfirmasi Selesai,
-    // do not overstate unpaid receivable balance while still keeping the full invoice & TT chain protected.
+    // If retained solely because items are settled financially (Rp 0) and awaiting manual Konfirmasi Selesai,
+    // do not overstate unpaid receivable balance while still keeping the full invoice, TT, & Delivery chain protected.
+    const manualConfirmationOnlyStatuses = new Set([
+      'Tanda Terima Belum Konfirmasi Selesai',
+      'Faktur Menyusul Belum Konfirmasi Selesai',
+      'Faktur Induk Belum Konfirmasi Selesai',
+      'Dalam Tanda Terima (Belum Konfirmasi Selesai)',
+    ]);
     const statusSet = activeStatusesByFaktur.get(fk);
     if (
       statusSet &&
-      statusSet.size === 1 &&
-      statusSet.has('Dalam Tanda Terima (Belum Konfirmasi Selesai)')
+      statusSet.size > 0 &&
+      Array.from(statusSet).every((s) => manualConfirmationOnlyStatuses.has(s))
     ) {
       return 0;
     }
@@ -818,6 +890,7 @@ function buildTutupBukuPlan(
       isDateStrictlyAfter(tt.tglTandaTerima, closingDate) ||
       isDateStrictlyAfter(tt.tglFaktur, closingDate);
     const isProtected =
+      unconfirmedTTIds.has(tt.id) ||
       (fk && protectedFakturs.has(fk)) ||
       (pkgKey !== '' && protectedTTPackageKeys.has(pkgKey)) ||
       isAfterClosing;
@@ -845,8 +918,8 @@ function buildTutupBukuPlan(
   // First pass: determine directly protected delivery IDs so reload/merge parent pointers are preserved
   const directlyKeptDeliveryIds = new Set<string>();
   const shouldKeepDelivery = (dlv: DeliveryItem): boolean => {
-    if (isFakturMenyusulDelivery(dlv)) {
-      return true; // Unlinked Kirim Dulu is never settled yet
+    if (isFakturMenyusulDelivery(dlv) || unconfirmedFMDeliveryIds.has(dlv.id)) {
+      return true; // Unlinked Kirim Dulu or unconfirmed linked Faktur Menyusul is never deleted
     }
     if (isDateStrictlyAfter(dlv.tglMuat, closingDate)) {
       return true;

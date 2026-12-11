@@ -35,8 +35,19 @@ import {
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
+import { setPenjualanConfirmedSelesai } from '../../services/konfirmasiSelesaiService';
 import { AuditFieldDef } from '../../types/auditLog';
-import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
+import {
+  DeliveryItem,
+  isDeliveryConfirmedSelesai,
+  isLinkedFromFakturMenyusul,
+} from '../../types/delivery';
+import {
+  isPenjualanConfirmedSelesai,
+  PenjualanItem,
+  WILAYAH_OPTIONS,
+} from '../../types/penjualan';
+import { isTandaTerimaConfirmedSelesai } from '../../types/tandaTerima';
 import { exportPenjualanToExcel } from '../../utils/excelExports';
 import {
   downloadPenjualanTemplate,
@@ -51,7 +62,7 @@ import {
 } from '../../utils/fakturMenyusulSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { findMatchingKanvasDeliveries } from '../../utils/kanvasSync';
-import { buildInvoiceAllocationMap } from '../../utils/partialInvoice';
+import { buildInvoiceAllocationMap, normInvoiceKey } from '../../utils/partialInvoice';
 import { AddPenjualanModal } from './AddPenjualanModal';
 import { DuplicateQuarantineModal } from './DuplicateQuarantineModal';
 import { ImportPenjualanModal, PenjualanImportSubmitPayload } from './ImportPenjualanModal';
@@ -155,11 +166,52 @@ export function PenjualanModule() {
   const activeSource = isEditing ? draftItems : items;
 
   const tandaTerimaList = useMemo(() => loadTandaTerimaFromStorage(), [items]);
+  const deliveryList = useMemo(() => loadDeliveryFromStorage(), [items]);
 
   const allocationMap = useMemo(
     () => buildInvoiceAllocationMap(activeSource, tandaTerimaList),
     [activeSource, tandaTerimaList]
   );
+
+  // Track linked Faktur Menyusul Delivery counts (total & confirmed Selesai) per Penjualan invoice
+  const fmProgressByPenjualanId = useMemo(() => {
+    const map = new Map<string, { total: number; confirmed: number }>();
+    const fmByFaktur = new Map<string, DeliveryItem[]>();
+    const fmByPid = new Map<string, DeliveryItem[]>();
+
+    deliveryList.forEach((dlv) => {
+      if (!isLinkedFromFakturMenyusul(dlv)) return;
+      if (dlv.penjualanId) {
+        const arr = fmByPid.get(dlv.penjualanId) ?? [];
+        arr.push(dlv);
+        fmByPid.set(dlv.penjualanId, arr);
+      }
+      const fk = normInvoiceKey(dlv.noFaktur);
+      if (fk && fk !== '-') {
+        const arr = fmByFaktur.get(fk) ?? [];
+        arr.push(dlv);
+        fmByFaktur.set(fk, arr);
+      }
+    });
+
+    activeSource.forEach((inv) => {
+      const seen = new Map<string, DeliveryItem>();
+      (fmByPid.get(inv.id) ?? []).forEach((d) => seen.set(d.id, d));
+      const fk = normInvoiceKey(inv.noFaktur);
+      if (fk && fk !== '-') {
+        (fmByFaktur.get(fk) ?? []).forEach((d) => seen.set(d.id, d));
+      }
+      if (seen.size > 0) {
+        const list = Array.from(seen.values());
+        map.set(inv.id, {
+          total: list.length,
+          confirmed: list.filter((d) => isDeliveryConfirmedSelesai(d)).length,
+        });
+      }
+    });
+
+    return map;
+  }, [activeSource, deliveryList]);
 
   const filteredItems = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -167,7 +219,7 @@ export function PenjualanModule() {
     const filtered = activeSource.filter((row) => {
       if (query) {
         const alloc = allocationMap.get(row.id);
-        const statusText = row.isConfirmedSelesai
+        const statusText = isPenjualanConfirmedSelesai(row)
           ? 'lunas selesai terkonfirmasi'
           : alloc && alloc.entries.length > 0 && alloc.sisaNominal === 0
             ? `dalam tanda terima sisa alokasi 0 ${alloc.excessNominal > 0 ? 'melebihi nilai faktur' : ''}`
@@ -321,31 +373,18 @@ export function PenjualanModule() {
     const target = confirmSelesaiTarget;
     const alloc = allocationMap.get(target.id);
     const totalTT = alloc?.allocatedManual ?? 0;
-    const actorName = session?.namaLengkap || session?.username || 'Admin';
-    const nowIso = new Date().toISOString();
 
-    const updated = items.map((row) =>
-      row.id === target.id
-        ? {
-            ...row,
-            isConfirmedSelesai: true,
-            confirmedSelesaiAt: nowIso,
-            confirmedSelesaiBy: actorName,
-          }
-        : row
-    );
-
-    setItems(updated);
-    savePenjualanToStorage(updated);
-    void recordAuditLog({
-      modul: 'Penjualan',
-      aksi: 'EDIT',
-      referensi: `${target.noFaktur} (${target.namaToko})`,
-      ringkasanPerubahan: `Konfirmasi manual faktur selesai (Total TT: Rp ${formatNominal(totalTT)} vs Faktur: Rp ${formatNominal(target.jumlah)})`,
+    const { updatedList } = setPenjualanConfirmedSelesai({
+      penjualanId: target.id,
+      confirmed: true,
+      actor: session,
+      currentList: items,
+      totalTT,
     });
 
+    setItems(updatedList);
     setConfirmSelesaiTarget(null);
-    triggerNotice(`Faktur ${target.noFaktur} berhasil dikonfirmasi Lunas / Selesai.`);
+    triggerNotice(`Faktur ${target.noFaktur} berhasil dikonfirmasi Lunas / Selesai & nomor faktur dikunci.`);
   };
 
   const checkFakturMenyusulAutoLink = (incomingInvoices: PenjualanItem[]) => {
@@ -1153,13 +1192,18 @@ export function PenjualanModule() {
                     {!isEditing && (() => {
                       const alloc = allocationMap.get(row.id);
                       const hasTT = Boolean(alloc && alloc.entries.length > 0);
+                      const ttConfirmedCount = hasTT
+                        ? alloc!.entries.filter((tt) => isTandaTerimaConfirmedSelesai(tt)).length
+                        : 0;
+                      const fmStats = fmProgressByPenjualanId.get(row.id);
                       const isZeroAllocation = hasTT && alloc!.sisaNominal === 0;
                       const excessNominal = alloc?.excessNominal ?? 0;
+                      const confirmed = isPenjualanConfirmedSelesai(row);
 
                       return (
                         <td className="px-3 py-2 border-l border-slate-200">
                           <div className="flex flex-col items-start gap-1">
-                            {row.isConfirmedSelesai ? (
+                            {confirmed ? (
                               <>
                                 <span className="inline-flex items-center gap-1 rounded bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[11px] font-semibold text-emerald-900 whitespace-nowrap">
                                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
@@ -1197,8 +1241,14 @@ export function PenjualanModule() {
 
                             {hasTT && (
                               <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                                Total {alloc!.entries.length} TT: Rp{' '}
+                                TT: {ttConfirmedCount}/{alloc!.entries.length} Selesai · Rp{' '}
                                 {formatNominal(alloc!.allocatedManual)}
+                              </span>
+                            )}
+
+                            {fmStats && (
+                              <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                                SJ Menyusul: {fmStats.confirmed}/{fmStats.total} Selesai
                               </span>
                             )}
                           </div>
@@ -1209,7 +1259,7 @@ export function PenjualanModule() {
                     {/* 10. Aksi Konfirmasi Selesai (Administrator & Admin Staf saja) */}
                     {!isEditing && canEditOperational && (
                       <td className="px-2.5 py-2 text-center border-l border-slate-200 whitespace-nowrap">
-                        {row.isConfirmedSelesai ? (
+                        {isPenjualanConfirmedSelesai(row) ? (
                           <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                             Terkonfirmasi
@@ -1528,9 +1578,9 @@ export function PenjualanModule() {
                 )}
 
                 <p className="text-[11px] text-slate-500">
-                  Setelah dikonfirmasi, status faktur menjadi <strong>Lunas / Selesai</strong> dan
-                  dapat dibersihkan saat <strong>Tutup Buku Periode</strong> apabila seluruh Tanda
-                  Terima terkait juga sudah lunas.
+                  Setelah dikonfirmasi, nomor faktur dikunci dari penarikan ulang. Jika keliru,
+                  status Selesai dapat dibatalkan kapan saja melalui{' '}
+                  <strong>Beranda → Tab Riwayat Sudah Dikonfirmasi Selesai</strong>.
                 </p>
               </div>
 

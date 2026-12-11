@@ -19,10 +19,21 @@ export interface PenjualanItem {
   tutupBukuAt?: string;
   /** Penanda konfirmasi manual bahwa faktur sudah selesai (termasuk pecahan Tanda Terima / selisih harga) */
   isConfirmedSelesai?: boolean;
+  /** Alias eksplisit konfirmasi selesai faktur induk (disinkronkan dengan isConfirmedSelesai) */
+  isConfirmedFaktur?: boolean;
+  /** Status konfirmasi faktur induk ('Aktif / Berjalan' | 'Selesai') */
+  status?: 'Aktif / Berjalan' | 'Selesai' | string;
   /** Timestamp ISO saat faktur dikonfirmasi selesai secara manual */
   confirmedSelesaiAt?: string;
   /** Nama user yang mengonfirmasi faktur selesai */
   confirmedSelesaiBy?: string;
+}
+
+export function isPenjualanConfirmedSelesai(
+  inv: Pick<PenjualanItem, 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'> | null | undefined
+): boolean {
+  if (!inv) return false;
+  return inv.isConfirmedSelesai === true || inv.isConfirmedFaktur === true || inv.status === 'Selesai';
 }
 
 export const PENJUALAN_STORAGE_KEY = 'skppf_penjualan';

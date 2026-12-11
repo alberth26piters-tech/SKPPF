@@ -4,13 +4,17 @@ import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from '../data/setoranPengantaranStorage';
+import { loadTandaTerimaFromStorage } from '../data/tandaTerimaStorage';
 import {
   DeliveryItem,
+  isDeliveryConfirmedSelesai,
   isFakturMenyusulDelivery,
   isKanvasParentDelivery,
+  isLinkedFromFakturMenyusul,
   isMergedDelivery,
 } from '../types/delivery';
-import { PenjualanItem } from '../types/penjualan';
+import { isPenjualanConfirmedSelesai, PenjualanItem } from '../types/penjualan';
+import { isTandaTerimaConfirmedSelesai } from '../types/tandaTerima';
 import { normInvoiceKey } from './partialInvoice';
 
 /**
@@ -138,8 +142,24 @@ export function getAvailableInvoicesForLinking(
   const excludedIds = new Set(options?.excludeDeliveryIds ?? []);
   const loadedPenjualanIds = new Set<string>();
   const loadedFakturKeys = new Set<string>();
+  const lockedPenjualanIds = new Set<string>();
+  const lockedFakturKeys = new Set<string>();
 
   deliveryList.forEach((dlv) => {
+    // Any linked Faktur Menyusul already confirmed "Selesai" locks its parent invoice number
+    if (isLinkedFromFakturMenyusul(dlv) && isDeliveryConfirmedSelesai(dlv)) {
+      if (dlv.penjualanId) lockedPenjualanIds.add(dlv.penjualanId);
+      const fk = normInvoiceKey(dlv.noFaktur);
+      if (fk && fk !== '-') lockedFakturKeys.add(fk);
+      if (dlv.merged_into_faktur) {
+        dlv.merged_into_faktur
+          .split(',')
+          .map((part) => normInvoiceKey(part))
+          .filter((part) => part && part !== '-')
+          .forEach((part) => lockedFakturKeys.add(part));
+      }
+    }
+
     if (excludedIds.has(dlv.id)) return;
     if (isKanvasParentDelivery(dlv)) return;
     if (isFakturMenyusulDelivery(dlv)) return;
@@ -154,10 +174,20 @@ export function getAvailableInvoicesForLinking(
     }
   });
 
+  // Any Tanda Terima confirmed "Selesai" also locks its parent invoice number
+  loadTandaTerimaFromStorage().forEach((tt) => {
+    if (!isTandaTerimaConfirmedSelesai(tt)) return;
+    if (tt.penjualanId) lockedPenjualanIds.add(tt.penjualanId);
+    const fk = normInvoiceKey(tt.noFaktur);
+    if (fk && fk !== '-') lockedFakturKeys.add(fk);
+  });
+
   return penjualanList.filter((inv) => {
+    if (isPenjualanConfirmedSelesai(inv)) return false;
+    if (lockedPenjualanIds.has(inv.id)) return false;
     if (loadedPenjualanIds.has(inv.id)) return false;
     const fKey = normInvoiceKey(inv.noFaktur);
-    if (fKey && loadedFakturKeys.has(fKey)) return false;
+    if (fKey && (loadedFakturKeys.has(fKey) || lockedFakturKeys.has(fKey))) return false;
     return true;
   });
 }

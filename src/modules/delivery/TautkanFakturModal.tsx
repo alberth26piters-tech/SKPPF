@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
+import { buildLockedInvoiceLookup } from '../../services/konfirmasiSelesaiService';
 import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
 import {
@@ -22,6 +23,7 @@ import {
   rankInvoicesForFakturMenyusul,
 } from '../../utils/fakturMenyusulSync';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
+import { normInvoiceKey } from '../../utils/partialInvoice';
 
 interface TautkanFakturModalProps {
   isOpen: boolean;
@@ -163,6 +165,16 @@ export const TautkanFakturModal: React.FC<TautkanFakturModalProps> = ({
 
     if (!cleanNoFaktur) {
       setError('No Faktur resmi wajib diisi.');
+      return;
+    }
+    const lockedLookup = buildLockedInvoiceLookup({
+      penjualanList: allPenjualan,
+      deliveryList: allDeliveries,
+    });
+    if (lockedLookup.lockedFakturKeys.has(normInvoiceKey(cleanNoFaktur))) {
+      setError(
+        `No Faktur "${cleanNoFaktur}" sudah dikonfirmasi Selesai (terkunci) sehingga tidak dapat ditautkan ulang. Batalkan status Selesai dari Beranda jika perlu koreksi.`
+      );
       return;
     }
     if (!cleanNamaToko) {

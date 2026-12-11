@@ -60,6 +60,14 @@ export interface DeliveryItem {
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai pengiriman ini */
   tutupBukuAt?: string;
+  /** Penanda konfirmasi manual bahwa pengiriman Faktur Menyusul ini sudah selesai */
+  isConfirmedSelesai?: boolean;
+  /** Status konfirmasi pengiriman ('Aktif / Berjalan' | 'Selesai') */
+  status?: 'Aktif / Berjalan' | 'Selesai' | string;
+  /** Timestamp ISO saat pengiriman dikonfirmasi selesai */
+  confirmedSelesaiAt?: string;
+  /** Nama user yang mengonfirmasi pengiriman selesai */
+  confirmedSelesaiBy?: string;
 }
 
 export function isKanvasParentDelivery(
@@ -111,6 +119,13 @@ export function isLinkedFromFakturMenyusul(
   const ket = (dlv.keterangan ?? '').trim();
   if (/(ex\s+sj:|ex\s+kirim\s+dulu|gabungan\s+\d+\s+kirim)/i.test(ket)) return true;
   return false;
+}
+
+export function isDeliveryConfirmedSelesai(
+  dlv: Pick<DeliveryItem, 'isConfirmedSelesai' | 'status'> | null | undefined
+): boolean {
+  if (!dlv) return false;
+  return dlv.isConfirmedSelesai === true || dlv.status === 'Selesai';
 }
 
 export const DELIVERY_STORAGE_KEY = 'skppf_delivery';
