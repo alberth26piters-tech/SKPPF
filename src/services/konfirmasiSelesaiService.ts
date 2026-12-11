@@ -1,4 +1,5 @@
 import { loadDeliveryFromStorage, saveDeliveryToStorage } from '../data/deliveryStorage';
+import { loadFakturPendingStatusMap } from '../data/fakturPendingStorage';
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../data/penjualanStorage';
 import { loadSetoranPenagihanFromStorage } from '../data/setoranPenagihanStorage';
 import { loadSetoranPengantaranFromStorage } from '../data/setoranPengantaranStorage';
@@ -10,6 +11,7 @@ import {
   isLinkedFromFakturMenyusul,
   isMergedDelivery,
 } from '../types/delivery';
+import { makeFakturPendingKey } from '../types/fakturPending';
 import { isPenjualanConfirmedSelesai, PenjualanItem } from '../types/penjualan';
 import { computePelunasanTotal, SetoranPenagihanItem } from '../types/setoranPenagihan';
 import { computeSetoranSaldo, SetoranPengantaranItem } from '../types/setoranPengantaran';
@@ -29,11 +31,11 @@ export interface LockedInvoiceLookup {
 
 /**
  * Compute all parent invoice IDs and normalized invoice keys that are LOCKED
- * because an associated Tanda Terima, Faktur Menyusul (Delivery), or Faktur Penjualan induk
- * has been manually confirmed as "Selesai".
+ * because the parent Faktur Penjualan (`noFaktur`) — or an associated Tanda Terima /
+ * Faktur Menyusul record — has been manually confirmed as "Selesai".
  *
- * When admin later clicks "Batalkan Selesai", the record flips back to `isConfirmedSelesai: false`
- * and its invoice number is immediately unlocked here.
+ * When admin later clicks "Batalkan Selesai" on the parent `noFaktur`, its status flips
+ * back to `isConfirmedSelesai: false` and the invoice number is immediately unlocked.
  */
 export function buildLockedInvoiceLookup(params?: {
   penjualanList?: PenjualanItem[];
@@ -63,7 +65,7 @@ export function buildLockedInvoiceLookup(params?: {
 
   penjualanList.forEach((inv) => {
     if (isPenjualanConfirmedSelesai(inv)) {
-      lockFaktur(inv.id, inv.noFaktur, 'Faktur Penjualan sudah dikonfirmasi Selesai');
+      lockFaktur(inv.id, inv.noFaktur, 'Nomor Induk Faktur sudah dikonfirmasi Selesai');
     }
   });
 
@@ -85,7 +87,11 @@ export function buildLockedInvoiceLookup(params?: {
         : 'Faktur Menyusul (Delivery) sudah dikonfirmasi Selesai';
       lockFaktur(dlv.penjualanId, dlv.noFaktur, reason);
       if (dlv.merged_into_faktur) {
-        lockFaktur(dlv.penjualanId, dlv.merged_into_faktur, reason);
+        dlv.merged_into_faktur
+          .split(',')
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .forEach((part) => lockFaktur(dlv.penjualanId, part, reason));
       }
     }
   });
@@ -155,7 +161,6 @@ function buildTandaTerimaPaymentSettledSet(
 
     if (linkedDeliveries.length === 0) return;
 
-    // Check if every linked delivery has a Setoran Pengantaran with saldo <= 0, pending <= 0, and kredit fully paid
     const allSettled = linkedDeliveries.every((dlv) => {
       const sp = spByDeliveryId.get(dlv.id);
       if (!sp) return false;
@@ -181,62 +186,70 @@ function buildTandaTerimaPaymentSettledSet(
   return settledTTIds;
 }
 
-export interface PendingTandaTerimaQueueItem {
-  item: TandaTerimaItem;
-  jumlahFaktur: number;
-  jumlahManual: number;
-  totalAllocatedForFaktur: number;
-  sisaAlokasi: number;
-  excessNominal: number;
-  isPaymentSettled: boolean;
-  reasonLabel: string;
-}
-
-export interface PendingFakturMenyusulQueueItem {
-  item: DeliveryItem;
-  sjLabel: string;
-  isMerged: boolean;
-}
-
-export interface PendingPenjualanQueueItem {
-  item: PenjualanItem;
-  ttTotalCount: number;
-  ttConfirmedCount: number;
-  fmTotalCount: number;
-  fmConfirmedCount: number;
-  totalAllocatedTT: number;
-  sisaAlokasi: number;
-  excessNominal: number;
-  allChildrenConfirmed: boolean;
-  readinessLabel: string;
-}
-
-export interface ConfirmedHistoryItem {
-  id: string;
-  entityType: KonfirmasiEntityType;
+/**
+ * Aggregated per-parent-invoice (`noFaktur` Penjualan) row for Beranda Monitoring & Peringatan.
+ * Strictly 1 row per parent `noFaktur` — never renders individual `skppf_tanda_terima` rows.
+ */
+export interface ParentFakturKonfirmasiItem {
+  penjualan: PenjualanItem;
   noFaktur: string;
-  referensi: string;
+  tglFaktur: string;
+  noRekap: string;
   namaToko: string;
   divisi: string;
-  nominal: number;
+  nilaiFaktur: number;
+  // Tanda Terima summary
+  ttCount: number;
+  ttTotalManual: number;
+  ttSisaAlokasi: number;
+  ttExcessNominal: number;
+  ttAllSettled: boolean;
+  // Faktur Menyusul (Delivery / SJ) summary
+  sjCount: number;
+  sjLabels: string[];
+  sjAllSettled: boolean;
+  // Trigger reasons for Tab 1
+  triggeredByTT: boolean;
+  triggeredByFM: boolean;
+  // Human-readable summary strings
+  ringkasanTautan: string;
+  // Confirmation audit metadata (Tab 2)
   confirmedSelesaiAt: string;
   confirmedSelesaiBy: string;
-  detailNote: string;
 }
 
 export interface KonfirmasiSelesaiDashboardData {
-  pendingTandaTerima: PendingTandaTerimaQueueItem[];
-  pendingFakturMenyusul: PendingFakturMenyusulQueueItem[];
-  pendingPenjualan: PendingPenjualanQueueItem[];
+  /** Tab 1: Parent `noFaktur` invoices ready for manual Konfirmasi Selesai (1 row per `noFaktur`) */
+  pendingParentFakturs: ParentFakturKonfirmasiItem[];
+  /** Tab 2: Parent `noFaktur` invoices already confirmed Selesai (1 row per `noFaktur`, newest first) */
+  confirmedParentFakturs: ParentFakturKonfirmasiItem[];
+  /** Total badge count for Tab 1 */
   totalPendingCount: number;
-  confirmedHistory: ConfirmedHistoryItem[];
-  /** Set of Tanda Terima IDs currently eligible to show the Konfirmasi Selesai button */
+  /** Set of Tanda Terima IDs currently eligible to show the module-level Konfirmasi Selesai button */
   eligibleTandaTerimaIds: Set<string>;
 }
 
+function buildRingkasanTautan(params: {
+  ttCount: number;
+  ttTotalManual: number;
+  nilaiFaktur: number;
+  sjCount: number;
+}): string {
+  const parts: string[] = [];
+  if (params.ttCount > 0) {
+    parts.push(
+      `${params.ttCount} Tanda Terima (Total Manual: Rp ${formatNominal(params.ttTotalManual)} vs Faktur: Rp ${formatNominal(params.nilaiFaktur)})`
+    );
+  }
+  if (params.sjCount > 0) {
+    parts.push(`${params.sjCount} SJ Tertaut`);
+  }
+  return parts.join(' · ') || 'Faktur Penjualan Induk';
+}
+
 /**
- * Build complete queue (Tab 1) & confirmed history (Tab 2) for Beranda Panel
- * AND module-level eligibility indicators.
+ * Build parent-invoice (`noFaktur`) queue (Tab 1) and confirmed history (Tab 2)
+ * for Beranda Monitoring & Peringatan, plus module-level eligibility lookup.
  */
 export function buildKonfirmasiSelesaiDashboardData(params?: {
   penjualanList?: PenjualanItem[];
@@ -251,6 +264,7 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
   const setoranPengantaranList =
     params?.setoranPengantaranList ?? loadSetoranPengantaranFromStorage();
   const setoranPenagihanList = params?.setoranPenagihanList ?? loadSetoranPenagihanFromStorage();
+  const pendingStatusMap = loadFakturPendingStatusMap();
 
   const allocationById = buildInvoiceAllocationMap(penjualanList, tandaTerimaList);
   const allocationByFaktur = new Map<string, ReturnType<typeof allocationById.get>>();
@@ -268,228 +282,209 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
     setoranPenagihanList
   );
 
-  // 1. Tanda Terima Perlu Konfirmasi Selesai (sisa <= 0 / melebihi faktur / lunas setoran, belum diklik selesai)
-  const pendingTandaTerima: PendingTandaTerimaQueueItem[] = [];
+  // Module-level TT eligibility (used by TandaTerimaModule)
   const eligibleTandaTerimaIds = new Set<string>();
-
   tandaTerimaList.forEach((tt) => {
     const linked =
       (tt.penjualanId ? allocationById.get(tt.penjualanId) : undefined) ??
       allocationByFaktur.get(normInvoiceKey(tt.noFaktur));
-
     const jumlahFaktur = linked ? linked.jumlahFaktur : Math.max(0, Number(tt.jumlahFaktur) || 0);
     const jumlahManual = Math.max(0, Number(tt.jumlahManual) || 0);
-    const totalAllocatedForFaktur = linked ? linked.allocatedManual : jumlahManual;
     const sisaAlokasi = linked ? linked.sisaNominal : Math.max(0, jumlahFaktur - jumlahManual);
     const excessNominal = linked ? linked.excessNominal : Math.max(0, jumlahManual - jumlahFaktur);
     const isPaymentSettled = paymentSettledTTIds.has(tt.id);
 
-    const isEligible =
-      jumlahManual > 0 && (sisaAlokasi <= 0 || excessNominal > 0 || isPaymentSettled);
-
-    if (isEligible) {
+    if (jumlahManual > 0 && (sisaAlokasi <= 0 || excessNominal > 0 || isPaymentSettled)) {
       eligibleTandaTerimaIds.add(tt.id);
     }
-
-    if (isTandaTerimaConfirmedSelesai(tt)) return;
-    if (!isEligible) return;
-
-    let reasonLabel = 'Sisa Alokasi Rp 0';
-    if (excessNominal > 0) {
-      reasonLabel = `Melebihi Nilai Faktur (+Rp ${formatNominal(excessNominal)})`;
-    } else if (isPaymentSettled && sisaAlokasi > 0) {
-      reasonLabel = 'Lunas Setoran (Sisa Tagihan Rp 0)';
-    } else if (isPaymentSettled) {
-      reasonLabel = 'Sisa Rp 0 · Lunas Setoran';
-    }
-
-    pendingTandaTerima.push({
-      item: tt,
-      jumlahFaktur,
-      jumlahManual,
-      totalAllocatedForFaktur,
-      sisaAlokasi,
-      excessNominal,
-      isPaymentSettled,
-      reasonLabel,
-    });
   });
 
-  pendingTandaTerima.sort((a, b) =>
-    (b.item.tglTandaTerima || '').localeCompare(a.item.tglTandaTerima || '')
-  );
+  // Index Setoran Pengantaran & Penagihan by deliveryId to inspect FM delivery status
+  const spByDeliveryId = new Map<string, SetoranPengantaranItem>();
+  setoranPengantaranList.forEach((sp) => {
+    if (sp.deliveryId) spByDeliveryId.set(sp.deliveryId, sp);
+  });
 
-  // Group linked Faktur Menyusul deliveries per invoice key & penjualanId
+  const pgByDeliveryId = new Map<string, SetoranPenagihanItem[]>();
+  setoranPenagihanList.forEach((pg) => {
+    if (!pg.deliveryId) return;
+    const arr = pgByDeliveryId.get(pg.deliveryId) ?? [];
+    arr.push(pg);
+    pgByDeliveryId.set(pg.deliveryId, arr);
+  });
+
+  const reloadedSourceDeliveryIds = new Set<string>();
+  deliveryList.forEach((dlv) => {
+    if (dlv.reloadedFromDeliveryId) {
+      reloadedSourceDeliveryIds.add(dlv.reloadedFromDeliveryId);
+    }
+  });
+
+  // Group linked Faktur Menyusul deliveries by parent invoice key & penjualanId
   const fmByFaktur = new Map<string, DeliveryItem[]>();
   const fmByPenjualanId = new Map<string, DeliveryItem[]>();
-  const pendingFakturMenyusul: PendingFakturMenyusulQueueItem[] = [];
 
   deliveryList.forEach((dlv) => {
     if (!isLinkedFromFakturMenyusul(dlv)) return;
+    if (dlv.penjualanId) {
+      const arr = fmByPenjualanId.get(dlv.penjualanId) ?? [];
+      arr.push(dlv);
+      fmByPenjualanId.set(dlv.penjualanId, arr);
+    }
     const fk = normInvoiceKey(dlv.noFaktur);
     if (fk && fk !== '-') {
       const arr = fmByFaktur.get(fk) ?? [];
       arr.push(dlv);
       fmByFaktur.set(fk, arr);
     }
-    if (dlv.penjualanId) {
-      const arr = fmByPenjualanId.get(dlv.penjualanId) ?? [];
-      arr.push(dlv);
-      fmByPenjualanId.set(dlv.penjualanId, arr);
-    }
-
-    if (!isDeliveryConfirmedSelesai(dlv)) {
-      pendingFakturMenyusul.push({
-        item: dlv,
-        sjLabel: getDeliverySjLabel(dlv),
-        isMerged: isMergedDelivery(dlv),
-      });
+    if (dlv.merged_into_faktur) {
+      dlv.merged_into_faktur
+        .split(',')
+        .map((part) => normInvoiceKey(part))
+        .filter((part) => part && part !== '-')
+        .forEach((part) => {
+          const arr = fmByFaktur.get(part) ?? [];
+          arr.push(dlv);
+          fmByFaktur.set(part, arr);
+        });
     }
   });
 
-  pendingFakturMenyusul.sort((a, b) =>
-    (b.item.tglMuat || '').localeCompare(a.item.tglMuat || '')
-  );
-
-  // 2. Faktur Penjualan Siap Selesai
-  const pendingPenjualan: PendingPenjualanQueueItem[] = [];
+  const pendingParentFakturs: ParentFakturKonfirmasiItem[] = [];
+  const confirmedParentFakturs: ParentFakturKonfirmasiItem[] = [];
+  const seenFakturKeys = new Set<string>();
 
   penjualanList.forEach((inv) => {
-    if (isPenjualanConfirmedSelesai(inv)) return;
-
-    const alloc = allocationById.get(inv.id);
-    const ttEntries = alloc?.entries ?? [];
     const fk = normInvoiceKey(inv.noFaktur);
+    if (!fk || fk === '-') return;
+    // Guarantee strictly 1 row per parent `noFaktur`
+    if (seenFakturKeys.has(fk)) return;
+    seenFakturKeys.add(fk);
 
-    // Deduplicate FM deliveries linked to this Penjualan invoice
+    const alloc = allocationById.get(inv.id) ?? allocationByFaktur.get(fk);
+    const ttEntries = alloc?.entries ?? [];
+    const ttCount = ttEntries.length;
+    const nilaiFaktur = Math.max(0, Number(inv.jumlah) || 0);
+    const ttTotalManual = alloc?.allocatedManual ?? 0;
+    const ttSisaAlokasi = alloc?.sisaNominal ?? Math.max(0, nilaiFaktur - ttTotalManual);
+    const ttExcessNominal = alloc?.excessNominal ?? Math.max(0, ttTotalManual - nilaiFaktur);
+    const ttAllSettled =
+      ttCount > 0 && ttEntries.every((tt) => paymentSettledTTIds.has(tt.id));
+
+    // Deduplicate linked Faktur Menyusul deliveries for this parent invoice
     const fmMap = new Map<string, DeliveryItem>();
     (fmByPenjualanId.get(inv.id) ?? []).forEach((d) => fmMap.set(d.id, d));
-    if (fk && fk !== '-') {
-      (fmByFaktur.get(fk) ?? []).forEach((d) => fmMap.set(d.id, d));
-    }
+    (fmByFaktur.get(fk) ?? []).forEach((d) => fmMap.set(d.id, d));
     const fmEntries = Array.from(fmMap.values());
+    const sjCount = fmEntries.length;
 
-    if (ttEntries.length === 0 && fmEntries.length === 0) return;
-
-    const ttConfirmedCount = ttEntries.filter((tt) => isTandaTerimaConfirmedSelesai(tt)).length;
-    const fmConfirmedCount = fmEntries.filter((d) => isDeliveryConfirmedSelesai(d)).length;
-
-    const allTTConfirmed = ttEntries.length === 0 || ttConfirmedCount === ttEntries.length;
-    const allFMConfirmed = fmEntries.length === 0 || fmConfirmedCount === fmEntries.length;
-    const allChildrenConfirmed = allTTConfirmed && allFMConfirmed;
-
-    const sisaAlokasi = alloc?.sisaNominal ?? Math.max(0, Number(inv.jumlah) || 0);
-    const excessNominal = alloc?.excessNominal ?? 0;
-    const hasZeroAllocationTT = ttEntries.length > 0 && sisaAlokasi === 0;
-
-    // Show in queue if ALL child TT & SJ are confirmed Selesai, OR TT allocation already reached 0 (including excess)
-    if (!allChildrenConfirmed && !hasZeroAllocationTT) return;
-
-    let readinessLabel = 'Siap Konfirmasi Selesai';
-    if (allChildrenConfirmed) {
-      const parts: string[] = [];
-      if (ttEntries.length > 0) parts.push(`${ttConfirmedCount}/${ttEntries.length} TT Selesai`);
-      if (fmEntries.length > 0) parts.push(`${fmConfirmedCount}/${fmEntries.length} SJ Selesai`);
-      readinessLabel = `Semua Selesai (${parts.join(' · ')})`;
-    } else if (excessNominal > 0) {
-      readinessLabel = `Dalam TT · Melebihi Faktur (+Rp ${formatNominal(excessNominal)})`;
-    } else {
-      readinessLabel = 'Dalam TT (Sisa Alokasi 0)';
-    }
-
-    pendingPenjualan.push({
-      item: inv,
-      ttTotalCount: ttEntries.length,
-      ttConfirmedCount,
-      fmTotalCount: fmEntries.length,
-      fmConfirmedCount,
-      totalAllocatedTT: alloc?.allocatedManual ?? 0,
-      sisaAlokasi,
-      excessNominal,
-      allChildrenConfirmed,
-      readinessLabel,
+    const sjLabelSet = new Set<string>();
+    fmEntries.forEach((d) => {
+      const lbl = getDeliverySjLabel(d);
+      if (lbl) {
+        lbl
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .forEach((s) => sjLabelSet.add(s));
+      }
     });
-  });
+    const sjLabels = Array.from(sjLabelSet);
 
-  pendingPenjualan.sort((a, b) => {
-    if (a.allChildrenConfirmed !== b.allChildrenConfirmed) {
-      return a.allChildrenConfirmed ? -1 : 1;
-    }
-    return (b.item.tglFaktur || '').localeCompare(a.item.tglFaktur || '');
-  });
-
-  // 3. Riwayat Sudah Dikonfirmasi Selesai (Tab 2 — newest first)
-  const confirmedHistory: ConfirmedHistoryItem[] = [];
-
-  tandaTerimaList.forEach((tt) => {
-    if (!isTandaTerimaConfirmedSelesai(tt)) return;
-    confirmedHistory.push({
-      id: tt.id,
-      entityType: 'tanda-terima',
-      noFaktur: tt.noFaktur || '-',
-      referensi: tt.noTandaTerima || '-',
-      namaToko: tt.namaToko || '-',
-      divisi: tt.divisi || '-',
-      nominal: Math.max(0, Number(tt.jumlahManual) || 0),
-      confirmedSelesaiAt: tt.confirmedSelesaiAt || tt.tglTandaTerima || '',
-      confirmedSelesaiBy: tt.confirmedSelesaiBy || 'Admin',
-      detailNote: `Tanda Terima · Faktur Awal Rp ${formatNominal(tt.jumlahFaktur)}`,
+    // Check whether linked Faktur Menyusul deliveries have any unresolved pending goods
+    const primaryFmEntries = fmEntries.filter((d) => !isMergedDelivery(d));
+    const hasActivePendingFM = primaryFmEntries.some((d) => {
+      const sp = spByDeliveryId.get(d.id);
+      if (!sp || (Number(sp.pending) || 0) <= 0) return false;
+      if (reloadedSourceDeliveryIds.has(d.id)) return false;
+      const pKey = makeFakturPendingKey(sp.noFaktur, sp.tglSetor);
+      const status = pendingStatusMap[pKey]?.status ?? 'Masih Pending';
+      return status !== 'Selesai';
     });
-  });
 
-  deliveryList.forEach((dlv) => {
-    if (!isLinkedFromFakturMenyusul(dlv) || !isDeliveryConfirmedSelesai(dlv)) return;
-    const sj = getDeliverySjLabel(dlv);
-    confirmedHistory.push({
-      id: dlv.id,
-      entityType: 'faktur-menyusul',
-      noFaktur: dlv.noFaktur || '-',
-      referensi: sj ? `SJ: ${sj}` : dlv.noRekap || '-',
-      namaToko: dlv.namaToko || '-',
-      divisi: dlv.divisi || '-',
-      nominal: Math.max(0, Number(dlv.jumlah) || 0),
-      confirmedSelesaiAt: dlv.confirmedSelesaiAt || dlv.tglMuat || '',
-      confirmedSelesaiBy: dlv.confirmedSelesaiBy || 'Admin',
-      detailNote: isMergedDelivery(dlv)
-        ? `SJ Gabungan · ${dlv.dTeam} (${dlv.rit})`
-        : `Faktur Menyusul · ${dlv.pic} / ${dlv.dTeam}`,
+    const sjAllSettled =
+      primaryFmEntries.length > 0 &&
+      primaryFmEntries.every((d) => {
+        const sp = spByDeliveryId.get(d.id);
+        if (!sp) return false;
+        if (computeSetoranSaldo(sp) > 0) return false;
+        if ((Number(sp.pending) || 0) > 0) return false;
+        const kredit = Math.max(0, Number(sp.kredit) || 0);
+        if (kredit > 0) {
+          const paid = (pgByDeliveryId.get(d.id) ?? []).reduce(
+            (sum, pg) => sum + computePelunasanTotal(pg),
+            0
+          );
+          if (kredit - paid > 0) return false;
+        }
+        return true;
+      });
+
+    // Trigger rules for Tab 1 ("Perlu Konfirmasi Selesai"):
+    // (1) Linked to Tanda Terima AND totalManual >= nilaiFaktur (sisa alokasi <= 0), OR
+    // (2) Linked to Faktur Menyusul (Delivery) AND pengirimannya sudah beres (!hasActivePendingFM)
+    const triggeredByTT =
+      ttCount > 0 && ttTotalManual > 0 && (ttTotalManual >= nilaiFaktur || ttSisaAlokasi <= 0);
+    const triggeredByFM = sjCount > 0 && !hasActivePendingFM;
+
+    const ringkasanTautan = buildRingkasanTautan({
+      ttCount,
+      ttTotalManual,
+      nilaiFaktur,
+      sjCount,
     });
-  });
 
-  penjualanList.forEach((inv) => {
-    if (!isPenjualanConfirmedSelesai(inv)) return;
-    const alloc = allocationById.get(inv.id);
-    const totalTT = alloc?.allocatedManual ?? 0;
-    confirmedHistory.push({
-      id: inv.id,
-      entityType: 'penjualan',
-      noFaktur: inv.noFaktur || '-',
-      referensi: inv.noRekap || '-',
+    const summaryItem: ParentFakturKonfirmasiItem = {
+      penjualan: inv,
+      noFaktur: inv.noFaktur,
+      tglFaktur: inv.tglFaktur,
+      noRekap: inv.noRekap || '-',
       namaToko: inv.namaToko || '-',
       divisi: inv.divisi || '-',
-      nominal: Math.max(0, Number(inv.jumlah) || 0),
+      nilaiFaktur,
+      ttCount,
+      ttTotalManual,
+      ttSisaAlokasi,
+      ttExcessNominal,
+      ttAllSettled,
+      sjCount,
+      sjLabels,
+      sjAllSettled,
+      triggeredByTT,
+      triggeredByFM,
+      ringkasanTautan,
       confirmedSelesaiAt: inv.confirmedSelesaiAt || inv.tglFaktur || '',
       confirmedSelesaiBy: inv.confirmedSelesaiBy || 'Admin',
-      detailNote:
-        totalTT > 0
-          ? `Faktur Induk · Total TT Rp ${formatNominal(totalTT)}`
-          : 'Faktur Penjualan Induk',
-    });
+    };
+
+    if (isPenjualanConfirmedSelesai(inv)) {
+      confirmedParentFakturs.push(summaryItem);
+      return;
+    }
+
+    // Never include brand-new invoices that haven't been pulled into TT or linked to FM Delivery
+    if (!triggeredByTT && !triggeredByFM) return;
+
+    pendingParentFakturs.push(summaryItem);
   });
 
-  confirmedHistory.sort((a, b) =>
+  // Sort Tab 1: excess/over-allocated & newest tglFaktur first
+  pendingParentFakturs.sort((a, b) => {
+    if ((a.ttExcessNominal > 0) !== (b.ttExcessNominal > 0)) {
+      return a.ttExcessNominal > 0 ? -1 : 1;
+    }
+    return (b.tglFaktur || '').localeCompare(a.tglFaktur || '');
+  });
+
+  // Sort Tab 2: most recently confirmed first
+  confirmedParentFakturs.sort((a, b) =>
     (b.confirmedSelesaiAt || '').localeCompare(a.confirmedSelesaiAt || '')
   );
 
-  const totalPendingCount =
-    pendingTandaTerima.length + pendingFakturMenyusul.length + pendingPenjualan.length;
-
   return {
-    pendingTandaTerima,
-    pendingFakturMenyusul,
-    pendingPenjualan,
-    totalPendingCount,
-    confirmedHistory,
+    pendingParentFakturs,
+    confirmedParentFakturs,
+    totalPendingCount: pendingParentFakturs.length,
     eligibleTandaTerimaIds,
   };
 }
@@ -602,8 +597,12 @@ export function setDeliveryConfirmedSelesai(params: {
 }
 
 /**
- * Confirm or undo "Selesai" on a parent Penjualan invoice record.
+ * Confirm or undo "Selesai" on a parent Penjualan invoice (`noFaktur`).
  * Syncs with Firestore `{ merge: true }` via `savePenjualanToStorage` and logs to `skppf_audit_logs`.
+ *
+ * When undoing (`confirmed: false`), also clears any child Tanda Terima or linked Faktur Menyusul
+ * confirmation flags tied to the same `noFaktur` so the parent invoice number is guaranteed unlocked
+ * across all Tanda Terima and Delivery pickers immediately.
  */
 export function setPenjualanConfirmedSelesai(params: {
   penjualanId: string;
@@ -611,6 +610,7 @@ export function setPenjualanConfirmedSelesai(params: {
   actor: AuthSession | null;
   currentList?: PenjualanItem[];
   totalTT?: number;
+  ringkasanTautan?: string;
 }): { updatedList: PenjualanItem[]; target?: PenjualanItem } {
   const list = params.currentList ?? loadPenjualanFromStorage();
   const target = list.find((r) => r.id === params.penjualanId);
@@ -618,6 +618,7 @@ export function setPenjualanConfirmedSelesai(params: {
 
   const actorName = resolveActorName(params.actor);
   const nowIso = new Date().toISOString();
+  const targetFakturKey = normInvoiceKey(target.noFaktur);
 
   let resolvedTotalTT = params.totalTT;
   if (resolvedTotalTT === undefined) {
@@ -627,7 +628,13 @@ export function setPenjualanConfirmedSelesai(params: {
   }
 
   const updatedList: PenjualanItem[] = list.map((row) => {
-    if (row.id !== params.penjualanId) return row;
+    const isMatch =
+      row.id === params.penjualanId ||
+      (targetFakturKey !== '' &&
+        targetFakturKey !== '-' &&
+        normInvoiceKey(row.noFaktur) === targetFakturKey);
+    if (!isMatch) return row;
+
     if (params.confirmed) {
       return {
         ...row,
@@ -649,13 +656,77 @@ export function setPenjualanConfirmedSelesai(params: {
   });
 
   savePenjualanToStorage(updatedList);
+
+  // On Undo ("Batalkan Selesai"), also clear any stale child TT / FM flags on the same parent noFaktur
+  // so that the parent invoice number unlocks immediately in all pickers.
+  if (!params.confirmed) {
+    const ttList = loadTandaTerimaFromStorage();
+    let ttChanged = false;
+    const nextTT = ttList.map((tt) => {
+      const sameParent =
+        tt.penjualanId === target.id ||
+        (targetFakturKey !== '' &&
+          targetFakturKey !== '-' &&
+          normInvoiceKey(tt.noFaktur) === targetFakturKey);
+      if (sameParent && isTandaTerimaConfirmedSelesai(tt)) {
+        ttChanged = true;
+        return {
+          ...tt,
+          isConfirmedSelesai: false,
+          isConfirmedTT: false,
+          status: 'Aktif / Berjalan',
+          confirmedSelesaiAt: undefined,
+          confirmedSelesaiBy: undefined,
+        };
+      }
+      return tt;
+    });
+    if (ttChanged) {
+      saveTandaTerimaToStorage(nextTT);
+    }
+
+    const dlvList = loadDeliveryFromStorage();
+    let dlvChanged = false;
+    const nextDlv = dlvList.map((dlv) => {
+      if (!isLinkedFromFakturMenyusul(dlv) || !isDeliveryConfirmedSelesai(dlv)) return dlv;
+      const mergedKeys = (dlv.merged_into_faktur ?? '')
+        .split(',')
+        .map((p) => normInvoiceKey(p))
+        .filter(Boolean);
+      const sameParent =
+        dlv.penjualanId === target.id ||
+        (targetFakturKey !== '' &&
+          targetFakturKey !== '-' &&
+          (normInvoiceKey(dlv.noFaktur) === targetFakturKey ||
+            mergedKeys.includes(targetFakturKey)));
+      if (sameParent) {
+        dlvChanged = true;
+        return {
+          ...dlv,
+          isConfirmedSelesai: false,
+          status: 'Aktif / Berjalan',
+          confirmedSelesaiAt: undefined,
+          confirmedSelesaiBy: undefined,
+        };
+      }
+      return dlv;
+    });
+    if (dlvChanged) {
+      saveDeliveryToStorage(nextDlv);
+    }
+  }
+
+  const detailStr = params.ringkasanTautan
+    ? params.ringkasanTautan
+    : `Total TT: Rp ${formatNominal(resolvedTotalTT)} vs Faktur: Rp ${formatNominal(target.jumlah)}`;
+
   void recordAuditLog({
     modul: 'Penjualan',
     aksi: 'EDIT',
     referensi: `${target.noFaktur} (${target.namaToko})`,
     ringkasanPerubahan: params.confirmed
-      ? `Konfirmasi manual faktur selesai (Total TT: Rp ${formatNominal(resolvedTotalTT)} vs Faktur: Rp ${formatNominal(target.jumlah)}; No Faktur dikunci)`
-      : `Batalkan Konfirmasi Selesai Faktur Penjualan: Selesai → Aktif / Berjalan (No Faktur ${target.noFaktur} dibuka kembali)`,
+      ? `Konfirmasi manual Nomor Induk selesai (${detailStr}; No Faktur ${target.noFaktur} dikunci)`
+      : `Batalkan Konfirmasi Selesai Nomor Induk: Selesai → Aktif / Berjalan (No Faktur ${target.noFaktur} dibuka kembali)`,
   });
 
   return { updatedList, target };

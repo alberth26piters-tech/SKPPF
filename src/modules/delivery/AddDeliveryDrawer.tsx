@@ -435,12 +435,8 @@ export function AddDeliveryDrawer({
         const normF = normSyncKey(tt.noFaktur);
         if (!normF) return;
 
-        // Skip jika TT atau faktur induknya sudah dikonfirmasi Selesai (terkunci)
-        if (
-          isTandaTerimaConfirmedSelesai(tt) ||
-          lockedLookup.lockedFakturKeys.has(normF) ||
-          (tt.penjualanId && lockedLookup.lockedPenjualanIds.has(tt.penjualanId))
-        ) {
+        // Skip jika baris Tanda Terima ini sendiri sudah dikonfirmasi Selesai (terkunci)
+        if (isTandaTerimaConfirmedSelesai(tt)) {
           return;
         }
 
