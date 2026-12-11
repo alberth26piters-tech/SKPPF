@@ -1037,6 +1037,7 @@ export function AddDeliveryDrawer({
           id: generateId('dlv_fm'),
           tipePengantaran: 'faktur_menyusul',
           is_faktur_menyusul: true,
+          isFakturMenyusul: true,
           noSuratJalanAwal: sj || undefined,
           ketBarangDikirim: barang || undefined,
           posoMw: row.posoMw || 'Poso',

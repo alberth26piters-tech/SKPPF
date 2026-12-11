@@ -8,6 +8,8 @@ export interface DeliveryItem {
   is_kanvas?: boolean;
   /** Penanda eksplisit baris pengiriman 'Kirim Dulu (Faktur Menyusul)' yang belum ditautkan ke faktur resmi */
   is_faktur_menyusul?: boolean;
+  /** Penanda bahwa baris pengiriman berasal dari Surat Jalan / Faktur Menyusul (kompatibel web & desktop) */
+  isFakturMenyusul?: boolean;
   /** Nomor Surat Jalan awal sebelum faktur resmi terbit (untuk audit trail 'Ex SJ') */
   noSuratJalanAwal?: string;
   /** Catatan jumlah / rincian barang yang dikirim (contoh: 50 Dos / 120 Koli) */
@@ -76,10 +78,26 @@ export function isKanvasParentDelivery(
   return dlv?.is_kanvas === true || dlv?.tipePengantaran === 'kanvas';
 }
 
+function hasOfficialNoFaktur(noFaktur: string | undefined): boolean {
+  const clean = (noFaktur ?? '').trim();
+  if (!clean || clean === '-') return false;
+  if (clean.toUpperCase().startsWith('MENYUSUL-')) return false;
+  return true;
+}
+
 export function isFakturMenyusulDelivery(
-  dlv: Pick<DeliveryItem, 'tipePengantaran' | 'is_faktur_menyusul'> | null | undefined
+  dlv:
+    | Pick<DeliveryItem, 'tipePengantaran' | 'is_faktur_menyusul' | 'isFakturMenyusul' | 'noFaktur'>
+    | null
+    | undefined
 ): boolean {
-  return dlv?.is_faktur_menyusul === true;
+  if (!dlv) return false;
+  if (dlv.is_faktur_menyusul === true) return true;
+  if (dlv.isFakturMenyusul === true && !hasOfficialNoFaktur(dlv.noFaktur)) return true;
+  if (dlv.tipePengantaran === 'faktur_menyusul' && !hasOfficialNoFaktur(dlv.noFaktur)) {
+    return true;
+  }
+  return false;
 }
 
 export function isMergedDelivery(
@@ -89,8 +107,9 @@ export function isMergedDelivery(
 }
 
 /**
- * Returns true if a Delivery row originated from "Faktur Menyusul" and has already been
- * linked to an official invoice (supports both newly tagged and legacy production rows).
+ * Returns true ONLY if a Delivery row originated from "Faktur Menyusul / Surat Jalan"
+ * and has already been linked to an official invoice (regular deliveries entered with
+ * an official invoice from the start always return false).
  */
 export function isLinkedFromFakturMenyusul(
   dlv:
@@ -100,8 +119,10 @@ export function isLinkedFromFakturMenyusul(
         | 'tipePengantaran'
         | 'is_kanvas'
         | 'is_faktur_menyusul'
+        | 'isFakturMenyusul'
         | 'is_merged_delivery'
         | 'was_faktur_menyusul'
+        | 'noFaktur'
         | 'noSuratJalanAwal'
         | 'ketBarangDikirim'
         | 'keterangan'
@@ -111,7 +132,9 @@ export function isLinkedFromFakturMenyusul(
 ): boolean {
   if (!dlv) return false;
   if (isFakturMenyusulDelivery(dlv) || isKanvasParentDelivery(dlv)) return false;
+  if (!hasOfficialNoFaktur(dlv.noFaktur)) return false;
   if (dlv.was_faktur_menyusul === true) return true;
+  if (dlv.isFakturMenyusul === true) return true;
   if (isMergedDelivery(dlv)) return true;
   if ((dlv.noSuratJalanAwal ?? '').trim().length > 0) return true;
   if ((dlv.ketBarangDikirim ?? '').trim().length > 0) return true;

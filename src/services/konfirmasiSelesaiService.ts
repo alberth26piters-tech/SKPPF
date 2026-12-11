@@ -23,6 +23,43 @@ import { recordAuditLog } from './auditLogService';
 
 export type KonfirmasiEntityType = 'tanda-terima' | 'faktur-menyusul' | 'penjualan';
 
+/**
+ * Returns true if a parent Penjualan invoice (`noFaktur`) requires manual
+ * "Konfirmasi Selesai" in the Beranda control panel (special cases only):
+ * 1) Split invoice across multiple Tanda Terima (`ttCount > 1`), OR
+ * 2) Total Tanda Terima manual nominal exceeds invoice value (`ttTotalManual > nilaiFaktur`, e.g., bonus / price diff), OR
+ * 3) Linked to one or more Faktur Menyusul / Surat Jalan deliveries (`sjCount > 0`).
+ *
+ * Normal single-TT invoices whose manual nominal matches the invoice value exactly
+ * (`ttCount === 1 && ttTotalManual === nilaiFaktur && sjCount === 0`) are automatically
+ * considered complete without entering the manual confirmation queue.
+ */
+export function requiresManualKonfirmasiSelesai(params: {
+  ttCount: number;
+  ttTotalManual: number;
+  nilaiFaktur: number;
+  sjCount: number;
+}): boolean {
+  if (params.sjCount > 0) return true;
+  if (params.ttCount > 1) return true;
+  if (params.ttCount > 0 && params.ttTotalManual > params.nilaiFaktur) return true;
+  return false;
+}
+
+export function isNormalSingleTTAutoSelesai(params: {
+  ttCount: number;
+  ttTotalManual: number;
+  nilaiFaktur: number;
+  sjCount: number;
+}): boolean {
+  return (
+    params.sjCount === 0 &&
+    params.ttCount === 1 &&
+    params.nilaiFaktur > 0 &&
+    params.ttTotalManual === params.nilaiFaktur
+  );
+}
+
 export interface LockedInvoiceLookup {
   lockedPenjualanIds: Set<string>;
   lockedFakturKeys: Set<string>;
@@ -208,9 +245,10 @@ export interface ParentFakturKonfirmasiItem {
   sjCount: number;
   sjLabels: string[];
   sjAllSettled: boolean;
-  // Trigger reasons for Tab 1
+  // Trigger reasons for Tab 1 (special cases only)
   triggeredByTT: boolean;
   triggeredByFM: boolean;
+  specialReasons: string[];
   // Human-readable summary strings
   ringkasanTautan: string;
   // Confirmation audit metadata (Tab 2)
@@ -420,12 +458,25 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
         return true;
       });
 
-    // Trigger rules for Tab 1 ("Perlu Konfirmasi Selesai"):
-    // (1) Linked to Tanda Terima AND totalManual >= nilaiFaktur (sisa alokasi <= 0), OR
-    // (2) Linked to Faktur Menyusul (Delivery) AND pengirimannya sudah beres (!hasActivePendingFM)
-    const triggeredByTT =
-      ttCount > 0 && ttTotalManual > 0 && (ttTotalManual >= nilaiFaktur || ttSisaAlokasi <= 0);
+    // Trigger rules for Tab 1 ("Perlu Konfirmasi Selesai") — SPECIAL CASES ONLY:
+    // Normal single-TT invoices where `totalManual === nilaiFaktur` & no SJ are automatically
+    // considered selesai and MUST NOT clutter the manual confirmation queue in Beranda.
+    // Queue includes ONLY parent `noFaktur` matching:
+    // (1) Faktur pecahan multi-TT (`ttCount > 1`) whose allocation reached/exceeded nilaiFaktur, OR
+    // (2) Nilai lebih / barang bonus (`ttTotalManual > nilaiFaktur`), OR
+    // (3) Faktur susulan dari Surat Jalan (`sjCount > 0`) whose delivery has no active pending.
+    const isSpecialTTCase =
+      ttCount > 0 &&
+      ttTotalManual > 0 &&
+      (ttTotalManual >= nilaiFaktur || ttSisaAlokasi <= 0) &&
+      (ttCount > 1 || ttExcessNominal > 0);
+    const triggeredByTT = isSpecialTTCase;
     const triggeredByFM = sjCount > 0 && !hasActivePendingFM;
+
+    const specialReasons: string[] = [];
+    if (ttCount > 1) specialReasons.push('Faktur Pecahan Multi-TT');
+    if (ttExcessNominal > 0) specialReasons.push('Nilai Lebih / Bonus');
+    if (sjCount > 0) specialReasons.push('Faktur Susulan (SJ)');
 
     const ringkasanTautan = buildRingkasanTautan({
       ttCount,
@@ -452,6 +503,7 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
       sjAllSettled,
       triggeredByTT,
       triggeredByFM,
+      specialReasons,
       ringkasanTautan,
       confirmedSelesaiAt: inv.confirmedSelesaiAt || inv.tglFaktur || '',
       confirmedSelesaiBy: inv.confirmedSelesaiBy || 'Admin',
@@ -462,7 +514,8 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
       return;
     }
 
-    // Never include brand-new invoices that haven't been pulled into TT or linked to FM Delivery
+    // Exclude normal single-TT exact matches (`ttCount === 1 && ttTotalManual === nilaiFaktur && sjCount === 0`),
+    // brand-new unpulled invoices, and still-partial single-TT invoices.
     if (!triggeredByTT && !triggeredByFM) return;
 
     pendingParentFakturs.push(summaryItem);

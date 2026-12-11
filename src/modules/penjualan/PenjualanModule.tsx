@@ -35,19 +35,13 @@ import {
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
-import { setPenjualanConfirmedSelesai } from '../../services/konfirmasiSelesaiService';
 import { AuditFieldDef } from '../../types/auditLog';
-import {
-  DeliveryItem,
-  isDeliveryConfirmedSelesai,
-  isLinkedFromFakturMenyusul,
-} from '../../types/delivery';
+import { DeliveryItem, isLinkedFromFakturMenyusul } from '../../types/delivery';
 import {
   isPenjualanConfirmedSelesai,
   PenjualanItem,
   WILAYAH_OPTIONS,
 } from '../../types/penjualan';
-import { isTandaTerimaConfirmedSelesai } from '../../types/tandaTerima';
 import { exportPenjualanToExcel } from '../../utils/excelExports';
 import {
   downloadPenjualanTemplate,
@@ -117,7 +111,7 @@ function comparePenjualanDefault(a: PenjualanItem, b: PenjualanItem): number {
 }
 
 export function PenjualanModule() {
-  const { session, canEditOperational, canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<PenjualanItem[]>(() => loadPenjualanFromStorage());
   const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
   const [searchQuery, setSearchQuery] = useState('');
@@ -150,9 +144,6 @@ export function PenjualanModule() {
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<PageSizeOption>(10);
 
-  // Modal konfirmasi manual faktur selesai (Lunas / Selesai)
-  const [confirmSelesaiTarget, setConfirmSelesaiTarget] = useState<PenjualanItem | null>(null);
-
   // Subtle transient inline notice
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -173,9 +164,9 @@ export function PenjualanModule() {
     [activeSource, tandaTerimaList]
   );
 
-  // Track linked Faktur Menyusul Delivery counts (total & confirmed Selesai) per Penjualan invoice
-  const fmProgressByPenjualanId = useMemo(() => {
-    const map = new Map<string, { total: number; confirmed: number }>();
+  // Track linked Faktur Menyusul (Surat Jalan) counts per Penjualan invoice
+  const fmCountByPenjualanId = useMemo(() => {
+    const map = new Map<string, number>();
     const fmByFaktur = new Map<string, DeliveryItem[]>();
     const fmByPid = new Map<string, DeliveryItem[]>();
 
@@ -195,18 +186,14 @@ export function PenjualanModule() {
     });
 
     activeSource.forEach((inv) => {
-      const seen = new Map<string, DeliveryItem>();
-      (fmByPid.get(inv.id) ?? []).forEach((d) => seen.set(d.id, d));
+      const seen = new Set<string>();
+      (fmByPid.get(inv.id) ?? []).forEach((d) => seen.add(d.id));
       const fk = normInvoiceKey(inv.noFaktur);
       if (fk && fk !== '-') {
-        (fmByFaktur.get(fk) ?? []).forEach((d) => seen.set(d.id, d));
+        (fmByFaktur.get(fk) ?? []).forEach((d) => seen.add(d.id));
       }
       if (seen.size > 0) {
-        const list = Array.from(seen.values());
-        map.set(inv.id, {
-          total: list.length,
-          confirmed: list.filter((d) => isDeliveryConfirmedSelesai(d)).length,
-        });
+        map.set(inv.id, seen.size);
       }
     });
 
@@ -366,25 +353,6 @@ export function PenjualanModule() {
   const handleDeleteDraftRow = (id: string) => {
     if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
-  };
-
-  const handleConfirmFakturSelesai = () => {
-    if (!confirmSelesaiTarget || !canEditOperational) return;
-    const target = confirmSelesaiTarget;
-    const alloc = allocationMap.get(target.id);
-    const totalTT = alloc?.allocatedManual ?? 0;
-
-    const { updatedList } = setPenjualanConfirmedSelesai({
-      penjualanId: target.id,
-      confirmed: true,
-      actor: session,
-      currentList: items,
-      totalTT,
-    });
-
-    setItems(updatedList);
-    setConfirmSelesaiTarget(null);
-    triggerNotice(`Faktur ${target.noFaktur} berhasil dikonfirmasi Lunas / Selesai & nomor faktur dikunci.`);
   };
 
   const checkFakturMenyusulAutoLink = (incomingInvoices: PenjualanItem[]) => {
@@ -974,11 +942,6 @@ export function PenjualanModule() {
                     Status Faktur
                   </th>
                 )}
-                {!isEditing && canEditOperational && (
-                  <th className="px-2.5 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-40">
-                    Aksi
-                  </th>
-                )}
                 {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
@@ -991,7 +954,7 @@ export function PenjualanModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing ? (canDeleteData ? 9 : 8) : canEditOperational ? 10 : 9}
+                    colSpan={isEditing ? (canDeleteData ? 9 : 8) : 9}
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -1191,14 +1154,19 @@ export function PenjualanModule() {
                     {/* 9. Status Faktur (read-only mode) */}
                     {!isEditing && (() => {
                       const alloc = allocationMap.get(row.id);
-                      const hasTT = Boolean(alloc && alloc.entries.length > 0);
-                      const ttConfirmedCount = hasTT
-                        ? alloc!.entries.filter((tt) => isTandaTerimaConfirmedSelesai(tt)).length
-                        : 0;
-                      const fmStats = fmProgressByPenjualanId.get(row.id);
+                      const ttCount = alloc?.entries.length ?? 0;
+                      const hasTT = ttCount > 0;
+                      const sjCount = fmCountByPenjualanId.get(row.id) ?? 0;
+                      const nilaiFaktur = Math.max(0, Number(row.jumlah) || 0);
                       const isZeroAllocation = hasTT && alloc!.sisaNominal === 0;
                       const excessNominal = alloc?.excessNominal ?? 0;
                       const confirmed = isPenjualanConfirmedSelesai(row);
+                      const isAutoNormalSingleTT =
+                        !confirmed &&
+                        sjCount === 0 &&
+                        ttCount === 1 &&
+                        nilaiFaktur > 0 &&
+                        alloc!.allocatedManual === nilaiFaktur;
 
                       return (
                         <td className="px-3 py-2 border-l border-slate-200">
@@ -1215,9 +1183,14 @@ export function PenjualanModule() {
                                   </span>
                                 )}
                               </>
+                            ) : isAutoNormalSingleTT ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                                Selesai (TT Pas)
+                              </span>
                             ) : isZeroAllocation ? (
                               <span className="inline-flex items-center rounded bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800 whitespace-nowrap">
-                                Dalam Tanda Terima (Sisa Alokasi 0)
+                                Dalam Tanda Terima (Perlu Kontrol Beranda)
                               </span>
                             ) : hasTT ? (
                               <>
@@ -1228,6 +1201,10 @@ export function PenjualanModule() {
                                   Sisa Alokasi: Rp {formatNominal(alloc!.sisaNominal)}
                                 </span>
                               </>
+                            ) : sjCount > 0 ? (
+                              <span className="inline-flex items-center rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-semibold text-amber-900 whitespace-nowrap">
+                                Faktur Susulan ({sjCount} SJ Tertaut)
+                              </span>
                             ) : (
                               <span className="text-xs text-slate-400">Belum Tanda Terima</span>
                             )}
@@ -1241,42 +1218,20 @@ export function PenjualanModule() {
 
                             {hasTT && (
                               <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                                TT: {ttConfirmedCount}/{alloc!.entries.length} Selesai · Rp{' '}
+                                {ttCount} TT · Total Manual Rp{' '}
                                 {formatNominal(alloc!.allocatedManual)}
                               </span>
                             )}
 
-                            {fmStats && (
+                            {sjCount > 0 && hasTT && (
                               <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                                SJ Menyusul: {fmStats.confirmed}/{fmStats.total} Selesai
+                                {sjCount} SJ Tertaut
                               </span>
                             )}
                           </div>
                         </td>
                       );
                     })()}
-
-                    {/* 10. Aksi Konfirmasi Selesai (Administrator & Admin Staf saja) */}
-                    {!isEditing && canEditOperational && (
-                      <td className="px-2.5 py-2 text-center border-l border-slate-200 whitespace-nowrap">
-                        {isPenjualanConfirmedSelesai(row) ? (
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            Terkonfirmasi
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmSelesaiTarget(row)}
-                            title="Konfirmasi manual bahwa faktur ini sudah selesai / lunas"
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-md transition-colors whitespace-nowrap cursor-pointer"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
-                            Konfirmasi Selesai
-                          </button>
-                        )}
-                      </td>
-                    )}
 
                     {/* Delete button column in Edit Mode (Administrator only) */}
                     {isEditing && canDeleteData && (
@@ -1307,7 +1262,6 @@ export function PenjualanModule() {
                   {formatNominal(totalNominal)}
                 </td>
                 {!isEditing && <td className="border-l border-slate-200" />}
-                {!isEditing && canEditOperational && <td className="border-l border-slate-200" />}
                 {isEditing && canDeleteData && <td className="border-l border-slate-200" />}
               </tr>
             </tfoot>
@@ -1479,132 +1433,6 @@ export function PenjualanModule() {
           </div>
         </div>
       )}
-      {/* Modal Konfirmasi Manual Faktur Selesai */}
-      {canEditOperational && confirmSelesaiTarget && (() => {
-        const alloc = allocationMap.get(confirmSelesaiTarget.id);
-        const totalTT = alloc?.allocatedManual ?? 0;
-        const sisaAlokasi = alloc?.sisaNominal ?? Math.max(0, Number(confirmSelesaiTarget.jumlah) || 0);
-        const excessNominal = alloc?.excessNominal ?? 0;
-        const ttCount = alloc?.entries.length ?? 0;
-
-        return (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="confirm-faktur-selesai-title"
-          >
-            <div className="bg-white border border-slate-300 rounded-xl shadow-2xl max-w-md w-full overflow-hidden">
-              <div className="px-5 py-4 bg-emerald-50 border-b border-emerald-200 flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-                  <div>
-                    <h3
-                      id="confirm-faktur-selesai-title"
-                      className="text-sm font-bold text-slate-900"
-                    >
-                      Konfirmasi Faktur Selesai?
-                    </h3>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Pastikan seluruh pengantaran, selisih harga/barang bonus, dan penagihan
-                      faktur ini telah beres.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setConfirmSelesaiTarget(null)}
-                  aria-label="Tutup dialog konfirmasi"
-                  className="p-1 text-slate-500 hover:text-slate-800 rounded cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="p-5 space-y-3.5 text-xs">
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">No Faktur</span>
-                    <span className="font-mono font-bold text-slate-900">
-                      {confirmSelesaiTarget.noFaktur}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Nama Toko</span>
-                    <span className="font-semibold text-slate-900 text-right">
-                      {confirmSelesaiTarget.namaToko}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Divisi / Tgl Faktur</span>
-                    <span className="text-slate-700 font-mono tabular-nums">
-                      {confirmSelesaiTarget.divisi} ·{' '}
-                      {formatDateDDMMYYYY(confirmSelesaiTarget.tglFaktur)}
-                    </span>
-                  </div>
-                  <div className="pt-2 mt-2 border-t border-slate-200 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">Nilai Faktur Awal</span>
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        Rp {formatNominal(confirmSelesaiTarget.jumlah)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">
-                        Total Tanda Terima ({ttCount} pecahan)
-                      </span>
-                      <span className="font-mono font-semibold text-blue-800 tabular-nums">
-                        Rp {formatNominal(totalTT)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">Sisa Alokasi Faktur</span>
-                      <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                        Rp {formatNominal(sisaAlokasi)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {excessNominal > 0 && (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900">
-                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 mt-0.5" />
-                    <span>
-                      Total Tanda Terima <strong>Melebihi Nilai Faktur (+Rp {formatNominal(excessNominal)})</strong>.
-                      Konfirmasi ini akan menandai faktur sebagai <strong>Lunas / Selesai</strong> dan
-                      mencatat perbandingan nominal di Audit Log.
-                    </span>
-                  </div>
-                )}
-
-                <p className="text-[11px] text-slate-500">
-                  Setelah dikonfirmasi, nomor faktur dikunci dari penarikan ulang. Jika keliru,
-                  status Selesai dapat dibatalkan kapan saja melalui{' '}
-                  <strong>Beranda → Tab Riwayat Sudah Dikonfirmasi Selesai</strong>.
-                </p>
-              </div>
-
-              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmSelesaiTarget(null)}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmFakturSelesai}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Ya, Konfirmasi Selesai
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 }

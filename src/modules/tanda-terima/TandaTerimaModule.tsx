@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   Check,
-  CheckCircle2,
   Download,
   FileSpreadsheet,
   Lock,
@@ -36,16 +35,8 @@ import {
   recordAuditLog,
   recordAuditLogsBatch,
 } from '../../services/auditLogService';
-import {
-  buildKonfirmasiSelesaiDashboardData,
-  setTandaTerimaConfirmedSelesai,
-} from '../../services/konfirmasiSelesaiService';
 import { AuditFieldDef } from '../../types/auditLog';
-import {
-  isTandaTerimaConfirmedSelesai,
-  TANDA_TERIMA_STORAGE_KEY,
-  TandaTerimaItem,
-} from '../../types/tandaTerima';
+import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../../types/tandaTerima';
 import { exportTandaTerimaToExcel } from '../../utils/excelExports';
 import { downloadTandaTerimaTemplate } from '../../utils/excelTandaTerima';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
@@ -64,7 +55,7 @@ const TANDA_TERIMA_AUDIT_FIELDS: AuditFieldDef<TandaTerimaItem>[] = [
 ];
 
 export function TandaTerimaModule() {
-  const { session, canEditOperational, canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<TandaTerimaItem[]>(() => loadTandaTerimaFromStorage());
   const [knownStoreNames, setKnownStoreNames] = useState<string[]>(() =>
     loadAllKnownStoreNames()
@@ -81,11 +72,10 @@ export function TandaTerimaModule() {
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<TandaTerimaItem[]>([]);
 
-  // Right slide-over Form ADD drawer, Import modal, Print Tanda Terima modal & Konfirmasi Selesai modal
+  // Right slide-over Form ADD drawer, Import modal & Print Tanda Terima modal
   const [showAddDrawer, setShowAddDrawer] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [printNoTT, setPrintNoTT] = useState<string | null>(null);
-  const [confirmSelesaiTT, setConfirmSelesaiTT] = useState<TandaTerimaItem | null>(null);
 
   // Subtle inline confirmation notice & validation error
   const [notice, setNotice] = useState<string | null>(null);
@@ -175,33 +165,6 @@ export function TandaTerimaModule() {
     return { count, totalExcess };
   }, [allocationById]);
 
-  // Tanda Terima IDs whose remaining balance <= 0 / excess / payment settled (eligible for manual Konfirmasi Selesai)
-  const eligibleTTIds = useMemo(
-    () =>
-      buildKonfirmasiSelesaiDashboardData({
-        penjualanList,
-        tandaTerimaList: items,
-      }).eligibleTandaTerimaIds,
-    [penjualanList, items]
-  );
-
-  const handleConfirmTandaTerimaSelesai = () => {
-    if (!confirmSelesaiTT || !canEditOperational) return;
-    const { updatedList, target } = setTandaTerimaConfirmedSelesai({
-      tandaTerimaId: confirmSelesaiTT.id,
-      confirmed: true,
-      actor: session,
-      currentList: items,
-    });
-    setItems(updatedList);
-    setConfirmSelesaiTT(null);
-    if (target) {
-      triggerNotice(
-        `Tanda Terima ${target.noTandaTerima} (${target.noFaktur}) dikonfirmasi Selesai & nomor faktur dikunci.`
-      );
-    }
-  };
-
   // Count how many rows share the same No Tanda Terima in draft (for 1-click "Samakan 1 TT")
   const draftCountByNoTT = useMemo(() => {
     const map = new Map<string, number>();
@@ -220,9 +183,6 @@ export function TandaTerimaModule() {
     return activeSource.filter((row) => {
       if (q) {
         const origStore = resolveOriginalStore(row).toLowerCase();
-        const statusKeywords = isTandaTerimaConfirmedSelesai(row)
-          ? 'selesai terkonfirmasi'
-          : 'aktif berjalan';
         const matches =
           row.divisi.toLowerCase().includes(q) ||
           row.noTandaTerima.toLowerCase().includes(q) ||
@@ -231,8 +191,7 @@ export function TandaTerimaModule() {
           row.namaToko.toLowerCase().includes(q) ||
           origStore.includes(q) ||
           (row.area || '').toLowerCase().includes(q) ||
-          row.keterangan.toLowerCase().includes(q) ||
-          statusKeywords.includes(q);
+          row.keterangan.toLowerCase().includes(q);
         if (!matches) return false;
       }
 
@@ -673,7 +632,7 @@ export function TandaTerimaModule() {
 
           {/* 3. Tabel Utama Daftar Tanda Terima */}
           <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
-            <table className="w-full text-sm border-collapse min-w-[1320px]">
+            <table className="w-full text-sm border-collapse min-w-[1160px]">
               <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
                 <tr className="text-xs font-semibold">
                   <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-28">
@@ -703,11 +662,6 @@ export function TandaTerimaModule() {
                   <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-48">
                     Keterangan
                   </th>
-                  {!isEditing && (
-                    <th className="px-3 py-2.5 text-center border-r border-slate-200 whitespace-nowrap w-44">
-                      Status / Konfirmasi
-                    </th>
-                  )}
                   <th className="px-2 py-2.5 text-center whitespace-nowrap w-16">
                     {isEditing && canDeleteData ? 'Hapus' : 'Cetak'}
                   </th>
@@ -717,7 +671,7 @@ export function TandaTerimaModule() {
               <tbody className="divide-y divide-slate-200 text-[13px]">
                 {filteredItems.length === 0 ? (
                   <tr>
-                    <td colSpan={isEditing ? 10 : 11} className="px-6 py-14 text-center text-slate-500">
+                    <td colSpan={10} className="px-6 py-14 text-center text-slate-500">
                       <p className="text-sm font-medium text-slate-700 mb-1">
                         {hasActiveFilter
                           ? 'Tidak ada data Tanda Terima yang sesuai dengan filter.'
@@ -956,45 +910,7 @@ export function TandaTerimaModule() {
                           )}
                         </td>
 
-                        {/* 10. Status / Konfirmasi Selesai (mode baca) */}
-                        {!isEditing && (() => {
-                          const isConfirmed = isTandaTerimaConfirmedSelesai(row);
-                          const isEligible = eligibleTTIds.has(row.id);
-
-                          return (
-                            <td className="px-3 py-2 text-center border-r border-slate-200 whitespace-nowrap">
-                              {isConfirmed ? (
-                                <div className="inline-flex flex-col items-center gap-0.5">
-                                  <span className="inline-flex items-center gap-1 rounded bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[11px] font-semibold text-emerald-900">
-                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
-                                    Selesai
-                                  </span>
-                                  {row.confirmedSelesaiBy && (
-                                    <span className="text-[10px] text-slate-500">
-                                      {row.confirmedSelesaiBy}
-                                    </span>
-                                  )}
-                                </div>
-                              ) : canEditOperational && isEligible ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmSelesaiTT(row)}
-                                  title="Konfirmasi manual Tanda Terima ini selesai & kunci nomor faktur"
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-md transition-colors cursor-pointer"
-                                >
-                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
-                                  Konfirmasi Selesai
-                                </button>
-                              ) : (
-                                <span className="inline-flex items-center rounded bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                                  Aktif / Berjalan
-                                </span>
-                              )}
-                            </td>
-                          );
-                        })()}
-
-                        {/* 11. Hapus (Edit mode & Administrator) / Cetak TT */}
+                        {/* 10. Hapus (Edit mode & Administrator) / Cetak TT */}
                         <td className="px-2 py-2 text-center">
                           {isEditing && canDeleteData ? (
                             <button
@@ -1055,7 +971,6 @@ export function TandaTerimaModule() {
                     )}
                   </td>
                   <td className="px-3 py-2.5 border-r border-slate-200" />
-                  {!isEditing && <td className="px-3 py-2.5 border-r border-slate-200" />}
                   <td className="px-2 py-2.5" />
                 </tr>
               </tfoot>
@@ -1104,122 +1019,6 @@ export function TandaTerimaModule() {
         />
       )}
 
-      {/* 7. Modal Konfirmasi Manual Tanda Terima Selesai */}
-      {canEditOperational && confirmSelesaiTT && (() => {
-        const alloc = resolveRowAllocation(confirmSelesaiTT);
-        return (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="confirm-tt-selesai-title"
-          >
-            <div className="bg-white border border-slate-300 rounded-xl shadow-2xl max-w-md w-full overflow-hidden">
-              <div className="px-5 py-4 bg-emerald-50 border-b border-emerald-200 flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-                  <div>
-                    <h3
-                      id="confirm-tt-selesai-title"
-                      className="text-sm font-bold text-slate-900"
-                    >
-                      Konfirmasi Tanda Terima Selesai?
-                    </h3>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Status Tanda Terima akan berubah menjadi <strong>Selesai</strong> dan nomor
-                      faktur terkait akan dikunci dari penarikan ulang.
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setConfirmSelesaiTT(null)}
-                  aria-label="Tutup dialog konfirmasi"
-                  className="p-1 text-slate-500 hover:text-slate-800 rounded cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <div className="p-5 space-y-3.5 text-xs">
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">No Tanda Terima</span>
-                    <span className="font-mono font-bold text-slate-900">
-                      {confirmSelesaiTT.noTandaTerima}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">No Faktur</span>
-                    <span className="font-mono font-semibold text-slate-900">
-                      {confirmSelesaiTT.noFaktur}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-500">Nama Toko</span>
-                    <span className="font-semibold text-slate-900 text-right">
-                      {confirmSelesaiTT.namaToko}
-                    </span>
-                  </div>
-                  <div className="pt-2 mt-2 border-t border-slate-200 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">Nilai Faktur Awal</span>
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        Rp {formatNominal(confirmSelesaiTT.jumlahFaktur)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">Jumlah Manual TT Ini</span>
-                      <span className="font-mono font-semibold text-blue-800 tabular-nums">
-                        Rp {formatNominal(confirmSelesaiTT.jumlahManual)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">Sisa Alokasi</span>
-                      <span className="font-mono font-semibold text-slate-800 tabular-nums">
-                        Rp {formatNominal(alloc.sisaAlokasi)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {alloc.excessNominal > 0 && (
-                  <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900">
-                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 mt-0.5" />
-                    <span>
-                      Total Tanda Terima <strong>Melebihi Nilai Faktur (+Rp {formatNominal(alloc.excessNominal)})</strong>.
-                      Pastikan selisih harga atau barang bonus sudah sesuai.
-                    </span>
-                  </div>
-                )}
-
-                <p className="text-[11px] text-slate-500">
-                  Jika keliru, status Selesai dapat dibatalkan kapan saja melalui{' '}
-                  <strong>Beranda → Tab Riwayat Sudah Dikonfirmasi Selesai</strong>.
-                </p>
-              </div>
-
-              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmSelesaiTT(null)}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
-                >
-                  Batal
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmTandaTerimaSelesai}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Ya, Konfirmasi Selesai
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 }
