@@ -11,6 +11,7 @@ import {
   Save,
   Search,
   Trash2,
+  Unlink2,
   Upload,
   X,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ import {
   DeliveryItem,
   isFakturMenyusulDelivery,
   isKanvasParentDelivery,
+  isLinkedFromFakturMenyusul,
   isMergedDelivery,
   RIT_SUGGESTIONS,
 } from '../../types/delivery';
@@ -51,10 +53,13 @@ import { exportDeliveryToExcel } from '../../utils/excelExports';
 import {
   getDeliverySjLabel,
   LinkFakturMenyusulResult,
+  RelinkFakturMenyusulResult,
+  UnlinkFakturMenyusulResult,
 } from '../../utils/fakturMenyusulSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { getLinkedPenjualanForKanvas } from '../../utils/kanvasSync';
 import { AddDeliveryDrawer } from './AddDeliveryDrawer';
+import { EditTautanFakturModal } from './EditTautanFakturModal';
 import { ImportDeliveryModal } from './ImportDeliveryModal';
 import { TautkanFakturModal } from './TautkanFakturModal';
 
@@ -86,10 +91,12 @@ export function DeliveryModule() {
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<DeliveryItem[]>([]);
 
-  // Right slide-over drawer, Import modal & Tautkan Faktur modal
+  // Right slide-over drawer, Import modal, Tautkan & Edit Tautan Faktur modals
   const [showAddDrawer, setShowAddDrawer] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [linkTargetDelivery, setLinkTargetDelivery] = useState<DeliveryItem | null>(null);
+  const [editLinkTarget, setEditLinkTarget] = useState<DeliveryItem | null>(null);
+  const [editLinkInitialUnlink, setEditLinkInitialUnlink] = useState(false);
   const [penjualanRefreshTick, setPenjualanRefreshTick] = useState(0);
 
   // Pagination (default 10 rows per page)
@@ -342,6 +349,54 @@ export function DeliveryModule() {
     }
     setPenjualanRefreshTick((t) => t + 1);
     setLinkTargetDelivery(null);
+    triggerNotice(result.summaryMessage);
+  };
+
+  const handleOpenEditLink = (row: DeliveryItem, startWithUnlink = false) => {
+    if (!canEditOperational) return;
+    setEditLinkTarget(row);
+    setEditLinkInitialUnlink(startWithUnlink);
+  };
+
+  const handleFakturMenyusulRelinked = (result: RelinkFakturMenyusulResult) => {
+    void recordAuditLog({
+      modul: 'Delivery',
+      aksi: 'EDIT',
+      referensi: `${result.newNoFaktur} (${result.newNamaToko})`,
+      ringkasanPerubahan: result.auditSummary,
+    });
+    const { deliveries: synced } = syncDeliveryStatusesFromSetoran(
+      undefined,
+      result.updatedDeliveries
+    );
+    setItems(synced);
+    if (isEditing) {
+      setDraftItems(synced.map((row) => ({ ...row })));
+    }
+    setPenjualanRefreshTick((t) => t + 1);
+    setEditLinkTarget(null);
+    setEditLinkInitialUnlink(false);
+    triggerNotice(result.summaryMessage);
+  };
+
+  const handleFakturMenyusulUnlinked = (result: UnlinkFakturMenyusulResult) => {
+    void recordAuditLog({
+      modul: 'Delivery',
+      aksi: 'EDIT',
+      referensi: `${result.oldNoFaktur} (${result.oldNamaToko})`,
+      ringkasanPerubahan: result.auditSummary,
+    });
+    const { deliveries: synced } = syncDeliveryStatusesFromSetoran(
+      undefined,
+      result.updatedDeliveries
+    );
+    setItems(synced);
+    if (isEditing) {
+      setDraftItems(synced.map((row) => ({ ...row })));
+    }
+    setPenjualanRefreshTick((t) => t + 1);
+    setEditLinkTarget(null);
+    setEditLinkInitialUnlink(false);
     triggerNotice(result.summaryMessage);
   };
 
@@ -691,6 +746,11 @@ export function DeliveryModule() {
                 <th className="px-3 py-2.5 text-left whitespace-nowrap w-44">
                   Keterangan
                 </th>
+                {canEditOperational && !isEditing && (
+                  <th className="px-3 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-44">
+                    Aksi
+                  </th>
+                )}
                 {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
@@ -703,7 +763,9 @@ export function DeliveryModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing && canDeleteData ? 12 : 11}
+                    colSpan={
+                      11 + (canEditOperational && !isEditing ? 1 : 0) + (isEditing && canDeleteData ? 1 : 0)
+                    }
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -751,6 +813,7 @@ export function DeliveryModule() {
                 paginatedItems.map((row, idx) => {
                   const isMenyusul = isFakturMenyusulDelivery(row);
                   const isMerged = isMergedDelivery(row);
+                  const isLinkedMenyusul = isLinkedFromFakturMenyusul(row);
                   const sjLabel = getDeliverySjLabel(row);
 
                   return (
@@ -891,6 +954,13 @@ export function DeliveryModule() {
                             Gabungan {row.merged_into_faktur || row.noFaktur}
                           </span>
                         </div>
+                      ) : isLinkedMenyusul ? (
+                        <div className="flex flex-col items-start gap-0.5">
+                          <span>{row.noFaktur}</span>
+                          <span className="inline-block px-1.5 py-0.5 text-[10px] font-sans font-medium rounded bg-blue-50 text-blue-700 border border-blue-200">
+                            {sjLabel ? `Ex SJ: ${sjLabel}` : 'Ex Faktur Menyusul'}
+                          </span>
+                        </div>
                       ) : (
                         row.noFaktur
                       )}
@@ -1015,6 +1085,45 @@ export function DeliveryModule() {
                       })()}
                     </td>
 
+                    {/* Kolom Aksi Tautan Faktur Menyusul (Administrator & Admin Staf) */}
+                    {canEditOperational && !isEditing && (
+                      <td className="px-2.5 py-2 text-center border-l border-slate-200 whitespace-nowrap">
+                        {isMenyusul ? (
+                          <button
+                            type="button"
+                            onClick={() => setLinkTargetDelivery(row)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded transition-colors cursor-pointer"
+                          >
+                            <Link2 className="w-3 h-3" />
+                            Tautkan Faktur
+                          </button>
+                        ) : isLinkedMenyusul ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditLink(row, false)}
+                              title="Ubah tautan ke nomor faktur resmi lainnya"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded transition-colors cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Edit Tautan
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditLink(row, true)}
+                              title="Lepas tautan dan kembalikan ke Faktur Menyusul"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded transition-colors cursor-pointer"
+                            >
+                              <Unlink2 className="w-3 h-3" />
+                              Lepas Tautan
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-300">-</span>
+                        )}
+                      </td>
+                    )}
+
                     {/* Hapus baris (Mode Edit, Administrator only) */}
                     {isEditing && canDeleteData && (
                       <td className="px-2 py-2 text-center border-l border-slate-200">
@@ -1045,6 +1154,7 @@ export function DeliveryModule() {
                   {formatNominal(totalJumlah)}
                 </td>
                 <td className="px-3 py-2.5" />
+                {canEditOperational && !isEditing && <td className="border-l border-slate-200" />}
                 {isEditing && canDeleteData && <td className="border-l border-slate-200" />}
               </tr>
             </tfoot>
@@ -1092,6 +1202,23 @@ export function DeliveryModule() {
           allPenjualan={penjualanList}
           onClose={() => setLinkTargetDelivery(null)}
           onLinked={handleFakturMenyusulLinked}
+        />
+      )}
+
+      {/* 7. Modal Edit / Lepas Tautan Faktur Menyusul yang Sudah Tertaut */}
+      {canEditOperational && (
+        <EditTautanFakturModal
+          isOpen={Boolean(editLinkTarget)}
+          targetDelivery={editLinkTarget}
+          allDeliveries={items}
+          allPenjualan={penjualanList}
+          initialConfirmUnlink={editLinkInitialUnlink}
+          onClose={() => {
+            setEditLinkTarget(null);
+            setEditLinkInitialUnlink(false);
+          }}
+          onRelinked={handleFakturMenyusulRelinked}
+          onUnlinked={handleFakturMenyusulUnlinked}
         />
       )}
     </div>

@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   Check,
+  CheckCircle2,
   Download,
   FileSpreadsheet,
   Link2,
@@ -31,6 +33,7 @@ import {
   loadMasterDivisi,
 } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
+import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
@@ -48,6 +51,7 @@ import {
 } from '../../utils/fakturMenyusulSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { findMatchingKanvasDeliveries } from '../../utils/kanvasSync';
+import { buildInvoiceAllocationMap } from '../../utils/partialInvoice';
 import { AddPenjualanModal } from './AddPenjualanModal';
 import { DuplicateQuarantineModal } from './DuplicateQuarantineModal';
 import { ImportPenjualanModal, PenjualanImportSubmitPayload } from './ImportPenjualanModal';
@@ -102,7 +106,7 @@ function comparePenjualanDefault(a: PenjualanItem, b: PenjualanItem): number {
 }
 
 export function PenjualanModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const { session, canEditOperational, canDeleteData } = useAuth();
   const [items, setItems] = useState<PenjualanItem[]>(() => loadPenjualanFromStorage());
   const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
   const [searchQuery, setSearchQuery] = useState('');
@@ -135,6 +139,9 @@ export function PenjualanModule() {
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<PageSizeOption>(10);
 
+  // Modal konfirmasi manual faktur selesai (Lunas / Selesai)
+  const [confirmSelesaiTarget, setConfirmSelesaiTarget] = useState<PenjualanItem | null>(null);
+
   // Subtle transient inline notice
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -147,11 +154,27 @@ export function PenjualanModule() {
 
   const activeSource = isEditing ? draftItems : items;
 
+  const tandaTerimaList = useMemo(() => loadTandaTerimaFromStorage(), [items]);
+
+  const allocationMap = useMemo(
+    () => buildInvoiceAllocationMap(activeSource, tandaTerimaList),
+    [activeSource, tandaTerimaList]
+  );
+
   const filteredItems = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
 
     const filtered = activeSource.filter((row) => {
       if (query) {
+        const alloc = allocationMap.get(row.id);
+        const statusText = row.isConfirmedSelesai
+          ? 'lunas selesai terkonfirmasi'
+          : alloc && alloc.entries.length > 0 && alloc.sisaNominal === 0
+            ? `dalam tanda terima sisa alokasi 0 ${alloc.excessNominal > 0 ? 'melebihi nilai faktur' : ''}`
+            : alloc && alloc.entries.length > 0
+              ? 'tanda terima parsial'
+              : 'belum tanda terima';
+
         const matchesText =
           row.divisi.toLowerCase().includes(query) ||
           row.noFaktur.toLowerCase().includes(query) ||
@@ -159,7 +182,8 @@ export function PenjualanModule() {
           row.area.toLowerCase().includes(query) ||
           row.noRekap.toLowerCase().includes(query) ||
           row.posoMw.toLowerCase().includes(query) ||
-          (row.saldoAwalPeriode || '').toLowerCase().includes(query);
+          (row.saldoAwalPeriode || '').toLowerCase().includes(query) ||
+          statusText.includes(query);
 
         if (!matchesText) return false;
       }
@@ -196,7 +220,7 @@ export function PenjualanModule() {
     }
 
     return [...filtered].sort(comparePenjualanDefault);
-  }, [activeSource, searchQuery, startDate, endDate, isEditing, sortField, sortDirection]);
+  }, [activeSource, allocationMap, searchQuery, startDate, endDate, isEditing, sortField, sortDirection]);
 
   const totalNominal = useMemo(
     () => filteredItems.reduce((sum, item) => sum + (Number(item.jumlah) || 0), 0),
@@ -290,6 +314,38 @@ export function PenjualanModule() {
   const handleDeleteDraftRow = (id: string) => {
     if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const handleConfirmFakturSelesai = () => {
+    if (!confirmSelesaiTarget || !canEditOperational) return;
+    const target = confirmSelesaiTarget;
+    const alloc = allocationMap.get(target.id);
+    const totalTT = alloc?.allocatedManual ?? 0;
+    const actorName = session?.namaLengkap || session?.username || 'Admin';
+    const nowIso = new Date().toISOString();
+
+    const updated = items.map((row) =>
+      row.id === target.id
+        ? {
+            ...row,
+            isConfirmedSelesai: true,
+            confirmedSelesaiAt: nowIso,
+            confirmedSelesaiBy: actorName,
+          }
+        : row
+    );
+
+    setItems(updated);
+    savePenjualanToStorage(updated);
+    void recordAuditLog({
+      modul: 'Penjualan',
+      aksi: 'EDIT',
+      referensi: `${target.noFaktur} (${target.namaToko})`,
+      ringkasanPerubahan: `Konfirmasi manual faktur selesai (Total TT: Rp ${formatNominal(totalTT)} vs Faktur: Rp ${formatNominal(target.jumlah)})`,
+    });
+
+    setConfirmSelesaiTarget(null);
+    triggerNotice(`Faktur ${target.noFaktur} berhasil dikonfirmasi Lunas / Selesai.`);
   };
 
   const checkFakturMenyusulAutoLink = (incomingInvoices: PenjualanItem[]) => {
@@ -791,7 +847,7 @@ export function PenjualanModule() {
 
         {/* 5. Tabel Data Penjualan */}
         <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
-          <table className="w-full text-sm border-collapse min-w-[940px]">
+          <table className="w-full text-sm border-collapse min-w-[1160px]">
             <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
               <tr className="text-xs font-semibold">
                 <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-24">
@@ -874,6 +930,16 @@ export function PenjualanModule() {
                     {renderSortIcon('jumlah')}
                   </button>
                 </th>
+                {!isEditing && (
+                  <th className="px-3 py-2.5 text-left border-l border-slate-200 whitespace-nowrap min-w-[220px]">
+                    Status Faktur
+                  </th>
+                )}
+                {!isEditing && canEditOperational && (
+                  <th className="px-2.5 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-40">
+                    Aksi
+                  </th>
+                )}
                 {isEditing && canDeleteData && (
                   <th className="px-2 py-2.5 text-center border-l border-slate-200 whitespace-nowrap w-14">
                     Hapus
@@ -886,7 +952,7 @@ export function PenjualanModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing && canDeleteData ? 9 : 8}
+                    colSpan={isEditing ? (canDeleteData ? 9 : 8) : canEditOperational ? 10 : 9}
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -1067,6 +1133,7 @@ export function PenjualanModule() {
                           type="number"
                           min={0}
                           value={row.jumlah}
+                          onWheel={(e) => e.currentTarget.blur()}
                           onChange={(e) =>
                             handleDraftChange(
                               row.id,
@@ -1075,12 +1142,91 @@ export function PenjualanModule() {
                             )
                           }
                           aria-label="Jumlah"
-                          className="w-full px-2 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                          className="w-full px-2 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                         />
                       ) : (
                         <span className="font-medium text-slate-900">{formatNominal(row.jumlah)}</span>
                       )}
                     </td>
+
+                    {/* 9. Status Faktur (read-only mode) */}
+                    {!isEditing && (() => {
+                      const alloc = allocationMap.get(row.id);
+                      const hasTT = Boolean(alloc && alloc.entries.length > 0);
+                      const isZeroAllocation = hasTT && alloc!.sisaNominal === 0;
+                      const excessNominal = alloc?.excessNominal ?? 0;
+
+                      return (
+                        <td className="px-3 py-2 border-l border-slate-200">
+                          <div className="flex flex-col items-start gap-1">
+                            {row.isConfirmedSelesai ? (
+                              <>
+                                <span className="inline-flex items-center gap-1 rounded bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[11px] font-semibold text-emerald-900 whitespace-nowrap">
+                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                                  Lunas / Selesai
+                                </span>
+                                {row.confirmedSelesaiBy && (
+                                  <span className="text-[10px] text-slate-500">
+                                    Konfirmasi: {row.confirmedSelesaiBy}
+                                  </span>
+                                )}
+                              </>
+                            ) : isZeroAllocation ? (
+                              <span className="inline-flex items-center rounded bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800 whitespace-nowrap">
+                                Dalam Tanda Terima (Sisa Alokasi 0)
+                              </span>
+                            ) : hasTT ? (
+                              <>
+                                <span className="inline-flex items-center rounded bg-sky-50 border border-sky-200 px-2 py-0.5 text-[11px] font-semibold text-sky-800 whitespace-nowrap">
+                                  Tanda Terima Parsial
+                                </span>
+                                <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                                  Sisa Alokasi: Rp {formatNominal(alloc!.sisaNominal)}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-xs text-slate-400">Belum Tanda Terima</span>
+                            )}
+
+                            {excessNominal > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900 whitespace-nowrap">
+                                <AlertTriangle className="w-3 h-3 shrink-0 text-amber-700" />
+                                Melebihi Nilai Faktur (+Rp {formatNominal(excessNominal)})
+                              </span>
+                            )}
+
+                            {hasTT && (
+                              <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                                Total {alloc!.entries.length} TT: Rp{' '}
+                                {formatNominal(alloc!.allocatedManual)}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      );
+                    })()}
+
+                    {/* 10. Aksi Konfirmasi Selesai (Administrator & Admin Staf saja) */}
+                    {!isEditing && canEditOperational && (
+                      <td className="px-2.5 py-2 text-center border-l border-slate-200 whitespace-nowrap">
+                        {row.isConfirmedSelesai ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            Terkonfirmasi
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmSelesaiTarget(row)}
+                            title="Konfirmasi manual bahwa faktur ini sudah selesai / lunas"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                            Konfirmasi Selesai
+                          </button>
+                        )}
+                      </td>
+                    )}
 
                     {/* Delete button column in Edit Mode (Administrator only) */}
                     {isEditing && canDeleteData && (
@@ -1110,6 +1256,8 @@ export function PenjualanModule() {
                 <td className="px-3 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                   {formatNominal(totalNominal)}
                 </td>
+                {!isEditing && <td className="border-l border-slate-200" />}
+                {!isEditing && canEditOperational && <td className="border-l border-slate-200" />}
                 {isEditing && canDeleteData && <td className="border-l border-slate-200" />}
               </tr>
             </tfoot>
@@ -1281,6 +1429,132 @@ export function PenjualanModule() {
           </div>
         </div>
       )}
+      {/* Modal Konfirmasi Manual Faktur Selesai */}
+      {canEditOperational && confirmSelesaiTarget && (() => {
+        const alloc = allocationMap.get(confirmSelesaiTarget.id);
+        const totalTT = alloc?.allocatedManual ?? 0;
+        const sisaAlokasi = alloc?.sisaNominal ?? Math.max(0, Number(confirmSelesaiTarget.jumlah) || 0);
+        const excessNominal = alloc?.excessNominal ?? 0;
+        const ttCount = alloc?.entries.length ?? 0;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[1px]"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-faktur-selesai-title"
+          >
+            <div className="bg-white border border-slate-300 rounded-xl shadow-2xl max-w-md w-full overflow-hidden">
+              <div className="px-5 py-4 bg-emerald-50 border-b border-emerald-200 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                  <div>
+                    <h3
+                      id="confirm-faktur-selesai-title"
+                      className="text-sm font-bold text-slate-900"
+                    >
+                      Konfirmasi Faktur Selesai?
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Pastikan seluruh pengantaran, selisih harga/barang bonus, dan penagihan
+                      faktur ini telah beres.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setConfirmSelesaiTarget(null)}
+                  aria-label="Tutup dialog konfirmasi"
+                  className="p-1 text-slate-500 hover:text-slate-800 rounded cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3.5 text-xs">
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">No Faktur</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {confirmSelesaiTarget.noFaktur}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Nama Toko</span>
+                    <span className="font-semibold text-slate-900 text-right">
+                      {confirmSelesaiTarget.namaToko}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-500">Divisi / Tgl Faktur</span>
+                    <span className="text-slate-700 font-mono tabular-nums">
+                      {confirmSelesaiTarget.divisi} ·{' '}
+                      {formatDateDDMMYYYY(confirmSelesaiTarget.tglFaktur)}
+                    </span>
+                  </div>
+                  <div className="pt-2 mt-2 border-t border-slate-200 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">Nilai Faktur Awal</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        Rp {formatNominal(confirmSelesaiTarget.jumlah)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">
+                        Total Tanda Terima ({ttCount} pecahan)
+                      </span>
+                      <span className="font-mono font-semibold text-blue-800 tabular-nums">
+                        Rp {formatNominal(totalTT)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">Sisa Alokasi Faktur</span>
+                      <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                        Rp {formatNominal(sisaAlokasi)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {excessNominal > 0 && (
+                  <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700 mt-0.5" />
+                    <span>
+                      Total Tanda Terima <strong>Melebihi Nilai Faktur (+Rp {formatNominal(excessNominal)})</strong>.
+                      Konfirmasi ini akan menandai faktur sebagai <strong>Lunas / Selesai</strong> dan
+                      mencatat perbandingan nominal di Audit Log.
+                    </span>
+                  </div>
+                )}
+
+                <p className="text-[11px] text-slate-500">
+                  Setelah dikonfirmasi, status faktur menjadi <strong>Lunas / Selesai</strong> dan
+                  dapat dibersihkan saat <strong>Tutup Buku Periode</strong> apabila seluruh Tanda
+                  Terima terkait juga sudah lunas.
+                </p>
+              </div>
+
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmSelesaiTarget(null)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmFakturSelesai}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-md cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Ya, Konfirmasi Selesai
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

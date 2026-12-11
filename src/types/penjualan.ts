@@ -17,6 +17,12 @@ export interface PenjualanItem {
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai faktur ini */
   tutupBukuAt?: string;
+  /** Penanda konfirmasi manual bahwa faktur sudah selesai (termasuk pecahan Tanda Terima / selisih harga) */
+  isConfirmedSelesai?: boolean;
+  /** Timestamp ISO saat faktur dikonfirmasi selesai secara manual */
+  confirmedSelesaiAt?: string;
+  /** Nama user yang mengonfirmasi faktur selesai */
+  confirmedSelesaiBy?: string;
 }
 
 export const PENJUALAN_STORAGE_KEY = 'skppf_penjualan';

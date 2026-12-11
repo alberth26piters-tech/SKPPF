@@ -545,39 +545,47 @@ async function writeKeyToFirestore(
       dirtyPackets.forEach((pkt) => {
         const docId = makeChunkDocId(key, pkt.chunkIndex);
         const ref = doc(db, SKPPF_FIRESTORE_COLLECTION, docId);
-        batch.set(ref, {
-          storageKey: key,
-          key,
-          isChunk: true,
-          chunkIndex: pkt.chunkIndex,
-          totalChunks: packets.length,
-          orderMode,
-          items: pkt.items,
-          chunkHash: pkt.hash,
-          deleted: false,
-          updatedAt: serverTimestamp(),
-          updatedAtIso: nowIso,
-          updatedBySession: SESSION_ID,
-        });
+        batch.set(
+          ref,
+          {
+            storageKey: key,
+            key,
+            isChunk: true,
+            chunkIndex: pkt.chunkIndex,
+            totalChunks: packets.length,
+            orderMode,
+            items: pkt.items,
+            chunkHash: pkt.hash,
+            deleted: false,
+            updatedAt: serverTimestamp(),
+            updatedAtIso: nowIso,
+            updatedBySession: SESSION_ID,
+          },
+          { merge: true }
+        );
       });
 
       obsoleteIndices.forEach((obsoleteIdx) => {
         const docId = makeChunkDocId(key, obsoleteIdx);
         const ref = doc(db, SKPPF_FIRESTORE_COLLECTION, docId);
-        batch.set(ref, {
-          storageKey: key,
-          key,
-          isChunk: true,
-          chunkIndex: obsoleteIdx,
-          totalChunks: packets.length,
-          orderMode,
-          items: [],
-          chunkHash: 'deleted',
-          deleted: true,
-          updatedAt: serverTimestamp(),
-          updatedAtIso: nowIso,
-          updatedBySession: SESSION_ID,
-        });
+        batch.set(
+          ref,
+          {
+            storageKey: key,
+            key,
+            isChunk: true,
+            chunkIndex: obsoleteIdx,
+            totalChunks: packets.length,
+            orderMode,
+            items: [],
+            chunkHash: 'deleted',
+            deleted: true,
+            updatedAt: serverTimestamp(),
+            updatedAtIso: nowIso,
+            updatedBySession: SESSION_ID,
+          },
+          { merge: true }
+        );
       });
 
       await batch.commit();
@@ -627,17 +635,21 @@ async function writeKeyToFirestore(
 
   const docPath = `${SKPPF_FIRESTORE_COLLECTION}/${key}`;
   try {
-    await setDoc(doc(db, SKPPF_FIRESTORE_COLLECTION, key), {
-      storageKey: key,
-      key,
-      isChunk: false,
-      value: sanitizedVal,
-      chunkIndex: 0,
-      totalChunks: 1,
-      updatedAt: serverTimestamp(),
-      updatedAtIso: nowIso,
-      updatedBySession: SESSION_ID,
-    });
+    await setDoc(
+      doc(db, SKPPF_FIRESTORE_COLLECTION, key),
+      {
+        storageKey: key,
+        key,
+        isChunk: false,
+        value: sanitizedVal,
+        chunkIndex: 0,
+        totalChunks: 1,
+        updatedAt: serverTimestamp(),
+        updatedAtIso: nowIso,
+        updatedBySession: SESSION_ID,
+      },
+      { merge: true }
+    );
 
     registry[key] = {
       totalChunks: 1,

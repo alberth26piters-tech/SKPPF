@@ -44,6 +44,18 @@ export interface DeliveryItem {
   import_batch_id?: string;
   /** ID baris Delivery sebelumnya apabila baris ini merupakan muat ulang dari faktur Pending */
   reloadedFromDeliveryId?: string;
+  /** Penanda bahwa baris ini berasal dari pengiriman 'Faktur Menyusul' agar tautan tetap dapat diedit/dilepas */
+  was_faktur_menyusul?: boolean;
+  /** Kode sementara MENYUSUL awal sebelum ditautkan (dipakai ulang jika tautan dilepas) */
+  original_menyusul_no_faktur?: string;
+  /** Nama toko awal saat input Faktur Menyusul */
+  original_nama_toko_menyusul?: string;
+  /** Area awal saat input Faktur Menyusul */
+  original_area_menyusul?: string;
+  /** Divisi awal saat input Faktur Menyusul */
+  original_divisi_menyusul?: string;
+  /** Estimasi nilai awal saat input Faktur Menyusul */
+  original_jumlah_menyusul?: number;
   /** Penanda otomatis apabila pengiriman dibawa sebagai Saldo Awal setelah Tutup Buku */
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai pengiriman ini */
@@ -66,6 +78,39 @@ export function isMergedDelivery(
   dlv: Pick<DeliveryItem, 'is_merged_delivery'> | null | undefined
 ): boolean {
   return dlv?.is_merged_delivery === true;
+}
+
+/**
+ * Returns true if a Delivery row originated from "Faktur Menyusul" and has already been
+ * linked to an official invoice (supports both newly tagged and legacy production rows).
+ */
+export function isLinkedFromFakturMenyusul(
+  dlv:
+    | Pick<
+        DeliveryItem,
+        | 'id'
+        | 'tipePengantaran'
+        | 'is_kanvas'
+        | 'is_faktur_menyusul'
+        | 'is_merged_delivery'
+        | 'was_faktur_menyusul'
+        | 'noSuratJalanAwal'
+        | 'ketBarangDikirim'
+        | 'keterangan'
+      >
+    | null
+    | undefined
+): boolean {
+  if (!dlv) return false;
+  if (isFakturMenyusulDelivery(dlv) || isKanvasParentDelivery(dlv)) return false;
+  if (dlv.was_faktur_menyusul === true) return true;
+  if (isMergedDelivery(dlv)) return true;
+  if ((dlv.noSuratJalanAwal ?? '').trim().length > 0) return true;
+  if ((dlv.ketBarangDikirim ?? '').trim().length > 0) return true;
+  if (dlv.id.startsWith('dlv-split-')) return true;
+  const ket = (dlv.keterangan ?? '').trim();
+  if (/(ex\s+sj:|ex\s+kirim\s+dulu|gabungan\s+\d+\s+kirim)/i.test(ket)) return true;
+  return false;
 }
 
 export const DELIVERY_STORAGE_KEY = 'skppf_delivery';

@@ -1,5 +1,15 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { ArrowDownToLine, Check, Plus, RefreshCw, RotateCcw, Save, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  Check,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { FreeTextAutocompleteInput } from '../../components/FreeTextAutocompleteInput';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
@@ -126,9 +136,16 @@ export function AddTandaTerimaDrawer({
   const getAllocatedManual = (inv: PenjualanItem): number =>
     allocationMap.get(inv.id)?.allocatedManual ?? 0;
 
-  // Keep all invoices that still have Sisa Nominal > 0 (including partially receipted ones)
+  // Keep all invoices that have NOT been manually confirmed Selesai (including sisaNominal === 0 so admin can add split/bonus TT)
   const availableInvoices = useMemo(
-    () => penjualanList.filter((inv) => getSisaNominal(inv) > 0),
+    () =>
+      penjualanList
+        .filter((inv) => !inv.isConfirmedSelesai)
+        .sort((a, b) => {
+          const sisaA = getSisaNominal(a) > 0 ? 0 : 1;
+          const sisaB = getSisaNominal(b) > 0 ? 0 : 1;
+          return sisaA - sisaB;
+        }),
     [penjualanList, allocationMap]
   );
 
@@ -337,13 +354,27 @@ export function AddTandaTerimaDrawer({
     let count = 0;
     let totalFaktur = 0;
     let totalManual = 0;
+    let totalSisaAfter = 0;
+    let totalExcess = 0;
+    let excessCount = 0;
 
     matchingInvoices.forEach((inv) => {
       const d = getDraft(inv);
       if (d.checked) {
         count += 1;
+        const fakturVal = Math.max(0, Number(inv.jumlah) || 0);
+        const allocatedBefore = getAllocatedManual(inv);
+        const projectedTotalTT = allocatedBefore + d.jumlahManual;
+        const projectedSisa = Math.max(0, fakturVal - projectedTotalTT);
+        const excess = Math.max(0, projectedTotalTT - fakturVal);
+
         totalFaktur += getSisaNominal(inv);
         totalManual += d.jumlahManual;
+        totalSisaAfter += projectedSisa;
+        if (excess > 0) {
+          totalExcess += excess;
+          excessCount += 1;
+        }
       }
     });
 
@@ -351,7 +382,9 @@ export function AddTandaTerimaDrawer({
       count,
       totalFaktur,
       totalManual,
-      totalSelisih: totalFaktur - totalManual,
+      totalSisaAfter,
+      totalExcess,
+      excessCount,
     };
   }, [matchingInvoices, rowDrafts, allocationMap]);
 
@@ -490,11 +523,10 @@ export function AddTandaTerimaDrawer({
       return;
     }
 
-    // Validate each checked invoice
+    // Validate each checked invoice (soft-warning only if cumulative TT exceeds jumlahFaktur — never hard-block)
     for (const inv of checkedInvoices) {
       const d = getDraft(inv);
       const manualAmount = Math.max(0, Math.round(Number(d.jumlahManual) || 0));
-      const sisa = getSisaNominal(inv);
       const resolvedStore = d.namaToko.trim();
 
       if (!resolvedStore) {
@@ -503,12 +535,6 @@ export function AddTandaTerimaDrawer({
       }
       if (manualAmount <= 0) {
         setErrorMsg(`Jumlah Manual untuk faktur ${inv.noFaktur} harus lebih besar dari 0.`);
-        return;
-      }
-      if (manualAmount > sisa) {
-        setErrorMsg(
-          `Jumlah Manual untuk faktur ${inv.noFaktur} (${formatNominal(manualAmount)}) melebihi Sisa Nominal yang tersedia (${formatNominal(sisa)} dari total faktur ${formatNominal(inv.jumlah)}).`
-        );
         return;
       }
     }
@@ -840,8 +866,8 @@ export function AddTandaTerimaDrawer({
                           <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-32">
                             Jumlah Manual
                           </th>
-                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap w-28">
-                            Selisih
+                          <th className="px-3 py-2.5 text-right font-semibold border-r border-slate-200 whitespace-nowrap min-w-[155px]">
+                            Sisa Alokasi
                           </th>
                           <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap w-40">
                             Keterangan
@@ -875,10 +901,13 @@ export function AddTandaTerimaDrawer({
                         ) : (
                           matchingInvoices.map((inv) => {
                             const draft = getDraft(inv);
+                            const fakturVal = Math.max(0, Number(inv.jumlah) || 0);
                             const allocatedBefore = getAllocatedManual(inv);
                             const sisaNominal = getSisaNominal(inv);
-                            const selisih = sisaNominal - draft.jumlahManual;
-                            const isOverLimit = draft.jumlahManual > sisaNominal;
+                            const projectedTotalTT = allocatedBefore + draft.jumlahManual;
+                            const projectedSisa = Math.max(0, fakturVal - projectedTotalTT);
+                            const excessOverFaktur = Math.max(0, projectedTotalTT - fakturVal);
+                            const isExceedingFaktur = excessOverFaktur > 0;
                             const isStoreOverridden =
                               draft.namaToko.trim().toLowerCase() !==
                               inv.namaToko.trim().toLowerCase();
@@ -911,6 +940,11 @@ export function AddTandaTerimaDrawer({
                                   <div className="text-[11px] text-slate-500 mt-0.5 truncate max-w-[180px]">
                                     {inv.divisi} · {formatDateDDMMYYYY(inv.tglFaktur)}
                                   </div>
+                                  {allocatedBefore > 0 && sisaNominal === 0 && (
+                                    <div className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[10px] font-semibold text-blue-800">
+                                      Dalam TT (Sisa Alokasi 0)
+                                    </div>
+                                  )}
                                 </td>
 
                                 {/* Nama Toko Editable per baris */}
@@ -959,7 +993,7 @@ export function AddTandaTerimaDrawer({
                                   <div className="text-slate-800">{formatNominal(inv.jumlah)}</div>
                                   {allocatedBefore > 0 && (
                                     <div className="text-[11px] font-medium text-blue-700 mt-0.5">
-                                      Sisa: {formatNominal(sisaNominal)}
+                                      Sudah TT: {formatNominal(allocatedBefore)}
                                     </div>
                                   )}
                                 </td>
@@ -968,7 +1002,6 @@ export function AddTandaTerimaDrawer({
                                   <input
                                     type="number"
                                     min={0}
-                                    max={sisaNominal}
                                     value={draft.jumlahManual}
                                     onWheel={(e) => e.currentTarget.blur()}
                                     onChange={(e) =>
@@ -978,24 +1011,32 @@ export function AddTandaTerimaDrawer({
                                       })
                                     }
                                     aria-label={`Jumlah Manual untuk ${inv.noFaktur}`}
-                                    className={`w-full px-2 py-1.5 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border rounded focus:outline-none focus:ring-1 ${
-                                      isOverLimit
-                                        ? 'border-red-500 focus:ring-red-600'
+                                    className={`w-full px-2 py-1.5 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border rounded focus:outline-none focus:ring-1 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                                      isExceedingFaktur
+                                        ? 'border-amber-400 bg-amber-50/30 focus:ring-amber-500'
                                         : 'border-slate-300 focus:ring-blue-600'
                                     }`}
                                   />
                                 </td>
 
-                                <td
-                                  className={`px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap font-medium ${
-                                    isOverLimit
-                                      ? 'text-red-700'
-                                      : selisih !== 0
-                                        ? 'text-amber-700'
-                                        : 'text-slate-600'
-                                  }`}
-                                >
-                                  {formatNominal(selisih)}
+                                <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                                  <div
+                                    className={`font-medium ${
+                                      isExceedingFaktur
+                                        ? 'text-slate-600'
+                                        : projectedSisa > 0
+                                          ? 'text-blue-700'
+                                          : 'text-slate-600'
+                                    }`}
+                                  >
+                                    {formatNominal(projectedSisa)}
+                                  </div>
+                                  {isExceedingFaktur && (
+                                    <div className="mt-1 inline-flex items-center gap-1 rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-900">
+                                      <AlertTriangle className="w-3 h-3 shrink-0 text-amber-700" />
+                                      Melebihi Nilai Faktur (+Rp {formatNominal(excessOverFaktur)})
+                                    </div>
+                                  )}
                                 </td>
 
                                 <td className="px-2 py-1.5">
@@ -1375,25 +1416,33 @@ export function AddTandaTerimaDrawer({
           {/* Drawer Footer */}
           <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0 space-y-3">
             {activeTab === 'penjualan' && selectedSummary.count > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 pb-2.5 border-b border-slate-200 tabular-nums">
-                <span className="font-semibold text-slate-900">
-                  Ringkasan Terpilih ({selectedSummary.count} Faktur)
-                </span>
-                <div className="flex flex-wrap items-center gap-3 font-mono">
-                  <span>Sisa Tersedia: {formatNominal(selectedSummary.totalFaktur)}</span>
-                  <span aria-hidden="true" className="text-slate-300">|</span>
-                  <span>Manual: {formatNominal(selectedSummary.totalManual)}</span>
-                  <span aria-hidden="true" className="text-slate-300">|</span>
-                  <span
-                    className={
-                      selectedSummary.totalSelisih !== 0
-                        ? 'font-semibold text-amber-700'
-                        : 'text-slate-600'
-                    }
-                  >
-                    Selisih: {formatNominal(selectedSummary.totalSelisih)}
+              <div className="space-y-2 pb-2.5 border-b border-slate-200">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 tabular-nums">
+                  <span className="font-semibold text-slate-900">
+                    Ringkasan Terpilih ({selectedSummary.count} Faktur)
                   </span>
+                  <div className="flex flex-wrap items-center gap-3 font-mono">
+                    <span>Sisa Awal: {formatNominal(selectedSummary.totalFaktur)}</span>
+                    <span aria-hidden="true" className="text-slate-300">|</span>
+                    <span>Manual: {formatNominal(selectedSummary.totalManual)}</span>
+                    <span aria-hidden="true" className="text-slate-300">|</span>
+                    <span className="text-slate-700">
+                      Sisa Alokasi: {formatNominal(selectedSummary.totalSisaAfter)}
+                    </span>
+                  </div>
                 </div>
+                {selectedSummary.excessCount > 0 && (
+                  <div className="flex items-center gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+                    <span>
+                      <strong>
+                        Melebihi Nilai Faktur (+Rp {formatNominal(selectedSummary.totalExcess)})
+                      </strong>{' '}
+                      pada {selectedSummary.excessCount} faktur. Anda tetap dapat menyimpan data ini
+                      (misalnya selisih harga normal/diskon atau barang bonus).
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 

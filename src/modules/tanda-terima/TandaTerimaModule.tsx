@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownToLine,
   Check,
   Download,
@@ -39,6 +40,7 @@ import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../../types/tandaTeri
 import { exportTandaTerimaToExcel } from '../../utils/excelExports';
 import { downloadTandaTerimaTemplate } from '../../utils/excelTandaTerima';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { buildInvoiceAllocationMap, normInvoiceKey } from '../../utils/partialInvoice';
 import { AddTandaTerimaDrawer } from './AddTandaTerimaDrawer';
 import { ImportTandaTerimaModal } from './ImportTandaTerimaModal';
 import { PrintTandaTerimaModal } from './PrintTandaTerimaModal';
@@ -86,26 +88,28 @@ export function TandaTerimaModule() {
     }, 3600);
   };
 
-  // Lookup original Penjualan store name for audit trail ("Faktur awal: Toko A")
+  // Lookup Penjualan records for audit trail ("Faktur awal: Toko A") & cumulative allocation tracking
+  const penjualanList = useMemo(() => loadPenjualanFromStorage(), [items]);
+
   const penjualanStoreLookup = useMemo(() => {
     const byId = new Map<string, string>();
     const byFaktur = new Map<string, string>();
-    loadPenjualanFromStorage().forEach((p) => {
+    penjualanList.forEach((p) => {
       const store = (p.namaToko || '').trim();
       if (!store) return;
       if (p.id) byId.set(p.id, store);
-      const fk = (p.noFaktur || '').trim().toLowerCase();
+      const fk = normInvoiceKey(p.noFaktur);
       if (fk && !byFaktur.has(fk)) byFaktur.set(fk, store);
     });
     return { byId, byFaktur };
-  }, [items]);
+  }, [penjualanList]);
 
   const resolveOriginalStore = (row: TandaTerimaItem): string => {
     if (row.namaTokoAsli?.trim()) return row.namaTokoAsli.trim();
     if (row.penjualanId && penjualanStoreLookup.byId.has(row.penjualanId)) {
       return penjualanStoreLookup.byId.get(row.penjualanId) || '';
     }
-    const fk = (row.noFaktur || '').trim().toLowerCase();
+    const fk = normInvoiceKey(row.noFaktur);
     if (fk && penjualanStoreLookup.byFaktur.has(fk)) {
       return penjualanStoreLookup.byFaktur.get(fk) || '';
     }
@@ -113,6 +117,53 @@ export function TandaTerimaModule() {
   };
 
   const activeSource = isEditing ? draftItems : items;
+
+  // Cumulative allocation per invoice across all Tanda Terima entries (reacts live during Edit mode too)
+  const { allocationById, allocationByFaktur } = useMemo(() => {
+    const byId = buildInvoiceAllocationMap(penjualanList, activeSource);
+    const byFaktur = new Map<string, ReturnType<typeof byId.get>>();
+    byId.forEach((info) => {
+      const fk = normInvoiceKey(info.penjualan.noFaktur);
+      if (fk && fk !== '-' && !byFaktur.has(fk)) {
+        byFaktur.set(fk, info);
+      }
+    });
+    return { allocationById: byId, allocationByFaktur: byFaktur };
+  }, [penjualanList, activeSource]);
+
+  const resolveRowAllocation = (row: TandaTerimaItem) => {
+    const linked =
+      (row.penjualanId ? allocationById.get(row.penjualanId) : undefined) ??
+      allocationByFaktur.get(normInvoiceKey(row.noFaktur));
+    if (linked) {
+      return {
+        sisaAlokasi: linked.sisaNominal,
+        excessNominal: linked.excessNominal,
+        totalAllocated: linked.allocatedManual,
+        entryCount: linked.entries.length,
+      };
+    }
+    const fakturVal = Math.max(0, Number(row.jumlahFaktur) || 0);
+    const manualVal = Math.max(0, Number(row.jumlahManual) || 0);
+    return {
+      sisaAlokasi: Math.max(0, fakturVal - manualVal),
+      excessNominal: Math.max(0, manualVal - fakturVal),
+      totalAllocated: manualVal,
+      entryCount: 1,
+    };
+  };
+
+  const excessInvoiceSummary = useMemo(() => {
+    let count = 0;
+    let totalExcess = 0;
+    allocationById.forEach((info) => {
+      if (info.excessNominal > 0) {
+        count += 1;
+        totalExcess += info.excessNominal;
+      }
+    });
+    return { count, totalExcess };
+  }, [allocationById]);
 
   // Count how many rows share the same No Tanda Terima in draft (for 1-click "Samakan 1 TT")
   const draftCountByNoTT = useMemo(() => {
@@ -244,35 +295,7 @@ export function TandaTerimaModule() {
       };
     });
 
-    // Validate cumulative Jumlah Manual across Penjualan-linked Tanda Terima entries per invoice
-    const sumByInvoice = new Map<
-      string,
-      { noFaktur: string; totalManual: number; maxFaktur: number }
-    >();
-    for (const row of sanitized) {
-      if (!row.penjualanId) continue;
-      const key = row.penjualanId;
-      const prev = sumByInvoice.get(key);
-      if (prev) {
-        prev.totalManual += row.jumlahManual;
-      } else {
-        sumByInvoice.set(key, {
-          noFaktur: row.noFaktur,
-          totalManual: row.jumlahManual,
-          maxFaktur: Number(row.jumlahFaktur) || 0,
-        });
-      }
-    }
-
-    for (const entry of sumByInvoice.values()) {
-      if (entry.maxFaktur > 0 && entry.totalManual > entry.maxFaktur) {
-        setEditError(
-          `Total Jumlah Manual untuk faktur ${entry.noFaktur} (${formatNominal(entry.totalManual)}) melebihi Jumlah Faktur asli (${formatNominal(entry.maxFaktur)}).`
-        );
-        return;
-      }
-    }
-
+    // Soft warning only when cumulative Jumlah Manual exceeds Jumlah Faktur (no hard-block)
     const previousSnapshot = items;
     setItems(sanitized);
     saveTandaTerimaToStorage(sanitized);
@@ -403,7 +426,9 @@ export function TandaTerimaModule() {
               <span aria-hidden="true" className="mx-1.5">·</span>
               Manual Rp {formatNominal(totals.jumlahManual)}
               <span aria-hidden="true" className="mx-1.5">·</span>
-              Selisih Rp {formatNominal(totals.selisih)}
+              {totals.jumlahManual > totals.jumlahFaktur
+                ? `Sisa Alokasi Rp 0 (+Rp ${formatNominal(totals.jumlahManual - totals.jumlahFaktur)})`
+                : `Sisa Alokasi Rp ${formatNominal(Math.max(0, totals.selisih))}`}
             </p>
           </div>
 
@@ -538,15 +563,24 @@ export function TandaTerimaModule() {
 
           {/* Baris Aksi Tabel (Kanan Atas Tabel: Edit | Save) */}
           <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-            <div className="flex items-center gap-2 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
               {editError ? (
                 <span className="text-red-700 font-semibold">{editError}</span>
               ) : isEditing ? (
-                <span className="text-amber-700 font-medium">
-                  {canDeleteData
-                    ? 'Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, Keterangan, atau hapus baris, lalu klik Save.'
-                    : 'Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, atau Keterangan, lalu klik Save.'}
-                </span>
+                <>
+                  <span className="text-amber-700 font-medium">
+                    {canDeleteData
+                      ? 'Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, Keterangan, atau hapus baris, lalu klik Save.'
+                      : 'Mode Edit aktif — ubah No TT, Nama Toko penerima, Jumlah Manual, atau Keterangan, lalu klik Save.'}
+                  </span>
+                  {excessInvoiceSummary.count > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded bg-amber-100 border border-amber-300 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-700" />
+                      {excessInvoiceSummary.count} faktur Melebihi Nilai Faktur (+Rp{' '}
+                      {formatNominal(excessInvoiceSummary.totalExcess)}) — tetap dapat disimpan
+                    </span>
+                  )}
+                </>
               ) : (
                 <span className="inline-flex items-center gap-1.5">
                   <Lock className="w-3.5 h-3.5 text-slate-400" />
@@ -622,8 +656,8 @@ export function TandaTerimaModule() {
                   <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-36">
                     Jumlah Manual
                   </th>
-                  <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap w-28">
-                    Selisih
+                  <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap min-w-[160px]">
+                    Sisa Alokasi
                   </th>
                   <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-48">
                     Keterangan
@@ -681,7 +715,7 @@ export function TandaTerimaModule() {
                   </tr>
                 ) : (
                   paginatedItems.map((row, idx) => {
-                    const selisih = (Number(row.jumlahFaktur) || 0) - (Number(row.jumlahManual) || 0);
+                    const rowAlloc = resolveRowAllocation(row);
                     const originalStore = resolveOriginalStore(row);
                     const isStoreDifferent =
                       Boolean(originalStore) &&
@@ -820,22 +854,42 @@ export function TandaTerimaModule() {
                                 )
                               }
                               aria-label="Jumlah Manual"
-                              className="w-full px-2 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                              className={`w-full px-2 py-1 text-xs font-mono tabular-nums text-right text-slate-900 bg-white border rounded focus:outline-none focus:ring-1 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                                rowAlloc.excessNominal > 0
+                                  ? 'border-amber-400 bg-amber-50/30 focus:ring-amber-500'
+                                  : 'border-slate-300 focus:ring-blue-600'
+                              }`}
                             />
                           ) : (
-                            <span className="font-medium text-slate-900">
-                              {formatNominal(row.jumlahManual)}
-                            </span>
+                            <div>
+                              <span className="font-medium text-slate-900">
+                                {formatNominal(row.jumlahManual)}
+                              </span>
+                              {rowAlloc.entryCount > 1 && (
+                                <div className="text-[10px] text-slate-500 font-sans">
+                                  Total {rowAlloc.entryCount} TT: Rp{' '}
+                                  {formatNominal(rowAlloc.totalAllocated)}
+                                </div>
+                              )}
+                            </div>
                           )}
                         </td>
 
-                        {/* 8. Selisih */}
-                        <td
-                          className={`px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-medium ${
-                            selisih !== 0 ? 'text-amber-700' : 'text-slate-600'
-                          }`}
-                        >
-                          {formatNominal(selisih)}
+                        {/* 8. Sisa Alokasi (clamped >= 0) + Warning Badge jika Melebihi Nilai Faktur */}
+                        <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums">
+                          <div
+                            className={`font-medium ${
+                              rowAlloc.sisaAlokasi > 0 ? 'text-blue-700' : 'text-slate-600'
+                            }`}
+                          >
+                            {formatNominal(rowAlloc.sisaAlokasi)}
+                          </div>
+                          {rowAlloc.excessNominal > 0 && (
+                            <div className="mt-1 inline-flex items-center gap-1 rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-900">
+                              <AlertTriangle className="w-3 h-3 shrink-0 text-amber-700" />
+                              Melebihi Nilai Faktur (+Rp {formatNominal(rowAlloc.excessNominal)})
+                            </div>
+                          )}
                         </td>
 
                         {/* 9. Keterangan */}
@@ -898,12 +952,23 @@ export function TandaTerimaModule() {
                   <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
                     {formatNominal(totals.jumlahManual)}
                   </td>
-                  <td
-                    className={`px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap ${
-                      totals.selisih !== 0 ? 'text-amber-700' : 'text-slate-900'
-                    }`}
-                  >
-                    {formatNominal(totals.selisih)}
+                  <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                    {totals.jumlahManual > totals.jumlahFaktur ? (
+                      <div className="text-right">
+                        <div className="text-slate-700">0</div>
+                        <div className="text-[10px] font-sans font-semibold text-amber-800">
+                          +Rp {formatNominal(totals.jumlahManual - totals.jumlahFaktur)}
+                        </div>
+                      </div>
+                    ) : (
+                      <span
+                        className={
+                          totals.selisih !== 0 ? 'text-blue-700' : 'text-slate-900'
+                        }
+                      >
+                        {formatNominal(Math.max(0, totals.selisih))}
+                      </span>
+                    )}
                   </td>
                   <td className="px-3 py-2.5 border-r border-slate-200" />
                   <td className="px-2 py-2.5" />

@@ -7,8 +7,10 @@ export interface InvoiceAllocationInfo {
   jumlahFaktur: number;
   /** Sum of jumlahManual across all Tanda Terima records for this invoice */
   allocatedManual: number;
-  /** Remaining un-receipted amount: Math.max(0, jumlahFaktur - allocatedManual) */
+  /** Remaining un-receipted amount: Math.max(0, jumlahFaktur - allocatedManual) — never negative */
   sisaNominal: number;
+  /** Positive excess when cumulative Tanda Terima exceeds jumlahFaktur: Math.max(0, allocatedManual - jumlahFaktur) */
+  excessNominal: number;
   /** All Tanda Terima items linked to this invoice */
   entries: TandaTerimaItem[];
 }
@@ -18,8 +20,8 @@ export function normInvoiceKey(value?: string | null): string {
 }
 
 /**
- * Compute allocated Tanda Terima manual totals and remaining un-receipted amounts
- * for every Penjualan invoice without double-counting.
+ * Compute allocated Tanda Terima manual totals, clamped remaining un-receipted amounts,
+ * and any positive excess over jumlahFaktur for every Penjualan invoice without double-counting.
  */
 export function buildInvoiceAllocationMap(
   penjualanList: PenjualanItem[],
@@ -35,6 +37,7 @@ export function buildInvoiceAllocationMap(
       jumlahFaktur,
       allocatedManual: 0,
       sisaNominal: jumlahFaktur,
+      excessNominal: 0,
       entries: [],
     });
 
@@ -62,6 +65,7 @@ export function buildInvoiceAllocationMap(
     const manualVal = Math.max(0, Number(tt.jumlahManual) || 0);
     info.allocatedManual += manualVal;
     info.sisaNominal = Math.max(0, info.jumlahFaktur - info.allocatedManual);
+    info.excessNominal = Math.max(0, info.allocatedManual - info.jumlahFaktur);
     info.entries.push(tt);
   });
 

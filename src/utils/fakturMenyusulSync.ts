@@ -132,12 +132,15 @@ export function generateFakturMenyusulCode(indexOffset = 0): string {
  */
 export function getAvailableInvoicesForLinking(
   penjualanList: PenjualanItem[],
-  deliveryList: DeliveryItem[]
+  deliveryList: DeliveryItem[],
+  options?: { excludeDeliveryIds?: string[] }
 ): PenjualanItem[] {
+  const excludedIds = new Set(options?.excludeDeliveryIds ?? []);
   const loadedPenjualanIds = new Set<string>();
   const loadedFakturKeys = new Set<string>();
 
   deliveryList.forEach((dlv) => {
+    if (excludedIds.has(dlv.id)) return;
     if (isKanvasParentDelivery(dlv)) return;
     if (isFakturMenyusulDelivery(dlv)) return;
     if (isMergedDelivery(dlv)) return;
@@ -420,6 +423,13 @@ export function linkFakturMenyusulToInvoices(
           id: rowId,
           tipePengantaran: 'reguler',
           is_faktur_menyusul: false,
+          was_faktur_menyusul: true,
+          original_menyusul_no_faktur: dlv.original_menyusul_no_faktur || dlv.noFaktur,
+          original_nama_toko_menyusul: dlv.original_nama_toko_menyusul || dlv.namaToko,
+          original_area_menyusul: dlv.original_area_menyusul || dlv.area,
+          original_divisi_menyusul: dlv.original_divisi_menyusul || dlv.divisi,
+          original_jumlah_menyusul:
+            dlv.original_jumlah_menyusul !== undefined ? dlv.original_jumlah_menyusul : dlv.jumlah,
           is_merged_delivery: false,
           merged_into_faktur: undefined,
           merged_into_delivery_id: undefined,
@@ -461,6 +471,13 @@ export function linkFakturMenyusulToInvoices(
         ...dlv,
         tipePengantaran: 'reguler',
         is_faktur_menyusul: false,
+        was_faktur_menyusul: true,
+        original_menyusul_no_faktur: dlv.original_menyusul_no_faktur || dlv.noFaktur,
+        original_nama_toko_menyusul: dlv.original_nama_toko_menyusul || dlv.namaToko,
+        original_area_menyusul: dlv.original_area_menyusul || dlv.area,
+        original_divisi_menyusul: dlv.original_divisi_menyusul || dlv.divisi,
+        original_jumlah_menyusul:
+          dlv.original_jumlah_menyusul !== undefined ? dlv.original_jumlah_menyusul : dlv.jumlah,
         is_merged_delivery: true,
         merged_into_faktur: linkedFakturLabel,
         merged_into_delivery_id: primaryDelivery.id,
@@ -516,3 +533,387 @@ export function linkFakturMenyusulToInvoices(
     summaryMessage,
   };
 }
+
+/**
+ * Defensively reset optional delivery-status references on an old Penjualan invoice
+ * (e.g., if legacy/desktop records stored `deliveryId`, `statusPengiriman`, or `statusDelivery`)
+ * and optionally attach the reference to a new invoice.
+ */
+function syncPenjualanDeliveryRefs(
+  penjualanList: PenjualanItem[],
+  oldFakturKey: string,
+  oldPenjualanId: string | undefined,
+  newInvoice?: PenjualanItem,
+  deliveryId?: string
+): { updated: PenjualanItem[]; changed: boolean } {
+  let changed = false;
+  const newFakturKey = newInvoice ? normInvoiceKey(newInvoice.noFaktur) : '';
+
+  const updated = penjualanList.map((inv) => {
+    const raw = inv as unknown as Record<string, unknown>;
+    const invFakturKey = normInvoiceKey(inv.noFaktur);
+
+    const isOldMatch =
+      (oldPenjualanId && inv.id === oldPenjualanId) ||
+      (oldFakturKey !== '' && invFakturKey === oldFakturKey);
+    const isNewMatch =
+      Boolean(newInvoice) &&
+      (inv.id === newInvoice?.id || (newFakturKey !== '' && invFakturKey === newFakturKey));
+
+    if (isOldMatch && !isNewMatch) {
+      const hasLegacyStatusFields =
+        'deliveryId' in raw || 'statusPengiriman' in raw || 'statusDelivery' in raw;
+      if (hasLegacyStatusFields) {
+        changed = true;
+        const copy = { ...raw };
+        delete copy.deliveryId;
+        delete copy.statusPengiriman;
+        delete copy.statusDelivery;
+        return copy as unknown as PenjualanItem;
+      }
+    }
+
+    if (isNewMatch && deliveryId) {
+      const hasLegacyStatusFields =
+        'deliveryId' in raw || 'statusPengiriman' in raw || 'statusDelivery' in raw;
+      if (hasLegacyStatusFields) {
+        changed = true;
+        return {
+          ...raw,
+          deliveryId,
+          statusPengiriman: 'Dalam Pengantaran',
+        } as unknown as PenjualanItem;
+      }
+    }
+
+    return inv;
+  });
+
+  return { updated, changed };
+}
+
+function buildRestoredMenyusulKeterangan(dlv: DeliveryItem): string {
+  const sj = getDeliverySjLabel(dlv);
+  if (sj) return `SJ: ${sj}`;
+  return 'Faktur Menyusul';
+}
+
+export interface RelinkFakturMenyusulParams {
+  targetDelivery: DeliveryItem;
+  newInvoice?: PenjualanItem;
+  manualNewInvoice?: Omit<PenjualanItem, 'id'>;
+  allDeliveries: DeliveryItem[];
+  allPenjualan: PenjualanItem[];
+}
+
+export interface RelinkFakturMenyusulResult {
+  updatedDeliveries: DeliveryItem[];
+  updatedPenjualan: PenjualanItem[];
+  oldNoFaktur: string;
+  newNoFaktur: string;
+  oldNamaToko: string;
+  newNamaToko: string;
+  oldJumlah: number;
+  newJumlah: number;
+  updatedMergedCount: number;
+  summaryMessage: string;
+  auditSummary: string;
+}
+
+/**
+ * Change the linked official invoice on a previously-linked "Faktur Menyusul" Delivery row:
+ * - Updates the primary Delivery row (and any merged supporting rows tied to it) with new invoice data
+ * - Resets any legacy delivery status reference on the old Penjualan invoice and attaches to the new one
+ * - Syncs or clears stale Setoran Pengantaran rows tied to the Delivery ID
+ */
+export function relinkFakturMenyusulDelivery(
+  params: RelinkFakturMenyusulParams
+): RelinkFakturMenyusulResult {
+  const { targetDelivery, allDeliveries, allPenjualan, manualNewInvoice } = params;
+  let updatedPenjualan = [...allPenjualan];
+  let resolvedNewInvoice: PenjualanItem | undefined = params.newInvoice;
+
+  if (!resolvedNewInvoice && manualNewInvoice) {
+    const targetKey = normInvoiceKey(manualNewInvoice.noFaktur);
+    const existing = updatedPenjualan.find((p) => normInvoiceKey(p.noFaktur) === targetKey);
+    if (existing) {
+      resolvedNewInvoice = existing;
+    } else {
+      const created: PenjualanItem = {
+        ...manualNewInvoice,
+        id: `penj-fm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      };
+      updatedPenjualan = [created, ...updatedPenjualan];
+      savePenjualanToStorage(updatedPenjualan);
+      resolvedNewInvoice = created;
+    }
+  }
+
+  if (!resolvedNewInvoice) {
+    throw new Error('Faktur resmi baru wajib dipilih terlebih dahulu.');
+  }
+
+  const oldNoFaktur = targetDelivery.noFaktur;
+  const oldNamaToko = targetDelivery.namaToko;
+  const oldJumlah = Number(targetDelivery.jumlah) || 0;
+  const oldFakturKey = normInvoiceKey(oldNoFaktur);
+  const oldPenjualanId = targetDelivery.penjualanId;
+
+  const newNoFaktur = resolvedNewInvoice.noFaktur;
+  const newNamaToko = resolvedNewInvoice.namaToko || targetDelivery.namaToko;
+  const newJumlah = Number(resolvedNewInvoice.jumlah) || 0;
+
+  // Find supporting merged deliveries linked to this primary row (if any)
+  const linkedSupportingIds = new Set<string>(
+    allDeliveries
+      .filter((d) => isMergedDelivery(d) && d.merged_into_delivery_id === targetDelivery.id)
+      .map((d) => d.id)
+  );
+  const totalCombinedTrips = 1 + linkedSupportingIds.size;
+
+  let updatedMergedCount = 0;
+  const nextDeliveries = allDeliveries.map((dlv) => {
+    if (dlv.id === targetDelivery.id) {
+      const sjToken = formatDeliverySjWithBarang(dlv);
+      const auditKet = buildAuditSjKeterangan(
+        sjToken ? [sjToken] : [],
+        undefined,
+        linkedSupportingIds.size > 0 ? `Gabungan ${totalCombinedTrips} Kirim` : undefined
+      );
+
+      return {
+        ...dlv,
+        tipePengantaran: 'reguler' as const,
+        is_faktur_menyusul: false,
+        was_faktur_menyusul: true,
+        is_merged_delivery: false,
+        merged_into_faktur: undefined,
+        merged_into_delivery_id: undefined,
+        posoMw: resolvedNewInvoice.posoMw?.trim() || dlv.posoMw || 'Poso',
+        divisi: resolvedNewInvoice.divisi?.trim() || dlv.divisi || '',
+        tglFaktur: resolvedNewInvoice.tglFaktur || dlv.tglMuat,
+        noRekap: resolvedNewInvoice.noRekap || '-',
+        noFaktur: newNoFaktur,
+        namaToko: newNamaToko,
+        area: resolvedNewInvoice.area || dlv.area || '-',
+        jumlah: newJumlah,
+        penjualanId: resolvedNewInvoice.id,
+        keterangan: auditKet,
+      };
+    }
+
+    if (linkedSupportingIds.has(dlv.id)) {
+      updatedMergedCount += 1;
+      const ownAuditToken = formatDeliverySjWithBarang(dlv);
+      const auditKet = buildAuditSjKeterangan(
+        ownAuditToken ? [ownAuditToken] : [],
+        undefined,
+        `Gabungan ${newNoFaktur}`
+      );
+      return {
+        ...dlv,
+        was_faktur_menyusul: true,
+        is_merged_delivery: true,
+        merged_into_faktur: newNoFaktur,
+        merged_into_delivery_id: targetDelivery.id,
+        posoMw: resolvedNewInvoice.posoMw?.trim() || dlv.posoMw || 'Poso',
+        divisi: resolvedNewInvoice.divisi?.trim() || dlv.divisi || '',
+        tglFaktur: resolvedNewInvoice.tglFaktur || dlv.tglMuat,
+        noRekap: resolvedNewInvoice.noRekap || '-',
+        noFaktur: newNoFaktur,
+        namaToko: newNamaToko,
+        area: resolvedNewInvoice.area || dlv.area || '-',
+        jumlah: 0,
+        penjualanId: resolvedNewInvoice.id,
+        keterangan: auditKet,
+      };
+    }
+
+    return dlv;
+  });
+
+  saveDeliveryToStorage(nextDeliveries);
+
+  // Sync optional legacy status references in skppf_penjualan (Old -> reset, New -> linked)
+  const penSync = syncPenjualanDeliveryRefs(
+    updatedPenjualan,
+    oldFakturKey,
+    oldPenjualanId,
+    resolvedNewInvoice,
+    targetDelivery.id
+  );
+  if (penSync.changed) {
+    updatedPenjualan = penSync.updated;
+    savePenjualanToStorage(updatedPenjualan);
+  }
+
+  // Sync Setoran Pengantaran row for targetDelivery.id so no stale invoice number/nominal remains
+  const existingSetoran = loadSetoranPengantaranFromStorage();
+  let setoranChanged = false;
+  const nextSetoran = existingSetoran.flatMap((sp) => {
+    if (sp.deliveryId !== targetDelivery.id) return [sp];
+    setoranChanged = true;
+    const hasActivity =
+      (Number(sp.pending) || 0) !== 0 ||
+      (Number(sp.retur) || 0) !== 0 ||
+      (Number(sp.kredit) || 0) !== 0 ||
+      (Number(sp.tunai) || 0) !== 0 ||
+      (Number(sp.transfer) || 0) !== 0 ||
+      (Number(sp.cek) || 0) !== 0 ||
+      (Number(sp.aje) || 0) !== 0;
+
+    if (!hasActivity) {
+      // Remove empty draft setoran so Setoran Pengantaran rebuilds fresh row for the new invoice
+      return [];
+    }
+
+    return [
+      {
+        ...sp,
+        divisi: resolvedNewInvoice.divisi?.trim() || sp.divisi,
+        noRekap: resolvedNewInvoice.noRekap || '-',
+        noFaktur: newNoFaktur,
+        namaToko: newNamaToko,
+        jumlah: newJumlah,
+      },
+    ];
+  });
+
+  if (setoranChanged) {
+    saveSetoranPengantaranToStorage(nextSetoran);
+  }
+
+  const auditSummary = `Ubah tautan faktur menyusul: ${oldNoFaktur} → ${newNoFaktur}`;
+  const summaryMessage =
+    updatedMergedCount > 0
+      ? `Tautan faktur diubah: ${oldNoFaktur} → ${newNoFaktur} (${updatedMergedCount} baris gabungan ikut diperbarui).`
+      : `Tautan faktur berhasil diubah: ${oldNoFaktur} → ${newNoFaktur}.`;
+
+  return {
+    updatedDeliveries: nextDeliveries,
+    updatedPenjualan,
+    oldNoFaktur,
+    newNoFaktur,
+    oldNamaToko,
+    newNamaToko,
+    oldJumlah,
+    newJumlah,
+    updatedMergedCount,
+    summaryMessage,
+    auditSummary,
+  };
+}
+
+export interface UnlinkFakturMenyusulParams {
+  targetDelivery: DeliveryItem;
+  allDeliveries: DeliveryItem[];
+  allPenjualan: PenjualanItem[];
+}
+
+export interface UnlinkFakturMenyusulResult {
+  updatedDeliveries: DeliveryItem[];
+  updatedPenjualan: PenjualanItem[];
+  oldNoFaktur: string;
+  oldNamaToko: string;
+  restoredNoFaktur: string;
+  unlinkedCount: number;
+  summaryMessage: string;
+  auditSummary: string;
+}
+
+/**
+ * Unlink a previously-linked "Faktur Menyusul" Delivery row and return it back to
+ * active "Faktur Menyusul" status, releasing the old Penjualan invoice cleanly.
+ */
+export function unlinkFakturMenyusulDelivery(
+  params: UnlinkFakturMenyusulParams
+): UnlinkFakturMenyusulResult {
+  const { targetDelivery, allDeliveries, allPenjualan } = params;
+  const oldNoFaktur = targetDelivery.noFaktur;
+  const oldNamaToko = targetDelivery.namaToko;
+  const oldFakturKey = normInvoiceKey(oldNoFaktur);
+  const oldPenjualanId = targetDelivery.penjualanId;
+
+  const isTargetMerged = isMergedDelivery(targetDelivery);
+  const idsToUnlink = new Set<string>([targetDelivery.id]);
+
+  // If unlinking a primary delivery that had merged supporting rows, also restore those supporting rows
+  if (!isTargetMerged) {
+    allDeliveries.forEach((d) => {
+      if (isMergedDelivery(d) && d.merged_into_delivery_id === targetDelivery.id) {
+        idsToUnlink.add(d.id);
+      }
+    });
+  }
+
+  let restoredPrimaryCode = '';
+  let offset = 0;
+
+  const nextDeliveries = allDeliveries.map((dlv) => {
+    if (!idsToUnlink.has(dlv.id)) return dlv;
+
+    const restoredCode =
+      (dlv.original_menyusul_no_faktur ?? '').trim() || generateFakturMenyusulCode(offset);
+    offset += 1;
+    if (dlv.id === targetDelivery.id) {
+      restoredPrimaryCode = restoredCode;
+    }
+
+    return {
+      ...dlv,
+      tipePengantaran: 'faktur_menyusul' as const,
+      is_faktur_menyusul: true,
+      was_faktur_menyusul: true,
+      is_merged_delivery: false,
+      merged_into_faktur: undefined,
+      merged_into_delivery_id: undefined,
+      noRekap: 'MENYUSUL',
+      noFaktur: restoredCode,
+      tglFaktur: dlv.tglMuat,
+      namaToko: (dlv.original_nama_toko_menyusul ?? '').trim() || dlv.namaToko,
+      area: (dlv.original_area_menyusul ?? '').trim() || dlv.area || '-',
+      divisi: (dlv.original_divisi_menyusul ?? '').trim() || dlv.divisi || '',
+      jumlah: dlv.original_jumlah_menyusul !== undefined ? dlv.original_jumlah_menyusul : 0,
+      penjualanId: undefined,
+      keterangan: buildRestoredMenyusulKeterangan(dlv),
+    };
+  });
+
+  saveDeliveryToStorage(nextDeliveries);
+
+  // Release any optional delivery status fields on the old Penjualan invoice
+  let updatedPenjualan = allPenjualan;
+  if (!isTargetMerged) {
+    const penSync = syncPenjualanDeliveryRefs(allPenjualan, oldFakturKey, oldPenjualanId);
+    if (penSync.changed) {
+      updatedPenjualan = penSync.updated;
+      savePenjualanToStorage(updatedPenjualan);
+    }
+  }
+
+  // Remove any Setoran Pengantaran rows tied to the unlinked delivery ID(s)
+  const existingSetoran = loadSetoranPengantaranFromStorage();
+  const cleanedSetoran = existingSetoran.filter((sp) => !idsToUnlink.has(sp.deliveryId));
+  if (cleanedSetoran.length !== existingSetoran.length) {
+    saveSetoranPengantaranToStorage(cleanedSetoran);
+  }
+
+  const unlinkedCount = idsToUnlink.size;
+  const auditSummary = `Ubah tautan faktur menyusul: ${oldNoFaktur} → Dilepas (Faktur Menyusul ${restoredPrimaryCode})`;
+  const summaryMessage =
+    unlinkedCount > 1
+      ? `Tautan faktur ${oldNoFaktur} dilepas. ${unlinkedCount} pengiriman dikembalikan ke status Faktur Menyusul.`
+      : `Tautan faktur ${oldNoFaktur} berhasil dilepas dan dikembalikan ke status Faktur Menyusul.`;
+
+  return {
+    updatedDeliveries: nextDeliveries,
+    updatedPenjualan,
+    oldNoFaktur,
+    oldNamaToko,
+    restoredNoFaktur: restoredPrimaryCode,
+    unlinkedCount,
+    summaryMessage,
+    auditSummary,
+  };
+}
+

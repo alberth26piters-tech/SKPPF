@@ -67,7 +67,7 @@ import {
   LIST_KREDIT_AWAL_STORAGE_KEY,
   RETUR_FULL_STORAGE_KEY,
 } from '../utils/laporanLK';
-import { normInvoiceKey } from '../utils/partialInvoice';
+import { buildInvoiceAllocationMap, normInvoiceKey } from '../utils/partialInvoice';
 import { recordAuditLog } from './auditLogService';
 import { commitStorageKeysInChunkedBatches } from './firestoreSync';
 
@@ -560,6 +560,25 @@ function buildTutupBukuPlan(
     }
   });
 
+  // A6. From Penjualan invoices that have Tanda Terima (including Sisa Alokasi 0 or > Nilai Faktur)
+  //     and have NOT been manually confirmed Selesai (`isConfirmedSelesai !== true`).
+  //     These invoices and ALL their related Tanda Terima, Delivery, and Setoran history MUST be
+  //     retained during Tutup Buku until BOTH manually confirmed Selesai AND all TT are settled.
+  const invoiceAllocationMap = buildInvoiceAllocationMap(penjualanList, tandaTerimaList);
+  penjualanList.forEach((inv) => {
+    const alloc = invoiceAllocationMap.get(inv.id);
+    if (!alloc || alloc.entries.length === 0) return;
+    if (inv.isConfirmedSelesai === true) return;
+    const fk = normInvoiceKey(inv.noFaktur);
+    if (!fk || fk === '-') return;
+    markActiveFaktur(
+      inv.noFaktur,
+      alloc.sisaNominal === 0
+        ? 'Dalam Tanda Terima (Belum Konfirmasi Selesai)'
+        : 'Tanda Terima Parsial (Belum Konfirmasi Selesai)'
+    );
+  });
+
   // Protected whitelist = ALL active unpaid invoices + ALL invoices with activity after closingDate
   const protectedFakturs = new Set<string>([...activeUnpaidFakturs, ...futurePeriodFakturs]);
 
@@ -667,6 +686,17 @@ function buildTutupBukuPlan(
 
     const total = Math.round(kreditSisa + pendingSisa + gudangOrDeliverySisa);
     if (total > 0) return total;
+
+    // If retained solely because all TT are settled (Sisa Alokasi 0) and awaiting manual Konfirmasi Selesai,
+    // do not overstate unpaid receivable balance while still keeping the full invoice & TT chain protected.
+    const statusSet = activeStatusesByFaktur.get(fk);
+    if (
+      statusSet &&
+      statusSet.size === 1 &&
+      statusSet.has('Dalam Tanda Terima (Belum Konfirmasi Selesai)')
+    ) {
+      return 0;
+    }
 
     // Fallback: if marked active (e.g., standalone delivery without LK match), use Penjualan or Delivery nominal
     const inv = penjualanByFaktur.get(fk);
