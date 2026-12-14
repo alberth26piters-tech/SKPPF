@@ -6,6 +6,8 @@ interface HeaderProps {
   session: AuthSession;
   onLogout: () => void;
   onToggleMobileMenu: () => void;
+  isSidebarCollapsed: boolean;
+  onExpandSidebar: () => void;
 }
 
 function getRoleBadgeClass(role: UserRole): string {
@@ -33,6 +35,8 @@ export function Header({
   session,
   onLogout,
   onToggleMobileMenu,
+  isSidebarCollapsed,
+  onExpandSidebar,
 }: HeaderProps) {
   const badgeClass = getRoleBadgeClass(session.role);
 
@@ -44,10 +48,23 @@ export function Header({
             type="button"
             onClick={onToggleMobileMenu}
             aria-label="Buka menu navigasi"
+            title="Tampilkan Menu"
             className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-md border border-slate-200 text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors shrink-0 cursor-pointer"
           >
             <MenuIcon className="w-5 h-5" />
           </button>
+
+          {isSidebarCollapsed && (
+            <button
+              type="button"
+              onClick={onExpandSidebar}
+              aria-label="Tampilkan Menu"
+              title="Tampilkan Menu"
+              className="hidden lg:inline-flex items-center justify-center w-10 h-10 rounded-md border border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors shrink-0 cursor-pointer"
+            >
+              <MenuIcon className="w-5 h-5" />
+            </button>
+          )}
 
           <div className="hidden sm:flex items-center justify-center w-10 h-10 rounded-md bg-slate-900 text-white shrink-0">
             <Building2 className="w-5 h-5" />

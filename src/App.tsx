@@ -31,6 +31,8 @@ import {
   notifySkppfStorageChange,
 } from './services/firestoreSync';
 
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'skppf_sidebar_collapsed';
+
 function loadCompanyName(): string {
   try {
     const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
@@ -43,6 +45,14 @@ function loadCompanyName(): string {
   return DEFAULT_COMPANY_NAME;
 }
 
+function loadSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const { session, isAdministrator, canEditOperational, canManageUsers, logout } = useAuth();
   const [activeMenu, setActiveMenu] = useState<MenuKey>('beranda');
@@ -50,12 +60,49 @@ export default function App() {
   const [focusedSetoranGroupKey, setFocusedSetoranGroupKey] = useState<string | null>(null);
   const [companyName, setCompanyName] = useState<string>(() => loadCompanyName());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() =>
+    loadSidebarCollapsed()
+  );
   const [cloudSyncVersion, setCloudSyncVersion] = useState(0);
   const pendingCloudRefreshRef = useRef(false);
 
   useEffect(() => {
     document.title = `SKPPF - ${companyName}`;
   }, [companyName]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(isSidebarCollapsed));
+    } catch {
+      // Ignore storage errors cleanly
+    }
+  }, [isSidebarCollapsed]);
+
+  // Keyboard shortcut: Ctrl+B (or Cmd+B on macOS) to toggle sidebar
+  useEffect(() => {
+    if (!session) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'b'
+      ) {
+        event.preventDefault();
+        if (window.innerWidth >= 1024) {
+          setIsSidebarCollapsed((prev) => !prev);
+        } else {
+          setMobileMenuOpen((prev) => !prev);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [session]);
 
   // Redirect user automatically if active menu is outside their role's allowed menus
   useEffect(() => {
@@ -219,6 +266,8 @@ export default function App() {
         session={session}
         onLogout={handleLogout}
         onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
+        isSidebarCollapsed={isSidebarCollapsed}
+        onExpandSidebar={() => setIsSidebarCollapsed(false)}
       />
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
@@ -229,6 +278,8 @@ export default function App() {
           onSelectMenu={handleSelectMenu}
           mobileOpen={mobileMenuOpen}
           onCloseMobile={() => setMobileMenuOpen(false)}
+          isCollapsed={isSidebarCollapsed}
+          onCollapse={() => setIsSidebarCollapsed(true)}
         />
 
         {/* Panel Kanan (Area Preview / Konten Utama) */}

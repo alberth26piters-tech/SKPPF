@@ -19,6 +19,7 @@ import {
   LayoutDashboard,
   Package,
   PackageCheck,
+  PanelLeftClose,
   ReceiptText,
   RotateCcw,
   Settings,
@@ -36,6 +37,8 @@ interface SidebarProps {
   onSelectMenu: (menu: MenuKey) => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  isCollapsed: boolean;
+  onCollapse: () => void;
 }
 
 function getMenuIcon(key: MenuKey | ParentGroupKey, isActive: boolean) {
@@ -98,6 +101,8 @@ export function Sidebar({
   onSelectMenu,
   mobileOpen,
   onCloseMobile,
+  isCollapsed,
+  onCollapse,
 }: SidebarProps) {
   // Default open so all sub-menus are immediately visible
   const [expandedGroups, setExpandedGroups] = useState<Record<ParentGroupKey, boolean>>({
@@ -121,14 +126,25 @@ export function Sidebar({
     <div className="flex flex-col h-full bg-white border-r border-slate-200 select-none">
       <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200">
         <span className="text-sm font-semibold text-slate-800 tracking-tight">Menu</span>
-        <button
-          type="button"
-          onClick={onCloseMobile}
-          aria-label="Tutup menu navigasi"
-          className="lg:hidden inline-flex items-center justify-center w-8 h-8 rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onCollapse}
+            title="Sembunyikan Menu"
+            aria-label="Sembunyikan Menu"
+            className="hidden lg:inline-flex items-center justify-center w-7 h-7 rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors cursor-pointer"
+          >
+            <PanelLeftClose className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Tutup menu navigasi"
+            className="lg:hidden inline-flex items-center justify-center w-8 h-8 rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <nav aria-label="Navigasi Utama" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
@@ -218,9 +234,14 @@ export function Sidebar({
 
   return (
     <>
-      {/* Desktop persistent sidebar */}
-      <aside className="hidden lg:block w-[272px] shrink-0 h-full">
-        {sidebarContent}
+      {/* Desktop persistent collapsible sidebar */}
+      <aside
+        aria-hidden={isCollapsed}
+        className={`hidden lg:block shrink-0 h-full overflow-hidden transition-all duration-200 ease-in-out ${
+          isCollapsed ? 'w-0 opacity-0 invisible pointer-events-none' : 'w-[272px] opacity-100 visible'
+        }`}
+      >
+        <div className="w-[272px] h-full">{sidebarContent}</div>
       </aside>
 
       {/* Mobile slide-over drawer */}
