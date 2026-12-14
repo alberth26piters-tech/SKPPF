@@ -6,6 +6,8 @@ import { formatDateDDMMYYYY, toCleanNumber } from './format';
 export interface FakturPendingExportMeta {
   divisi: string;
   statusFilter: string;
+  startDate?: string;
+  endDate?: string;
 }
 
 function formatReloadSummary(row: FakturPendingRow): string {
@@ -36,6 +38,15 @@ function formatReloadSummary(row: FakturPendingRow): string {
   return parts.length > 0 ? parts.join(' | ') : '-';
 }
 
+function formatPeriodeMeta(startDate?: string, endDate?: string): string {
+  const s = (startDate ?? '').trim();
+  const e = (endDate ?? '').trim();
+  if (s && e) return `Periode: ${formatDateDDMMYYYY(s)} s/d ${formatDateDDMMYYYY(e)}`;
+  if (s) return `Periode: Mulai ${formatDateDDMMYYYY(s)}`;
+  if (e) return `Periode: Sampai ${formatDateDDMMYYYY(e)}`;
+  return '';
+}
+
 export function exportFakturPendingToExcel(
   rows: FakturPendingRow[],
   meta: FakturPendingExportMeta
@@ -49,14 +60,21 @@ export function exportFakturPendingToExcel(
   }
 
   const totalPending = rows.reduce((sum, r) => sum + toCleanNumber(r.jumlahPending), 0);
+  const periodeText = formatPeriodeMeta(meta.startDate, meta.endDate);
+  const filterMetaParts = [
+    `Divisi: ${meta.divisi || 'Semua Divisi'}`,
+    ...(periodeText ? [periodeText] : []),
+    `Status Pengantaran: ${meta.statusFilter}`,
+  ];
 
   const sheetData: (string | number)[][] = [
     [companyName],
     ['LIST FAKTUR PENDING (SKPPF)'],
-    [`Divisi: ${meta.divisi || 'Semua Divisi'} | Status Pengantaran: ${meta.statusFilter}`],
+    [filterMetaParts.join(' | ')],
     [],
     [
       'Divisi',
+      'Tgl Faktur',
       'No Faktur',
       'Nama Toko',
       'Area',
@@ -67,19 +85,24 @@ export function exportFakturPendingToExcel(
       'Status Pengantaran',
       'Info Pengantaran Ulang',
     ],
-    ...rows.map((r) => [
-      r.divisi,
-      r.noFaktur,
-      r.namaToko,
-      r.area,
-      toCleanNumber(r.jumlahPending),
-      r.keteranganPending || '',
-      r.keteranganBarang || '',
-      r.ketJumlahPending || '',
-      r.status,
-      formatReloadSummary(r),
-    ]),
+    ...rows.map((r) => {
+      const effDate = (r.tglFaktur || '').trim() || (r.tglSetor || '').trim();
+      return [
+        r.divisi,
+        effDate ? formatDateDDMMYYYY(effDate) : '-',
+        r.noFaktur,
+        r.namaToko,
+        r.area,
+        toCleanNumber(r.jumlahPending),
+        r.keteranganPending || '',
+        r.keteranganBarang || '',
+        r.ketJumlahPending || '',
+        r.settledReason === 'retur_full' ? 'Selesai / Lunas (Retur Full)' : r.status,
+        formatReloadSummary(r),
+      ];
+    }),
     [
+      '',
       '',
       '',
       '',
@@ -101,16 +124,17 @@ export function exportFakturPendingToExcel(
         name: 'Faktur Pending',
         data: sheetData,
         baseCols: [
-          { wch: 14 },
-          { wch: 18 },
-          { wch: 26 },
-          { wch: 24 },
-          { wch: 18 },
-          { wch: 24 },
-          { wch: 26 },
-          { wch: 22 },
-          { wch: 20 },
-          { wch: 38 },
+          { wch: 14 }, // Divisi
+          { wch: 13 }, // Tgl Faktur
+          { wch: 18 }, // No Faktur
+          { wch: 26 }, // Nama Toko
+          { wch: 24 }, // Area
+          { wch: 18 }, // Jumlah
+          { wch: 24 }, // Keterangan Pending
+          { wch: 26 }, // Keterangan Barang
+          { wch: 22 }, // Ket Jumlah Pending
+          { wch: 24 }, // Status Pengantaran
+          { wch: 38 }, // Info Pengantaran Ulang
         ],
       },
     ],

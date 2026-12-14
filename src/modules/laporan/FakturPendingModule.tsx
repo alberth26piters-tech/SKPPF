@@ -7,6 +7,7 @@ import {
   FileSpreadsheet,
   Pencil,
   Printer,
+  RotateCcw,
   Save,
   Search,
   Trash2,
@@ -84,6 +85,23 @@ function formatReloadTeamLabel(dTeam: string, rit?: string): string {
   return cleanTeam || '-';
 }
 
+function getEffectiveTglFaktur(row: FakturPendingRow): string {
+  return (row.tglFaktur || '').trim() || (row.tglSetor || '').trim();
+}
+
+function formatPeriodeLabel(startDate: string, endDate: string): string {
+  if (startDate && endDate) {
+    return `${formatDateDDMMYYYY(startDate)} s/d ${formatDateDDMMYYYY(endDate)}`;
+  }
+  if (startDate) {
+    return `Mulai ${formatDateDDMMYYYY(startDate)}`;
+  }
+  if (endDate) {
+    return `Sampai ${formatDateDDMMYYYY(endDate)}`;
+  }
+  return 'Semua Periode';
+}
+
 export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleProps) {
   const { canEditOperational, canDeleteData } = useAuth();
   const [deliveryList, setDeliveryList] = useState(() => loadDeliveryFromStorage());
@@ -102,6 +120,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
   // Filters
   const [selectedDivisi, setSelectedDivisi] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<StatusTab>('Masih Pending');
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>(() => initialSearchQuery ?? '');
 
   useEffect(() => {
@@ -109,6 +129,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       setSearchQuery(initialSearchQuery.trim());
       setStatusFilter('Masih Pending');
       setSelectedDivisi('');
+      setStartDate('');
+      setEndDate('');
     }
   }, [initialSearchQuery]);
 
@@ -163,7 +185,9 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     return set;
   }, [setoranList]);
 
-  // Counts per 4 status tabs (respecting active Divisi filter)
+  const hasPeriodFilter = Boolean(startDate || endDate);
+
+  // Counts per 4 status tabs (respecting active Divisi + Periode filter)
   const countsByStatus = useMemo(() => {
     let masihPending = 0;
     let dalamPengantaran = 0;
@@ -176,6 +200,14 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       ) {
         return;
       }
+
+      if (startDate || endDate) {
+        const effDate = getEffectiveTglFaktur(row);
+        if (!effDate) return;
+        if (startDate && effDate < startDate) return;
+        if (endDate && effDate > endDate) return;
+      }
+
       if (row.status === 'Selesai') {
         selesai += 1;
       } else if (row.status === 'Dalam Pengantaran') {
@@ -191,7 +223,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       selesai,
       semua: masihPending + dalamPengantaran + selesai,
     };
-  }, [allPendingRows, selectedDivisi]);
+  }, [allPendingRows, selectedDivisi, startDate, endDate]);
 
   // Filtered rows for display
   const filteredRows = useMemo(() => {
@@ -205,6 +237,13 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
         return false;
       }
 
+      if (startDate || endDate) {
+        const effDate = getEffectiveTglFaktur(row);
+        if (!effDate) return false;
+        if (startDate && effDate < startDate) return false;
+        if (endDate && effDate > endDate) return false;
+      }
+
       if (statusFilter !== 'Semua' && row.status !== statusFilter) {
         return false;
       }
@@ -213,6 +252,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
         const reloadText = row.reloadInfo
           ? `${row.reloadInfo.pic} ${row.reloadInfo.dTeam} ${row.reloadInfo.rit || ''}`.toLowerCase()
           : '';
+        const effDate = getEffectiveTglFaktur(row);
+        const formattedTglFaktur = effDate ? formatDateDDMMYYYY(effDate).toLowerCase() : '';
         const matches =
           row.noFaktur.toLowerCase().includes(q) ||
           row.namaToko.toLowerCase().includes(q) ||
@@ -222,13 +263,14 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
           row.status.toLowerCase().includes(q) ||
           row.keteranganPending.toLowerCase().includes(q) ||
           row.keteranganBarang.toLowerCase().includes(q) ||
+          formattedTglFaktur.includes(q) ||
           reloadText.includes(q);
         if (!matches) return false;
       }
 
       return true;
     });
-  }, [allPendingRows, selectedDivisi, statusFilter, searchQuery]);
+  }, [allPendingRows, selectedDivisi, startDate, endDate, statusFilter, searchQuery]);
 
   const totalPendingNominal = useMemo(
     () => filteredRows.reduce((sum, row) => sum + row.jumlahPending, 0),
@@ -396,6 +438,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     exportFakturPendingToExcel(filteredRows, {
       divisi: selectedDivisi,
       statusFilter,
+      startDate,
+      endDate,
     });
   };
 
@@ -425,6 +469,12 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
           </h2>
           <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
             {filteredRows.length} faktur ditampilkan ({statusFilter})
+            {hasPeriodFilter && (
+              <>
+                <span aria-hidden="true" className="mx-1.5">·</span>
+                Periode {formatPeriodeLabel(startDate, endDate)}
+              </>
+            )}
             <span aria-hidden="true" className="mx-1.5">·</span>
             Total Pending Rp {formatNominal(totalPendingNominal)}
           </p>
@@ -489,7 +539,8 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
           List Faktur Pending — SKPPF
         </div>
         <div className="text-xs text-slate-600 mt-1">
-          Divisi: {selectedDivisi || 'Semua Divisi'} · Status Pengantaran: {statusFilter}
+          Divisi: {selectedDivisi || 'Semua Divisi'} · Periode:{' '}
+          {formatPeriodeLabel(startDate, endDate)} · Status Pengantaran: {statusFilter}
         </div>
       </div>
 
@@ -573,6 +624,42 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                 })}
               </div>
             </div>
+            {/* Filter Periode (Dari - S/d) */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+                Periode
+              </span>
+              <input
+                type="date"
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                aria-label="Tanggal Awal Periode"
+                title="Tgl Faktur Dari"
+                className="px-2 py-1.5 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+              />
+              <span className="text-xs font-medium text-slate-500 whitespace-nowrap">S/d</span>
+              <input
+                type="date"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                aria-label="Tanggal Akhir Periode"
+                title="Tgl Faktur Sampai"
+                className="px-2 py-1.5 text-xs sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setStartDate('');
+                  setEndDate('');
+                }}
+                disabled={!hasPeriodFilter}
+                title="Reset filter periode"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-white disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Reset
+              </button>
+            </div>
           </div>
 
           {/* Pencarian cepat */}
@@ -599,13 +686,16 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
           </div>
         </div>
 
-        {/* 3. Tabel List Faktur Pending (9 Kolom — Kolom ke-9 tampil sebagai Status Pengantaran di Print) */}
+        {/* 3. Tabel List Faktur Pending (10 Kolom — Kolom ke-10 tampil sebagai Status Pengantaran di Print) */}
         <div className="flex-1 min-h-[380px] w-full max-w-full border border-slate-300 rounded-md overflow-x-auto overflow-y-auto bg-white print:border-slate-400 print:overflow-visible">
-          <table className="w-full text-xs border-collapse min-w-[1340px] print:min-w-0">
+          <table className="w-full text-xs border-collapse min-w-[1440px] print:min-w-0">
             <thead className="sticky top-0 z-10 border-b border-slate-300">
               <tr className="font-semibold">
                 <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
                   Divisi
+                </th>
+                <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
+                  Tgl Faktur
                 </th>
                 <th className="px-3 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[165px]">
                   No Faktur
@@ -644,7 +734,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
             <tbody className="divide-y divide-slate-200 text-[13px]">
               {filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-6 py-14 text-center text-slate-500">
+                  <td colSpan={10} className="px-6 py-14 text-center text-slate-500">
                     <p className="text-sm font-medium text-slate-700 mb-1">
                       {allPendingRows.length === 0
                         ? 'Belum ada faktur dengan nilai Pending di Setoran Pengantaran.'
@@ -653,7 +743,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                     <p className="text-xs text-slate-500 max-w-md mx-auto">
                       {allPendingRows.length === 0
                         ? 'Daftar ini terisi otomatis dari baris transaksi pada Setoran Pengantaran yang kolom Pending-nya bernilai lebih dari 0.'
-                        : 'Coba ubah pilihan filter Divisi, tab Status, atau kata kunci pencarian.'}
+                        : 'Coba ubah pilihan filter Divisi, Periode, tab Status, atau kata kunci pencarian.'}
                     </p>
                   </td>
                 </tr>
@@ -663,6 +753,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                   const isRowEditing = canEditOperational && Boolean(draft);
                   const isSettled = row.status === 'Selesai';
                   const isInDelivery = row.status === 'Dalam Pengantaran';
+                  const effTglFaktur = getEffectiveTglFaktur(row);
 
                   return (
                     <tr
@@ -680,7 +771,12 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                         {row.divisi}
                       </td>
 
-                      {/* 2. No Faktur */}
+                      {/* 2. Tgl Faktur */}
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums text-slate-700">
+                        {effTglFaktur ? formatDateDDMMYYYY(effTglFaktur) : '-'}
+                      </td>
+
+                      {/* 3. No Faktur */}
                       <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
                         <div className="font-mono font-semibold text-slate-900">
                           {row.noFaktur}
@@ -952,7 +1048,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
             {/* Baris Total Pending di bagian bawah tabel */}
             <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
               <tr className="text-xs sm:text-sm">
-                <td colSpan={4} className="px-3 py-2.5 text-right border-r border-slate-200">
+                <td colSpan={5} className="px-3 py-2.5 text-right border-r border-slate-200">
                   Total Pending ({filteredRows.length} Faktur)
                 </td>
                 <td className="px-3 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">

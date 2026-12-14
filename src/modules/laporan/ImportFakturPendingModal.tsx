@@ -160,7 +160,7 @@ export function ImportFakturPendingModal({
               Import Saldo Awal Faktur Pending (Excel / CSV)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Kolom: Poso/MW, Divisi, Tgl Faktur, No Rekap, No Faktur, Nama Toko, Area, Jumlah, Keterangan Pending, Keterangan Barang, Ket Jumlah Pending.
+              Kolom: Divisi, Tgl Faktur, No Faktur, Nama Toko, Area, Jumlah, Keterangan Pending, Keterangan Barang, Ket Jumlah Pending (Poso/MW &amp; No Rekap opsional).
             </p>
           </div>
           <button
@@ -179,7 +179,7 @@ export function ImportFakturPendingModal({
             <div className="flex items-center gap-2.5 text-xs text-slate-700">
               <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
               <span>
-                Unduh template Excel resmi Faktur Pending (kolom Poso/MW, Tgl Faktur, No Rekap, dan Keterangan Barang opsional).
+                Unduh template Excel resmi Faktur Pending. File lama tanpa kolom Tgl Faktur tetap didukung (otomatis menarik tanggal dari master Penjualan).
               </span>
             </div>
             <button
@@ -326,16 +326,10 @@ export function ImportFakturPendingModal({
                     <thead className="bg-slate-100 text-slate-700 sticky top-0 border-b border-slate-200">
                       <tr>
                         <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
-                          Poso/MW
-                        </th>
-                        <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
                           Divisi
                         </th>
                         <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
                           Tgl Faktur
-                        </th>
-                        <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
-                          No Rekap
                         </th>
                         <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
                           No Faktur
@@ -358,22 +352,22 @@ export function ImportFakturPendingModal({
                         <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
                           Ket Jumlah Pending
                         </th>
+                        <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
+                          Poso/MW
+                        </th>
+                        <th className="px-2.5 py-2 text-left font-semibold whitespace-nowrap">
+                          No Rekap
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 bg-white">
                       {itemsToImport.slice(0, 50).map((item) => (
                         <tr key={item.id} className="hover:bg-slate-50">
-                          <td className="px-2.5 py-1.5 whitespace-nowrap text-slate-600">
-                            {item.posoMw || '-'}
-                          </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap text-slate-800">
                             {item.divisi}
                           </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap font-mono tabular-nums text-slate-700">
-                            {formatDateDDMMYYYY(item.tglFaktur)}
-                          </td>
-                          <td className="px-2.5 py-1.5 whitespace-nowrap font-mono text-slate-600">
-                            {item.noRekap || '-'}
+                            {item.tglFaktur ? formatDateDDMMYYYY(item.tglFaktur) : '-'}
                           </td>
                           <td className="px-2.5 py-1.5 whitespace-nowrap font-mono font-semibold text-slate-900">
                             {item.noFaktur}
@@ -395,6 +389,12 @@ export function ImportFakturPendingModal({
                           </td>
                           <td className="px-2.5 py-1.5 text-slate-700">
                             {item.ketJumlahPending || '-'}
+                          </td>
+                          <td className="px-2.5 py-1.5 whitespace-nowrap text-slate-600">
+                            {item.posoMw || '-'}
+                          </td>
+                          <td className="px-2.5 py-1.5 whitespace-nowrap font-mono text-slate-600">
+                            {item.noRekap || '-'}
                           </td>
                         </tr>
                       ))}

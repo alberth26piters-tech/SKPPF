@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { OpeningKreditItem, OpeningPendingItem } from '../data/openingBalanceStorage';
+import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import { exportStyledExcel } from './excelStyled';
 import { generateId, getTodayISO, toCleanNumber } from './format';
 
@@ -18,10 +19,8 @@ export interface OpeningKreditParseResult {
 }
 
 const FAKTUR_PENDING_TEMPLATE_HEADERS = [
-  'Poso/MW',
   'Divisi',
   'Tgl Faktur',
-  'No Rekap',
   'No Faktur',
   'Nama Toko',
   'Area',
@@ -29,6 +28,8 @@ const FAKTUR_PENDING_TEMPLATE_HEADERS = [
   'Keterangan Pending',
   'Keterangan Barang',
   'Ket Jumlah Pending',
+  'Poso/MW',
+  'No Rekap',
 ];
 
 const LIST_KREDIT_TEMPLATE_HEADERS = [
@@ -155,10 +156,8 @@ export function downloadFakturPendingTemplate(): void {
   const sampleRows = [
     FAKTUR_PENDING_TEMPLATE_HEADERS,
     [
-      'Poso',
       'ABC PS',
       '25/11/2026',
-      'RKP-2611-001',
       'FJ-PND-001',
       'Toko Sinar Poso',
       'Poso Kota',
@@ -166,12 +165,12 @@ export function downloadFakturPendingTemplate(): void {
       'Toko tutup saat pengantaran',
       'Barang utuh di gudang',
       '4 karton',
+      'Poso',
+      'RKP-2611-001',
     ],
     [
-      'MW',
       'M1 MW',
       '28/11/2026',
-      'RKP-2611-014',
       'FJ-PND-002',
       'Toko Makmur Bungku',
       'Bungku Tengah',
@@ -179,17 +178,19 @@ export function downloadFakturPendingTemplate(): void {
       'Menunggu konfirmasi pemilik toko',
       'Simpan di gudang cabang',
       '6 karton',
+      'MW',
+      'RKP-2611-014',
     ],
     [
-      '',
       'Nestle',
-      '',
       '',
       'FJ-PND-003',
       'Toko Jaya Tentena',
       'Tentena',
       950000,
       'Jadwal kirim ulang minggu depan',
+      '',
+      '',
       '',
       '',
     ],
@@ -203,10 +204,8 @@ export function downloadFakturPendingTemplate(): void {
         data: sampleRows,
         headerRowIndex: 0,
         baseCols: [
-          { wch: 11 }, // Poso/MW
           { wch: 14 }, // Divisi
           { wch: 13 }, // Tgl Faktur
-          { wch: 16 }, // No Rekap
           { wch: 18 }, // No Faktur
           { wch: 26 }, // Nama Toko
           { wch: 16 }, // Area
@@ -214,6 +213,8 @@ export function downloadFakturPendingTemplate(): void {
           { wch: 30 }, // Keterangan Pending
           { wch: 26 }, // Keterangan Barang
           { wch: 20 }, // Ket Jumlah Pending
+          { wch: 11 }, // Poso/MW
+          { wch: 16 }, // No Rekap
         ],
       },
     ],
@@ -296,6 +297,15 @@ export async function parseFakturPendingFile(file: File): Promise<OpeningPending
     );
   }
 
+  // Master Penjualan lookup for legacy Excel files that do not have a Tgl Faktur column
+  const penjualanTglByFaktur = new Map<string, string>();
+  loadPenjualanFromStorage().forEach((inv) => {
+    const fk = makeOpeningFakturKey(inv.noFaktur);
+    if (fk && inv.tglFaktur?.trim()) {
+      penjualanTglByFaktur.set(fk, inv.tglFaktur.trim());
+    }
+  });
+
   const items: OpeningPendingItem[] = [];
   const seenKeys = new Set<string>();
   let skippedRows = 0;
@@ -312,6 +322,7 @@ export async function parseFakturPendingFile(file: File): Promise<OpeningPending
 
     const noFaktur = getStr('noFaktur');
     const namaToko = getStr('namaToko');
+    const areaRaw = getStr('area');
     const jumlah = parseNominalNumber(getCell('jumlah'));
 
     if (!noFaktur && !namaToko && jumlah === 0) {
@@ -326,10 +337,12 @@ export async function parseFakturPendingFile(file: File): Promise<OpeningPending
     // Skip summary/total rows if user imported an exported sheet
     const lowerFaktur = noFaktur.toLowerCase();
     const lowerToko = namaToko.toLowerCase();
+    const lowerArea = areaRaw.toLowerCase();
     if (
       lowerFaktur.startsWith('total') ||
       lowerToko.startsWith('total pending') ||
-      lowerToko.startsWith('grand total')
+      lowerToko.startsWith('grand total') ||
+      lowerArea.startsWith('total pending')
     ) {
       skippedRows += 1;
       continue;
@@ -342,11 +355,12 @@ export async function parseFakturPendingFile(file: File): Promise<OpeningPending
     }
     seenKeys.add(dupKey);
 
-    const tglFaktur = parseExcelDateToISO(getCell('tglFaktur'), true);
+    const parsedTglFaktur = parseExcelDateToISO(getCell('tglFaktur'), false);
+    const tglFaktur = parsedTglFaktur || penjualanTglByFaktur.get(dupKey) || '';
     const posoMw = getStr('posoMw');
     const divisi = getStr('divisi') || '-';
     const noRekap = getStr('noRekap');
-    const area = getStr('area') || '-';
+    const area = areaRaw || '-';
     const keteranganPending = getStr('keteranganPending');
     const keteranganBarang = getStr('keteranganBarang');
     const ketJumlahPending = getStr('ketJumlahPending');
