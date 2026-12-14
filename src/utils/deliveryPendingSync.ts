@@ -946,6 +946,9 @@ export function buildResolvedFakturPendingRows(params?: {
       }
     }
 
+    const rawPendingNominal = Math.max(0, Math.round(toCleanNumber(sp.pending)));
+    const isReturFullSettled = settledReason === 'retur_full';
+
     rows.push({
       key,
       deliveryId: sp.deliveryId,
@@ -956,7 +959,8 @@ export function buildResolvedFakturPendingRows(params?: {
       noFaktur: sp.noFaktur,
       namaToko: sp.namaToko,
       area,
-      jumlahPending: Math.max(0, Math.round(toCleanNumber(sp.pending))),
+      jumlahPending: isReturFullSettled ? 0 : rawPendingNominal,
+      originalPendingNominal: isReturFullSettled ? rawPendingNominal : undefined,
       keteranganPending: saved ? saved.keteranganPending : sp.ketPending || '',
       keteranganBarang: saved ? saved.keteranganBarang : '',
       ketJumlahPending: saved ? saved.ketJumlahPending : '',
@@ -971,6 +975,7 @@ export function buildResolvedFakturPendingRows(params?: {
   openingPendingList.forEach((rec) => {
     const normFaktur = normSyncKey(rec.noFaktur);
     if (!normFaktur || seenSetoranFakturs.has(normFaktur)) return;
+    seenSetoranFakturs.add(normFaktur);
 
     const effectiveTglSetor = (rec.tglSetor || rec.tglFaktur || '').trim();
     const key = makeFakturPendingKey(rec.noFaktur, effectiveTglSetor);
@@ -1015,6 +1020,9 @@ export function buildResolvedFakturPendingRows(params?: {
       }
     }
 
+    const rawOpeningPending = Math.max(0, Math.round(toCleanNumber(rec.jumlah)));
+    const isOpeningReturFull = settledReason === 'retur_full';
+
     rows.push({
       key,
       deliveryId: `awal_${rec.id}`,
@@ -1025,7 +1033,8 @@ export function buildResolvedFakturPendingRows(params?: {
       noFaktur: rec.noFaktur,
       namaToko: rec.namaToko,
       area: rec.area || areaByFaktur.get(normFaktur) || '-',
-      jumlahPending: Math.max(0, Math.round(toCleanNumber(rec.jumlah))),
+      jumlahPending: isOpeningReturFull ? 0 : rawOpeningPending,
+      originalPendingNominal: isOpeningReturFull ? rawOpeningPending : undefined,
       keteranganPending: saved ? saved.keteranganPending : rec.keteranganPending,
       keteranganBarang: saved ? saved.keteranganBarang : rec.keteranganBarang,
       ketJumlahPending: saved ? saved.ketJumlahPending : rec.ketJumlahPending,
@@ -1035,6 +1044,76 @@ export function buildResolvedFakturPendingRows(params?: {
       settledReason,
     });
   });
+
+  // Step 3: Emit resolved 'Selesai / Lunas (Retur Full)' rows for Setoran Pending invoices
+  // whose sp.pending was zeroed out automatically upon saving Retur Full.
+  try {
+    const rawRetur = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    if (rawRetur) {
+      const parsedRetur = JSON.parse(rawRetur);
+      if (Array.isArray(parsedRetur)) {
+        parsedRetur.forEach((entry: unknown) => {
+          if (!entry || typeof entry !== 'object') return;
+          const r = entry as Record<string, unknown>;
+          const noFaktur = String(r.noFaktur ?? '').trim();
+          const normFaktur = normSyncKey(noFaktur);
+          if (!normFaktur || seenSetoranFakturs.has(normFaktur)) return;
+
+          const sumberAsal = String(r.sumberAsal ?? '').trim();
+          const settledSetoranDeliveryId = String(r.settledSetoranDeliveryId ?? '').trim();
+          const previousPendingAmount = Math.max(0, Math.round(toCleanNumber(r.previousPendingAmount)));
+          if (
+            sumberAsal !== 'faktur_pending' &&
+            !settledSetoranDeliveryId &&
+            previousPendingAmount <= 0
+          ) {
+            return;
+          }
+
+          seenSetoranFakturs.add(normFaktur);
+          const matchedSp = settledSetoranDeliveryId
+            ? setoranByDeliveryId.get(settledSetoranDeliveryId)
+            : undefined;
+          const tglSetor = (matchedSp?.tglSetor || String(r.tglRetur ?? '')).trim();
+          const key =
+            String(r.settledPendingKey ?? '').trim() ||
+            makeFakturPendingKey(noFaktur, tglSetor);
+          const saved = pendingStatusMap[key];
+          const origNominal =
+            previousPendingAmount ||
+            Math.max(0, Math.round(toCleanNumber(r.sisaSebelumRetur ?? r.jumlah)));
+          const tglRetur = String(r.tglRetur ?? '').trim();
+
+          rows.push({
+            key,
+            deliveryId: settledSetoranDeliveryId || `rf_${String(r.id ?? normFaktur)}`,
+            tglSetor,
+            tglFaktur: tglFakturByFaktur.get(normFaktur) || '',
+            pic: matchedSp?.pic || 'Retur Full',
+            divisi: matchedSp?.divisi || String(r.divisi ?? '').trim() || '-',
+            noFaktur,
+            namaToko: matchedSp?.namaToko || String(r.namaToko ?? '').trim() || '-',
+            area: areaByFaktur.get(normFaktur) || String(r.area ?? '').trim() || '-',
+            jumlahPending: 0,
+            originalPendingNominal: origNominal,
+            returFullDate: tglRetur || undefined,
+            keteranganPending:
+              saved?.keteranganPending ||
+              String(r.keterangan ?? '').trim() ||
+              String(r.previousKetPending ?? '').trim() ||
+              'Retur Full',
+            keteranganBarang: saved?.keteranganBarang || '',
+            ketJumlahPending: saved?.ketJumlahPending || '',
+            status: 'Selesai',
+            sumber: 'setoran',
+            settledReason: 'retur_full',
+          });
+        });
+      }
+    }
+  } catch {
+    // Ignore storage parse error
+  }
 
   // Sort newest tglSetor first, then Divisi, then No Faktur
   rows.sort((a, b) => {

@@ -1,7 +1,6 @@
-import * as XLSX from 'xlsx';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { formatDateDDMMYYYY, toCleanNumber } from './format';
 
 export interface ListKreditExportMeta {
@@ -52,19 +51,22 @@ export function exportListKreditToExcel(
     ['', '', '', `Total Kredit (${rows.length} Faktur)`, toCleanNumber(totalKredit), ''],
   ];
 
-  const worksheet = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(worksheet, [
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 20 },
-    { wch: 28 },
-    { wch: 18 },
-    { wch: 28 },
-  ]);
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'List Kredit');
-
   const todayStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  XLSX.writeFile(workbook, `Laporan_List_Kredit_${todayStamp}.xlsx`);
+  exportStyledExcel({
+    fileName: `Laporan_List_Kredit_${todayStamp}.xlsx`,
+    sheets: [
+      {
+        name: 'List Kredit',
+        data: sheetData,
+        baseCols: [
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 20 },
+          { wch: 28 },
+          { wch: 18 },
+          { wch: 28 },
+        ],
+      },
+    ],
+  });
 }

@@ -36,6 +36,8 @@ export interface SetoranPenagihanItem {
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai baris ini */
   tutupBukuAt?: string;
+  /** ID dokumen Retur Full apabila pelunasan otomatis dibuat oleh fitur Retur Full */
+  returFullId?: string;
 }
 
 export interface CreditInvoiceCandidate {

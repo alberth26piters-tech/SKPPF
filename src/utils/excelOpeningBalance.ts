@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 import { OpeningKreditItem, OpeningPendingItem } from '../data/openingBalanceStorage';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface OpeningPendingParseResult {
@@ -195,24 +195,29 @@ export function downloadFakturPendingTemplate(): void {
     ],
   ];
 
-  const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  applyExcelNumberFormatAndCols(worksheet, [
-    { wch: 11 }, // Poso/MW
-    { wch: 14 }, // Divisi
-    { wch: 13 }, // Tgl Faktur
-    { wch: 16 }, // No Rekap
-    { wch: 18 }, // No Faktur
-    { wch: 26 }, // Nama Toko
-    { wch: 16 }, // Area
-    { wch: 15 }, // Jumlah
-    { wch: 30 }, // Keterangan Pending
-    { wch: 26 }, // Keterangan Barang
-    { wch: 20 }, // Ket Jumlah Pending
-  ]);
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Faktur Pending');
-  XLSX.writeFile(workbook, 'Template_Import_Faktur_Pending_SKPPF.xlsx');
+  exportStyledExcel({
+    fileName: 'Template_Import_Faktur_Pending_SKPPF.xlsx',
+    sheets: [
+      {
+        name: 'Template Faktur Pending',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 11 }, // Poso/MW
+          { wch: 14 }, // Divisi
+          { wch: 13 }, // Tgl Faktur
+          { wch: 16 }, // No Rekap
+          { wch: 18 }, // No Faktur
+          { wch: 26 }, // Nama Toko
+          { wch: 16 }, // Area
+          { wch: 15 }, // Jumlah
+          { wch: 30 }, // Keterangan Pending
+          { wch: 26 }, // Keterangan Barang
+          { wch: 20 }, // Ket Jumlah Pending
+        ],
+      },
+    ],
+  });
 }
 
 export async function parseFakturPendingFile(file: File): Promise<OpeningPendingParseResult> {
@@ -422,23 +427,28 @@ export function downloadListKreditTemplate(): void {
     ],
   ];
 
-  const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  applyExcelNumberFormatAndCols(worksheet, [
-    { wch: 13 }, // Tgl Kredit
-    { wch: 18 }, // PIC
-    { wch: 11 }, // Poso/MW
-    { wch: 14 }, // Divisi
-    { wch: 16 }, // No Rekap
-    { wch: 18 }, // No Faktur
-    { wch: 26 }, // Nama Toko
-    { wch: 16 }, // Area
-    { wch: 15 }, // Jumlah
-    { wch: 30 }, // Keterangan
-  ]);
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Template List Kredit');
-  XLSX.writeFile(workbook, 'Template_Import_List_Kredit_SKPPF.xlsx');
+  exportStyledExcel({
+    fileName: 'Template_Import_List_Kredit_SKPPF.xlsx',
+    sheets: [
+      {
+        name: 'Template List Kredit',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 13 }, // Tgl Kredit
+          { wch: 18 }, // PIC
+          { wch: 11 }, // Poso/MW
+          { wch: 14 }, // Divisi
+          { wch: 16 }, // No Rekap
+          { wch: 18 }, // No Faktur
+          { wch: 26 }, // Nama Toko
+          { wch: 16 }, // Area
+          { wch: 15 }, // Jumlah
+          { wch: 30 }, // Keterangan
+        ],
+      },
+    ],
+  });
 }
 
 export async function parseListKreditFile(file: File): Promise<OpeningKreditParseResult> {

@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface KanvasFakturParseResult {
@@ -37,20 +37,25 @@ export function downloadKanvasFakturTemplate(kanvasCode?: string, defaultPosoMw 
     ['06/12/2026', 'FJ-KVS-003', 'Kios Sumber Rezeki', 'Lage', 3120000, defaultPosoMw],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sampleRows);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 18 },
-    { wch: 28 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 12 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Faktur Kanvas');
   const fileSuffix = safeCode.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  XLSX.writeFile(wb, `Template_Faktur_Kanvas_${fileSuffix}.xlsx`);
+  exportStyledExcel({
+    fileName: `Template_Faktur_Kanvas_${fileSuffix}.xlsx`,
+    sheets: [
+      {
+        name: 'Faktur Kanvas',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 14 },
+          { wch: 18 },
+          { wch: 28 },
+          { wch: 18 },
+          { wch: 16 },
+          { wch: 12 },
+        ],
+      },
+    ],
+  });
 }
 
 function normalizeHeader(raw: string): string {

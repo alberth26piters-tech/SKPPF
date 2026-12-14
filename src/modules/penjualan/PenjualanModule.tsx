@@ -206,13 +206,16 @@ export function PenjualanModule() {
     const filtered = activeSource.filter((row) => {
       if (query) {
         const alloc = allocationMap.get(row.id);
-        const statusText = isPenjualanConfirmedSelesai(row)
-          ? 'lunas selesai terkonfirmasi'
-          : alloc && alloc.entries.length > 0 && alloc.sisaNominal === 0
-            ? `dalam tanda terima sisa alokasi 0 ${alloc.excessNominal > 0 ? 'melebihi nilai faktur' : ''}`
-            : alloc && alloc.entries.length > 0
-              ? 'tanda terima parsial'
-              : 'belum tanda terima';
+        const isReturFullRow = (row.status || '').trim().toLowerCase() === 'retur full';
+        const statusText = isReturFullRow
+          ? 'retur full'
+          : isPenjualanConfirmedSelesai(row)
+            ? 'lunas selesai terkonfirmasi'
+            : alloc && alloc.entries.length > 0 && alloc.sisaNominal === 0
+              ? `dalam tanda terima sisa alokasi 0 ${alloc.excessNominal > 0 ? 'melebihi nilai faktur' : ''}`
+              : alloc && alloc.entries.length > 0
+                ? 'tanda terima parsial'
+                : 'belum tanda terima';
 
         const matchesText =
           row.divisi.toLowerCase().includes(query) ||
@@ -1160,11 +1163,17 @@ export function PenjualanModule() {
                       const isZeroAllocation = hasTT && alloc!.sisaNominal === 0;
                       const excessNominal = alloc?.excessNominal ?? 0;
                       const confirmed = isPenjualanConfirmedSelesai(row);
+                      const isReturFullRow = (row.status || '').trim().toLowerCase() === 'retur full';
 
                       return (
                         <td className="px-3 py-2 border-l border-slate-200">
                           <div className="flex flex-col items-start gap-1">
-                            {confirmed ? (
+                            {isReturFullRow ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-rose-100 border border-rose-300 px-2 py-0.5 text-[11px] font-semibold text-rose-900 whitespace-nowrap">
+                                <RotateCcw className="w-3.5 h-3.5 shrink-0 text-rose-700" />
+                                Retur Full
+                              </span>
+                            ) : confirmed ? (
                               <>
                                 <span className="inline-flex items-center gap-1 rounded bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[11px] font-semibold text-emerald-900 whitespace-nowrap">
                                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />

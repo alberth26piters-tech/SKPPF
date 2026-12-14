@@ -702,7 +702,14 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
 
                       {/* 5. Jumlah (nominal Pending) */}
                       <td className="px-3 py-2 border-r border-slate-300 text-right whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
-                        {formatNominal(row.jumlahPending)}
+                        <div>{formatNominal(row.jumlahPending)}</div>
+                        {row.settledReason === 'retur_full' &&
+                          row.originalPendingNominal &&
+                          row.originalPendingNominal > 0 && (
+                            <div className="text-[10px] font-normal text-slate-400">
+                              Awal: {formatNominal(row.originalPendingNominal)}
+                            </div>
+                          )}
                       </td>
 
                       {/* 6. Keterangan Pending (header kuning) */}
@@ -853,9 +860,17 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                                   Dalam Pengantaran
                                 </span>
                               ) : isSettled ? (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border whitespace-nowrap ${
+                                    row.settledReason === 'retur_full'
+                                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  }`}
+                                >
                                   <CheckCircle2 className="w-3 h-3 shrink-0 no-print" />
-                                  Selesai
+                                  {row.settledReason === 'retur_full'
+                                    ? 'Selesai / Lunas (Retur Full)'
+                                    : 'Selesai'}
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap">
@@ -883,7 +898,12 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
                               {isSettled && (
                                 <div className="mt-0.5 text-[11px] leading-tight text-slate-500 tabular-nums">
                                   {row.settledReason === 'retur_full' ? (
-                                    <span>Retur Full</span>
+                                    <span>
+                                      Ditutup via Retur Full
+                                      {row.returFullDate
+                                        ? ` (${formatDateDDMMYYYY(row.returFullDate)})`
+                                        : ''}
+                                    </span>
                                   ) : row.reloadInfo ? (
                                     <span
                                       className="block truncate max-w-[165px]"

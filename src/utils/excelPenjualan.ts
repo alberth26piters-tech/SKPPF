@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface ParseResult {
@@ -31,21 +31,26 @@ export function downloadPenjualanTemplate(): void {
     ['MW', 'NESTLE MW', '03/12/2026', 'RKP-2612-012', 'FJ-NST-2612012', 'Minimarket Bahodopi Mart', 'Bahodopi', 4150000],
   ];
 
-  const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  applyExcelNumberFormatAndCols(worksheet, [
-    { wch: 12 },
-    { wch: 15 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 18 },
-    { wch: 16 },
-  ]);
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Penjualan');
-  XLSX.writeFile(workbook, 'Template_Import_Penjualan_SKPPF.xlsx');
+  exportStyledExcel({
+    fileName: 'Template_Import_Penjualan_SKPPF.xlsx',
+    sheets: [
+      {
+        name: 'Template Penjualan',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 12 },
+          { wch: 15 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 18 },
+          { wch: 16 },
+        ],
+      },
+    ],
+  });
 }
 
 function normalizeHeader(raw: string): string {

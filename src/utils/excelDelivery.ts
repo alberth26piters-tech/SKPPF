@@ -4,7 +4,7 @@ import { loadTandaTerimaFromStorage } from '../data/tandaTerimaStorage';
 import { DeliveryItem } from '../types/delivery';
 import { PenjualanItem } from '../types/penjualan';
 import { TandaTerimaItem } from '../types/tandaTerima';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface DeliveryParseResult {
@@ -85,24 +85,29 @@ export function downloadDeliveryTemplate(): void {
     ],
   ];
 
-  const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  applyExcelNumberFormatAndCols(worksheet, [
-    { wch: 13 }, // Tgl Muat
-    { wch: 18 }, // PIC
-    { wch: 18 }, // D Team
-    { wch: 10 }, // Rit
-    { wch: 14 }, // Divisi
-    { wch: 18 }, // No Tanda Terima
-    { wch: 14 }, // No Rekap
-    { wch: 18 }, // No Faktur
-    { wch: 26 }, // Nama Toko
-    { wch: 16 }, // Area
-    { wch: 16 }, // Jumlah
-  ]);
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Delivery');
-  XLSX.writeFile(workbook, 'Template_Import_Delivery_SKPPF.xlsx');
+  exportStyledExcel({
+    fileName: 'Template_Import_Delivery_SKPPF.xlsx',
+    sheets: [
+      {
+        name: 'Template Delivery',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 13 }, // Tgl Muat
+          { wch: 18 }, // PIC
+          { wch: 18 }, // D Team
+          { wch: 10 }, // Rit
+          { wch: 14 }, // Divisi
+          { wch: 18 }, // No Tanda Terima
+          { wch: 14 }, // No Rekap
+          { wch: 18 }, // No Faktur
+          { wch: 26 }, // Nama Toko
+          { wch: 16 }, // Area
+          { wch: 16 }, // Jumlah
+        ],
+      },
+    ],
+  });
 }
 
 function normalizeHeader(raw: string): string {

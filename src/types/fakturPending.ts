@@ -40,6 +40,10 @@ export interface FakturPendingRow {
   sumber: 'setoran' | 'saldo_awal';
   reloadInfo?: FakturPendingReloadInfo;
   settledReason?: 'delivery_settled' | 'retur_full' | 'manual';
+  /** Nominal pending awal sebelum ditutup menjadi Rp 0 oleh Retur Full */
+  originalPendingNominal?: number;
+  /** Tanggal Retur Full apabila ditutup via Retur Full */
+  returFullDate?: string;
 }
 
 export const FAKTUR_PENDING_STATUS_STORAGE_KEY = 'skppf_faktur_pending_status';

@@ -7,7 +7,7 @@ import {
   findUnregisteredDivisi,
 } from '../../data/masterDataStorage';
 import { ImportMode } from '../../types/importHistory';
-import { applyExcelNumberFormatAndCols } from '../../utils/excelExports';
+import { exportStyledExcel } from '../../utils/excelStyled';
 import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO, toCleanNumber } from '../../utils/format';
 import type { ReturFullRecord } from './ReturFullModule';
 
@@ -23,32 +23,39 @@ const RETUR_FULL_HEADERS = [
 ];
 
 export function downloadReturFullTemplate(): void {
-  const sampleRows = [
-    {
-      'Tgl Retur': getTodayISO(),
-      Divisi: 'Unicharm',
-      'No Rekap': 'RKP-2612-001',
-      'No Faktur': 'FJ-UNC-2612099',
-      'Nama Toko': 'Toko Contoh Poso',
-      Area: 'Poso Kota',
-      Jumlah: 1850000,
-      Keterangan: 'Toko tutup / retur penuh',
-    },
+  const sampleRows: (string | number)[][] = [
+    RETUR_FULL_HEADERS,
+    [
+      getTodayISO(),
+      'Unicharm',
+      'RKP-2612-001',
+      'FJ-UNC-2612099',
+      'Toko Contoh Poso',
+      'Poso Kota',
+      1850000,
+      'Toko tutup / retur penuh',
+    ],
   ];
-  const ws = XLSX.utils.json_to_sheet(sampleRows, { header: RETUR_FULL_HEADERS });
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 20 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 15 },
-    { wch: 28 },
-  ]);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Template Retur Full');
-  XLSX.writeFile(wb, 'Template_Import_Retur_Full.xlsx');
+  exportStyledExcel({
+    fileName: 'Template_Import_Retur_Full.xlsx',
+    sheets: [
+      {
+        name: 'Template Retur Full',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 20 },
+          { wch: 26 },
+          { wch: 16 },
+          { wch: 15 },
+          { wch: 28 },
+        ],
+      },
+    ],
+  });
 }
 
 function normalizeHeader(raw: string): string {

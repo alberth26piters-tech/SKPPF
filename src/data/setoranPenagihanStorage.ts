@@ -12,7 +12,33 @@ import { loadPenjualanFromStorage } from './penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from './setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from './tandaTerimaStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
+import { RETUR_FULL_STORAGE_KEY } from '../utils/laporanLK';
 import { buildGroupedPenagihanCreditCandidates } from '../utils/tandaTerimaRekapSetoran';
+
+function loadReturFullFakturSet(): Set<string> {
+  const set = new Set<string>();
+  try {
+    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    if (!raw) return set;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return set;
+    parsed.forEach((entry: unknown) => {
+      if (typeof entry === 'string') {
+        const k = entry.trim().toLowerCase();
+        if (k) set.add(k);
+        return;
+      }
+      if (!entry || typeof entry !== 'object') return;
+      const fk = String((entry as Record<string, unknown>).noFaktur ?? '')
+        .trim()
+        .toLowerCase();
+      if (fk && fk !== '-') set.add(fk);
+    });
+  } catch {
+    // Ignore read error
+  }
+  return set;
+}
 
 export function loadSetoranPenagihanFromStorage(): SetoranPenagihanItem[] {
   try {
@@ -116,6 +142,7 @@ export function getCreditInvoiceCandidates(
     }
   });
 
+  const returFullFakturSet = loadReturFullFakturSet();
   const seenFakturs = new Set<string>();
   const candidates: CreditInvoiceCandidate[] = [];
 
@@ -138,9 +165,11 @@ export function getCreditInvoiceCandidates(
         (linkedTT?.noTandaTerima || '').trim() ||
         undefined;
 
-      const totalDilunasi =
+      const rawPaid =
         paidByDeliveryId.get(sp.deliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
-      const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
+      const isClosedByReturFull = Boolean(normFaktur && returFullFakturSet.has(normFaktur));
+      const totalDilunasi = isClosedByReturFull ? Math.max(nominalKredit, rawPaid) : rawPaid;
+      const sisaKredit = isClosedByReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
 
       candidates.push({
         deliveryId: sp.deliveryId,
@@ -171,9 +200,11 @@ export function getCreditInvoiceCandidates(
     const resolvedNoTT = (linkedTT?.noTandaTerima || '').trim() || undefined;
 
     const syntheticDeliveryId = `lka_${rec.id}`;
-    const totalDilunasi =
+    const rawPaid =
       paidByDeliveryId.get(syntheticDeliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
-    const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
+    const isClosedByReturFull = returFullFakturSet.has(normFaktur);
+    const totalDilunasi = isClosedByReturFull ? Math.max(nominalKredit, rawPaid) : rawPaid;
+    const sisaKredit = isClosedByReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
 
     candidates.push({
       deliveryId: syntheticDeliveryId,

@@ -1,4 +1,4 @@
-import * as XLSX from 'xlsx';
+import type * as XLSX from 'xlsx-js-style';
 import { AuditGapItem, OverdueDeliveryItem } from '../types/audit';
 import { DeliveryItem } from '../types/delivery';
 import { PenerimaanLainnyaItem, PengeluaranItem } from '../types/kasTransaksi';
@@ -15,7 +15,8 @@ import {
   SetoranPenagihanItem,
 } from '../types/setoranPenagihan';
 import { TandaTerimaItem } from '../types/tandaTerima';
-import { formatDateDDMMYYYY, formatNominal, getTodayISO, toCleanNumber } from './format';
+import { applyExcelTableStyling, exportStyledExcel } from './excelStyled';
+import { formatDateDDMMYYYY, getTodayISO, toCleanNumber } from './format';
 import { LaporanLKRow } from './laporanLK';
 import { LaporanSetoranKasResult } from './laporanSetoranKas';
 import { SetoranMuatanSummary } from './setoranMuatan';
@@ -33,84 +34,15 @@ export interface ReturFullExportRow {
 }
 
 /**
- * Standard SheetJS worksheet post-processor:
- * 1. Ensures every numeric cell is stored as pure numeric type (`t: 'n'`, `typeof v === 'number'`)
- *    normalized via `toCleanNumber(val)`.
- * 2. Applies standard XML/Excel number format `z: '#,##0'` (or `'#,##0.00'` for decimal values)
- *    so Excel automatically renders thousand/decimal separators matching the user's regional
- *    Excel settings (Indonesian dot `1.250.000` or US comma `1,250,000`) and supports `SUM()`.
- * 3. Automatically expands column widths (`!cols`) based on formatted number length so large
- *    nominal totals never collapse into `###`.
+ * Standard SKPPF worksheet post-processor (delegates to `applyExcelTableStyling` in `excelStyled.ts`):
+ * Applies light-blue bold centered header (`#D9E1F2`), full thin grid borders (`#94A3B8`),
+ * pure numeric formatting (`#,##0`), and auto-fit column widths (+ 4 chars padding).
  */
 export function applyExcelNumberFormatAndCols(
   ws: XLSX.WorkSheet,
   baseCols?: XLSX.ColInfo[]
 ): XLSX.WorkSheet {
-  const ref = ws['!ref'];
-  if (!ref) {
-    if (baseCols) ws['!cols'] = baseCols;
-    return ws;
-  }
-
-  const range = XLSX.utils.decode_range(ref);
-  const colCount = range.e.c + 1;
-  const colWidths: number[] = Array.from({ length: colCount }, (_, idx) => {
-    const base = baseCols?.[idx]?.wch;
-    return typeof base === 'number' && base > 0 ? base : 12;
-  });
-
-  // Detect table header row (first row with >= 2 populated cells) so banner title rows in col A
-  // don't artificially stretch column A.
-  let tableHeaderRow = 0;
-  for (let r = range.s.r; r <= range.e.r; r += 1) {
-    let populatedCols = 0;
-    for (let c = range.s.c; c <= range.e.c; c += 1) {
-      const cell = ws[XLSX.utils.encode_cell({ r, c })];
-      if (cell && cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== '') {
-        populatedCols += 1;
-      }
-    }
-    if (populatedCols >= 2) {
-      tableHeaderRow = r;
-      break;
-    }
-  }
-
-  for (let r = range.s.r; r <= range.e.r; r += 1) {
-    for (let c = range.s.c; c <= range.e.c; c += 1) {
-      const addr = XLSX.utils.encode_cell({ r, c });
-      const cell = ws[addr];
-      if (!cell || cell.v === undefined || cell.v === null) continue;
-
-      if (cell.t === 'n' || typeof cell.v === 'number') {
-        const cleanVal = toCleanNumber(cell.v);
-        const hasFraction = Math.abs(cleanVal % 1) > 1e-6;
-        cell.t = 'n';
-        cell.v = cleanVal;
-        cell.z = hasFraction ? '#,##0.00' : '#,##0';
-        delete cell.w;
-
-        const formattedText = hasFraction
-          ? `${formatNominal(Math.trunc(cleanVal))},00`
-          : formatNominal(cleanVal);
-        // Add generous padding so bold total cells never render as ### in Excel
-        const requiredWidth = Math.max(14, formattedText.length + 5);
-        if (requiredWidth > colWidths[c]) {
-          colWidths[c] = requiredWidth;
-        }
-      } else if (r >= tableHeaderRow) {
-        const textLen = String(cell.v).trim().length;
-        if (r === tableHeaderRow) {
-          colWidths[c] = Math.max(colWidths[c], textLen + 4);
-        } else if (c > 0 && textLen + 3 > colWidths[c]) {
-          colWidths[c] = Math.min(48, textLen + 3);
-        }
-      }
-    }
-  }
-
-  ws['!cols'] = colWidths.map((wch) => ({ wch: Math.max(8, Math.min(wch, 60)) }));
-  return ws;
+  return applyExcelTableStyling(ws, { baseCols });
 }
 
 function getCompanyName(): string {
@@ -161,21 +93,25 @@ export function exportPenjualanToExcel(
     ['', '', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah)],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 12 },
-    { wch: 15 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 28 },
-    { wch: 18 },
-    { wch: 18 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Penjualan');
-  XLSX.writeFile(wb, `Export_Penjualan_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Penjualan_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Penjualan',
+        data: sheetData,
+        baseCols: [
+          { wch: 12 },
+          { wch: 15 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 28 },
+          { wch: 18 },
+          { wch: 18 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportReturFullToExcel(
@@ -215,21 +151,25 @@ export function exportReturFullToExcel(
     ['', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah), ''],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 28 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Retur Full');
-  XLSX.writeFile(wb, `Export_Retur_Full_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Retur_Full_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Retur Full',
+        data: sheetData,
+        baseCols: [
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 28 },
+        ],
+      },
+    ],
+  });
 }
 
 export interface TandaTerimaExcelRow extends TandaTerimaItem {
@@ -327,24 +267,28 @@ export function exportTandaTerimaToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 24 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 28 },
-    { wch: 18 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 28 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Tanda Terima');
-  XLSX.writeFile(wb, `Export_Tanda_Terima_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Tanda_Terima_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Tanda Terima',
+        data: sheetData,
+        baseCols: [
+          { wch: 14 },
+          { wch: 24 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 28 },
+          { wch: 18 },
+          { wch: 18 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 28 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportDeliveryToExcel(
@@ -392,24 +336,28 @@ export function exportDeliveryToExcel(
     ['', '', '', '', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah), ''],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 13 },
-    { wch: 10 },
-    { wch: 13 },
-    { wch: 18 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 24 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Delivery');
-  XLSX.writeFile(wb, `Export_Delivery_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Delivery_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Delivery',
+        data: sheetData,
+        baseCols: [
+          { wch: 13 },
+          { wch: 10 },
+          { wch: 13 },
+          { wch: 18 },
+          { wch: 18 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 24 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportSetoranPengantaranToExcel(
@@ -512,28 +460,32 @@ export function exportSetoranPengantaranToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 26 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 16 },
-    { wch: 12 },
-    { wch: 24 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Setoran Pengantaran');
-  XLSX.writeFile(wb, `Export_Setoran_Pengantaran_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Setoran_Pengantaran_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Setoran Pengantaran',
+        data: sheetData,
+        baseCols: [
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 26 },
+          { wch: 26 },
+          { wch: 16 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 16 },
+          { wch: 12 },
+          { wch: 24 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportSetoranPenagihanToExcel(
@@ -623,27 +575,31 @@ export function exportSetoranPenagihanToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 26 },
-    { wch: 17 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 24 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Setoran Penagihan');
-  XLSX.writeFile(wb, `Export_Setoran_Penagihan_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Setoran_Penagihan_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Setoran Penagihan',
+        data: sheetData,
+        baseCols: [
+          { wch: 14 },
+          { wch: 14 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 26 },
+          { wch: 17 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 16 },
+          { wch: 14 },
+          { wch: 24 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportLaporanSetoranPengantaranToExcel(
@@ -748,28 +704,32 @@ export function exportLaporanSetoranPengantaranToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 26 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 16 },
-    { wch: 12 },
-    { wch: 26 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Lap Setoran Pengantaran');
-  XLSX.writeFile(wb, `Laporan_Setoran_Pengantaran_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Laporan_Setoran_Pengantaran_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Lap Setoran Pengantaran',
+        data: sheetData,
+        baseCols: [
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 26 },
+          { wch: 26 },
+          { wch: 16 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 16 },
+          { wch: 12 },
+          { wch: 26 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportLaporanSetoranPenagihanToExcel(
@@ -864,26 +824,30 @@ export function exportLaporanSetoranPenagihanToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 13 },
-    { wch: 18 },
-    { wch: 14 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 17 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 16 },
-    { wch: 12 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Lap Setoran Penagihan');
-  XLSX.writeFile(wb, `Laporan_Setoran_Penagihan_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Laporan_Setoran_Penagihan_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Lap Setoran Penagihan',
+        data: sheetData,
+        baseCols: [
+          { wch: 13 },
+          { wch: 18 },
+          { wch: 14 },
+          { wch: 26 },
+          { wch: 26 },
+          { wch: 17 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 16 },
+          { wch: 12 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportLaporanLKToExcel(
@@ -947,24 +911,28 @@ export function exportLaporanLKToExcel(
     ['', '', '', '', '', '', '', '', `Total (${rows.length} Faktur)`, toCleanNumber(totalJumlah), ''],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 12 },
-    { wch: 14 },
-    { wch: 13 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 28 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Laporan LK');
-  XLSX.writeFile(wb, `Export_Laporan_LK_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Laporan_LK_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Laporan LK',
+        data: sheetData,
+        baseCols: [
+          { wch: 12 },
+          { wch: 14 },
+          { wch: 13 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 28 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportLaporanSetoranKasToExcel(
@@ -973,8 +941,6 @@ export function exportLaporanSetoranKasToExcel(
 ): void {
   const kasLabel = meta.kas || 'Semua Kas';
   const tglLabel = meta.tglSetor ? formatDateDDMMYYYY(meta.tglSetor) : 'Semua Tanggal';
-
-  const wb = XLSX.utils.book_new();
 
   // Sheet 1: Ringkasan Rekapitulasi Setoran Kas
   const summarySheetData: (string | number)[][] = [
@@ -1013,7 +979,6 @@ export function exportLaporanSetoranKasToExcel(
       'Total Cek gabungan Setoran Pengantaran + Setoran Penagihan',
       toCleanNumber(result.cek),
     ],
-    [],
     [
       'Total',
       '(=)',
@@ -1021,15 +986,6 @@ export function exportLaporanSetoranKasToExcel(
       toCleanNumber(result.totalNetto),
     ],
   ];
-
-  const wsSummary = XLSX.utils.aoa_to_sheet(summarySheetData);
-  applyExcelNumberFormatAndCols(wsSummary, [
-    { wch: 18 },
-    { wch: 10 },
-    { wch: 56 },
-    { wch: 20 },
-  ]);
-  XLSX.utils.book_append_sheet(wb, wsSummary, 'Rekap Setoran Kas');
 
   // Sheet 2: Rincian Setoran Pengantaran
   const sortedPengantaranRows = sortByNoRekapAndNoFaktur(result.pengantaranRows);
@@ -1086,22 +1042,6 @@ export function exportLaporanSetoranKasToExcel(
       toCleanNumber(result.pengantaranTunai) + toCleanNumber(result.pengantaranTransfer),
     ],
   ];
-  const wsPengantaran = XLSX.utils.aoa_to_sheet(pengantaranSheetData);
-  applyExcelNumberFormatAndCols(wsPengantaran, [
-    { wch: 6 },
-    { wch: 13 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 15 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 10 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 18 },
-  ]);
-  XLSX.utils.book_append_sheet(wb, wsPengantaran, 'Rincian Pengantaran');
 
   // Sheet 3: Rincian Setoran Penagihan
   const sortedPenagihanRows = sortByNoRekapAndNoFaktur(result.penagihanRows);
@@ -1155,21 +1095,6 @@ export function exportLaporanSetoranKasToExcel(
       toCleanNumber(result.penagihanTunai) + toCleanNumber(result.penagihanTransfer),
     ],
   ];
-  const wsPenagihan = XLSX.utils.aoa_to_sheet(penagihanSheetData);
-  applyExcelNumberFormatAndCols(wsPenagihan, [
-    { wch: 6 },
-    { wch: 13 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 10 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 18 },
-  ]);
-  XLSX.utils.book_append_sheet(wb, wsPenagihan, 'Rincian Penagihan');
 
   // Sheet 4: Penerimaan Lainnya
   const penerimaanSheetData: (string | number)[][] = [
@@ -1197,17 +1122,6 @@ export function exportLaporanSetoranKasToExcel(
       '',
     ],
   ];
-  const wsPenerimaan = XLSX.utils.aoa_to_sheet(penerimaanSheetData);
-  applyExcelNumberFormatAndCols(wsPenerimaan, [
-    { wch: 6 },
-    { wch: 13 },
-    { wch: 36 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 12 },
-  ]);
-  XLSX.utils.book_append_sheet(wb, wsPenerimaan, 'Penerimaan Lainnya');
 
   // Sheet 5: Pengeluaran
   const pengeluaranSheetData: (string | number)[][] = [
@@ -1231,19 +1145,73 @@ export function exportLaporanSetoranKasToExcel(
       '',
     ],
   ];
-  const wsPengeluaran = XLSX.utils.aoa_to_sheet(pengeluaranSheetData);
-  applyExcelNumberFormatAndCols(wsPengeluaran, [
-    { wch: 6 },
-    { wch: 13 },
-    { wch: 40 },
-    { wch: 18 },
-    { wch: 12 },
-  ]);
-  XLSX.utils.book_append_sheet(wb, wsPengeluaran, 'Pengeluaran');
 
   const safeKas = (meta.kas || 'Semua_Kas').replace(/[^a-zA-Z0-9_-]+/g, '_');
   const safeDate = meta.tglSetor || getTodayISO();
-  XLSX.writeFile(wb, `Laporan_Setoran_Kas_${safeKas}_${safeDate}.xlsx`);
+
+  exportStyledExcel({
+    fileName: `Laporan_Setoran_Kas_${safeKas}_${safeDate}.xlsx`,
+    sheets: [
+      {
+        name: 'Rekap Setoran Kas',
+        data: summarySheetData,
+        baseCols: [{ wch: 18 }, { wch: 10 }, { wch: 56 }, { wch: 20 }],
+      },
+      {
+        name: 'Rincian Pengantaran',
+        data: pengantaranSheetData,
+        baseCols: [
+          { wch: 6 },
+          { wch: 13 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 15 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 10 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 18 },
+        ],
+      },
+      {
+        name: 'Rincian Penagihan',
+        data: penagihanSheetData,
+        baseCols: [
+          { wch: 6 },
+          { wch: 13 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 18 },
+          { wch: 26 },
+          { wch: 10 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 18 },
+        ],
+      },
+      {
+        name: 'Penerimaan Lainnya',
+        data: penerimaanSheetData,
+        baseCols: [
+          { wch: 6 },
+          { wch: 13 },
+          { wch: 36 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 12 },
+        ],
+      },
+      {
+        name: 'Pengeluaran',
+        data: pengeluaranSheetData,
+        baseCols: [{ wch: 6 }, { wch: 13 }, { wch: 40 }, { wch: 18 }, { wch: 12 }],
+      },
+    ],
+  });
 }
 
 export function exportPenerimaanLainnyaToExcel(
@@ -1289,19 +1257,23 @@ export function exportPenerimaanLainnyaToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 38 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 16 },
-    { wch: 12 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Penerimaan Lainnya');
-  XLSX.writeFile(wb, `Export_Penerimaan_Lainnya_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Penerimaan_Lainnya_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Penerimaan Lainnya',
+        data: sheetData,
+        baseCols: [
+          { wch: 14 },
+          { wch: 38 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 16 },
+          { wch: 12 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportPengeluaranToExcel(
@@ -1330,17 +1302,16 @@ export function exportPengeluaranToExcel(
     ['', `Total Pengeluaran (${rows.length} Transaksi)`, toCleanNumber(totalJumlah), ''],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 14 },
-    { wch: 42 },
-    { wch: 18 },
-    { wch: 12 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Pengeluaran');
-  XLSX.writeFile(wb, `Export_Pengeluaran_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Export_Pengeluaran_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Pengeluaran',
+        data: sheetData,
+        baseCols: [{ wch: 14 }, { wch: 42 }, { wch: 18 }, { wch: 12 }],
+      },
+    ],
+  });
 }
 
 export function exportAuditNomorLoncatToExcel(
@@ -1380,21 +1351,25 @@ export function exportAuditNomorLoncatToExcel(
     ]),
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 6 },
-    { wch: 13 },
-    { wch: 16 },
-    { wch: 24 },
-    { wch: 22 },
-    { wch: 24 },
-    { wch: 20 },
-    { wch: 36 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Audit Nomor Loncat');
-  XLSX.writeFile(wb, `Audit_Nomor_Loncat_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Audit_Nomor_Loncat_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Audit Nomor Loncat',
+        data: sheetData,
+        baseCols: [
+          { wch: 6 },
+          { wch: 13 },
+          { wch: 16 },
+          { wch: 24 },
+          { wch: 22 },
+          { wch: 24 },
+          { wch: 20 },
+          { wch: 36 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportSetoranMuatanPreviewToExcel(
@@ -1497,28 +1472,32 @@ export function exportSetoranMuatanPreviewToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 13 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 10 },
-    { wch: 14 },
-    { wch: 17 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 15 },
-    { wch: 17 },
-    { wch: 15 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Preview Muatan');
-  XLSX.writeFile(wb, `Preview_Setoran_Pengantaran_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Preview_Setoran_Pengantaran_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Preview Muatan',
+        data: sheetData,
+        baseCols: [
+          { wch: 13 },
+          { wch: 18 },
+          { wch: 16 },
+          { wch: 10 },
+          { wch: 14 },
+          { wch: 17 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 15 },
+          { wch: 17 },
+          { wch: 15 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportOverdueDeliveryToExcel(rows: OverdueDeliveryItem[]): void {
@@ -1579,24 +1558,28 @@ export function exportOverdueDeliveryToExcel(rows: OverdueDeliveryItem[]): void 
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 6 },
-    { wch: 13 },
-    { wch: 13 },
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 10 },
-    { wch: 18 },
-    { wch: 15 },
-    { wch: 17 },
-    { wch: 17 },
-    { wch: 18 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Pengantaran > 6 Hari');
-  XLSX.writeFile(wb, `Pengantaran_Belum_Setor_6Hari_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `Pengantaran_Belum_Setor_6Hari_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'Pengantaran > 6 Hari',
+        data: sheetData,
+        baseCols: [
+          { wch: 6 },
+          { wch: 13 },
+          { wch: 13 },
+          { wch: 18 },
+          { wch: 16 },
+          { wch: 10 },
+          { wch: 18 },
+          { wch: 15 },
+          { wch: 17 },
+          { wch: 17 },
+          { wch: 18 },
+        ],
+      },
+    ],
+  });
 }
 
 export function exportKpiDTeamToExcel(
@@ -1672,8 +1655,7 @@ export function exportKpiDTeamToExcel(
     ],
   ];
 
-  const ws1 = XLSX.utils.aoa_to_sheet(sheet1);
-  applyExcelNumberFormatAndCols(ws1, [
+  const kpiCols = [
     { wch: 10 },
     { wch: 20 },
     { wch: 11 },
@@ -1689,7 +1671,7 @@ export function exportKpiDTeamToExcel(
     { wch: 14 },
     { wch: 15 },
     { wch: 18 },
-  ]);
+  ];
 
   // Sheet 2: Rincian Faktur Pending per D Team
   const pendingRows = summary.rows.flatMap((team) =>
@@ -1753,26 +1735,34 @@ export function exportKpiDTeamToExcel(
     ],
   ];
 
-  const ws2 = XLSX.utils.aoa_to_sheet(sheet2);
-  applyExcelNumberFormatAndCols(ws2, [
-    { wch: 18 },
-    { wch: 13 },
-    { wch: 13 },
-    { wch: 10 },
-    { wch: 16 },
-    { wch: 14 },
-    { wch: 14 },
-    { wch: 16 },
-    { wch: 24 },
-    { wch: 18 },
-    { wch: 18 },
-    { wch: 30 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws1, 'KPI Performa D Team');
-  XLSX.utils.book_append_sheet(wb, ws2, 'Rincian Pending D Team');
-  XLSX.writeFile(wb, `KPI_Performa_D_Team_${getTodayISO()}.xlsx`);
+  exportStyledExcel({
+    fileName: `KPI_Performa_D_Team_${getTodayISO()}.xlsx`,
+    sheets: [
+      {
+        name: 'KPI Performa D Team',
+        data: sheet1,
+        baseCols: kpiCols,
+      },
+      {
+        name: 'Rincian Pending D Team',
+        data: sheet2,
+        baseCols: [
+          { wch: 18 },
+          { wch: 13 },
+          { wch: 13 },
+          { wch: 10 },
+          { wch: 16 },
+          { wch: 14 },
+          { wch: 14 },
+          { wch: 16 },
+          { wch: 24 },
+          { wch: 18 },
+          { wch: 18 },
+          { wch: 30 },
+        ],
+      },
+    ],
+  });
 }
 
 export interface LaporanPemuatanExportRow {
@@ -1859,26 +1849,30 @@ export function exportLaporanPemuatanToExcel(
     ],
   ];
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetData);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 13 }, // Tgl Muat
-    { wch: 15 }, // Divisi
-    { wch: 18 }, // PIC
-    { wch: 24 }, // D Team
-    { wch: 16 }, // No Rekap
-    { wch: 18 }, // No Faktur
-    { wch: 28 }, // Nama Toko
-    { wch: 18 }, // Area
-    { wch: 18 }, // Jumlah
-    { wch: 30 }, // Keterangan
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Laporan Pemuatan');
-
   const today = getTodayISO();
   const startLabel = meta.tglMuatStart ? meta.tglMuatStart.replace(/[^0-9-]/g, '') : 'Semua';
   const endLabel = meta.tglMuatEnd ? meta.tglMuatEnd.replace(/[^0-9-]/g, '') : today;
-  XLSX.writeFile(wb, `Laporan_Pemuatan_${startLabel}_${endLabel}.xlsx`);
+
+  exportStyledExcel({
+    fileName: `Laporan_Pemuatan_${startLabel}_${endLabel}.xlsx`,
+    sheets: [
+      {
+        name: 'Laporan Pemuatan',
+        data: sheetData,
+        baseCols: [
+          { wch: 13 }, // Tgl Muat
+          { wch: 15 }, // Divisi
+          { wch: 18 }, // PIC
+          { wch: 24 }, // D Team
+          { wch: 16 }, // No Rekap
+          { wch: 18 }, // No Faktur
+          { wch: 28 }, // Nama Toko
+          { wch: 18 }, // Area
+          { wch: 18 }, // Jumlah
+          { wch: 30 }, // Keterangan
+        ],
+      },
+    ],
+  });
 }
 

@@ -1,7 +1,6 @@
-import * as XLSX from 'xlsx';
 import { AuditLogRecord } from '../types/auditLog';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { formatDateDDMMYYYY, formatDateTimeID, getTodayISO } from './format';
 
 export interface AuditLogExportFilterMeta {
@@ -89,22 +88,26 @@ export function exportAuditLogsToExcel(
     ]);
   });
 
-  const ws = XLSX.utils.aoa_to_sheet(sheetRows);
-  applyExcelNumberFormatAndCols(ws, [
-    { wch: 6 },
-    { wch: 22 },
-    { wch: 16 },
-    { wch: 24 },
-    { wch: 15 },
-    { wch: 22 },
-    { wch: 12 },
-    { wch: 28 },
-    { wch: 60 },
-    { wch: 16 },
-  ]);
-
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'History Edit');
   const today = getTodayISO().replace(/-/g, '');
-  XLSX.writeFile(wb, `SKPPF_History_Edit_${today}.xlsx`);
+  exportStyledExcel({
+    fileName: `SKPPF_History_Edit_${today}.xlsx`,
+    sheets: [
+      {
+        name: 'History Edit',
+        data: sheetRows,
+        baseCols: [
+          { wch: 6 },
+          { wch: 22 },
+          { wch: 16 },
+          { wch: 24 },
+          { wch: 15 },
+          { wch: 22 },
+          { wch: 12 },
+          { wch: 28 },
+          { wch: 58 },
+          { wch: 16 },
+        ],
+      },
+    ],
+  });
 }

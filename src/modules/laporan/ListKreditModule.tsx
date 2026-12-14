@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Download,
@@ -22,6 +22,7 @@ import {
 import { loadSetoranPenagihanFromStorage } from '../../data/setoranPenagihanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { recordAuditLog } from '../../services/auditLogService';
+import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { computePelunasanTotal, SetoranPenagihanItem } from '../../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
@@ -31,16 +32,53 @@ import {
   makeOpeningFakturKey,
 } from '../../utils/excelOpeningBalance';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
-import { LIST_KREDIT_AWAL_STORAGE_KEY } from '../../utils/laporanLK';
+import { LIST_KREDIT_AWAL_STORAGE_KEY, RETUR_FULL_STORAGE_KEY } from '../../utils/laporanLK';
 import { ImportListKreditModal } from './ImportListKreditModal';
+
+interface ListKreditDisplayRow extends SetoranPengantaranItem {
+  isLunasReturFull?: boolean;
+  originalKredit?: number;
+  returFullDate?: string;
+}
+
+type ListKreditStatusFilter = 'aktif' | 'retur_full' | 'semua';
+
+function loadReturFullDateByFaktur(): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return map;
+    parsed.forEach((entry: unknown) => {
+      if (typeof entry === 'string') {
+        const k = entry.trim().toLowerCase();
+        if (k) map.set(k, '');
+        return;
+      }
+      if (!entry || typeof entry !== 'object') return;
+      const r = entry as Record<string, unknown>;
+      const k = String(r.noFaktur ?? '').trim().toLowerCase();
+      if (k && k !== '-') {
+        map.set(k, String(r.tglRetur ?? '').trim());
+      }
+    });
+  } catch {
+    // Ignore storage read error
+  }
+  return map;
+}
 
 function computeRemainingCreditRows(
   setoranList: SetoranPengantaranItem[],
   openingKreditList: OpeningKreditItem[],
-  penagihanList: SetoranPenagihanItem[]
-): SetoranPengantaranItem[] {
+  penagihanList: SetoranPenagihanItem[],
+  returFullMap: Map<string, string>
+): ListKreditDisplayRow[] {
   const paidByDeliveryId = new Map<string, number>();
   const paidByFaktur = new Map<string, number>();
+  const returFullSettledDeliveryIds = new Set<string>();
+  const returFullSettledFakturs = new Set<string>();
 
   penagihanList.forEach((p) => {
     const paid = computePelunasanTotal(p);
@@ -51,10 +89,14 @@ function computeRemainingCreditRows(
     if (normFaktur) {
       paidByFaktur.set(normFaktur, (paidByFaktur.get(normFaktur) ?? 0) + paid);
     }
+    if (p.returFullId) {
+      if (p.deliveryId) returFullSettledDeliveryIds.add(p.deliveryId);
+      if (normFaktur) returFullSettledFakturs.add(normFaktur);
+    }
   });
 
   const seenFakturs = new Set<string>();
-  const rows: SetoranPengantaranItem[] = [];
+  const rows: ListKreditDisplayRow[] = [];
 
   setoranList.forEach((row) => {
     const nominalKredit = Number(row.kredit) || 0;
@@ -63,14 +105,24 @@ function computeRemainingCreditRows(
     const normFaktur = (row.noFaktur || '').trim().toLowerCase();
     if (normFaktur) seenFakturs.add(normFaktur);
 
+    const isReturFull =
+      returFullSettledDeliveryIds.has(row.deliveryId) ||
+      (normFaktur ? returFullSettledFakturs.has(normFaktur) || returFullMap.has(normFaktur) : false);
+
     const totalDilunasi =
       paidByDeliveryId.get(row.deliveryId) ?? (normFaktur ? paidByFaktur.get(normFaktur) : 0) ?? 0;
-    const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
+    const sisaKredit = isReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
 
-    if (sisaKredit > 0) {
+    if (sisaKredit > 0 || isReturFull) {
       rows.push({
         ...row,
         kredit: sisaKredit,
+        isLunasReturFull: isReturFull,
+        originalKredit: nominalKredit,
+        returFullDate: normFaktur ? returFullMap.get(normFaktur) || undefined : undefined,
+        ketPending: isReturFull
+          ? row.ketPending || 'Lunas (Retur Full)'
+          : row.ketPending,
       });
     }
   });
@@ -84,11 +136,16 @@ function computeRemainingCreditRows(
     seenFakturs.add(normFaktur);
 
     const syntheticDeliveryId = `lka_${rec.id}`;
+    const isReturFull =
+      returFullSettledDeliveryIds.has(syntheticDeliveryId) ||
+      returFullSettledFakturs.has(normFaktur) ||
+      returFullMap.has(normFaktur);
+
     const totalDilunasi =
       paidByDeliveryId.get(syntheticDeliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
-    const sisaKredit = Math.max(0, nominalKredit - totalDilunasi);
+    const sisaKredit = isReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
 
-    if (sisaKredit > 0) {
+    if (sisaKredit > 0 || isReturFull) {
       rows.push({
         id: syntheticDeliveryId,
         deliveryId: syntheticDeliveryId,
@@ -104,13 +161,18 @@ function computeRemainingCreditRows(
         namaToko: rec.namaToko,
         jumlah: nominalKredit,
         pending: 0,
-        ketPending: rec.keterangan,
+        ketPending: isReturFull
+          ? rec.keterangan || 'Lunas (Retur Full)'
+          : rec.keterangan,
         retur: 0,
         kredit: sisaKredit,
         tunai: 0,
         transfer: 0,
         cek: 0,
         aje: 0,
+        isLunasReturFull: isReturFull,
+        originalKredit: nominalKredit,
+        returFullDate: returFullMap.get(normFaktur) || undefined,
       });
     }
   });
@@ -147,9 +209,25 @@ export function ListKreditModule() {
   const [selectedDivisi, setSelectedDivisi] = useState<string>('');
   const [noFakturQuery, setNoFakturQuery] = useState<string>('');
 
+  const [returFullMap, setReturFullMap] = useState<Map<string, string>>(() =>
+    loadReturFullDateByFaktur()
+  );
+  const [statusFilter, setStatusFilter] = useState<ListKreditStatusFilter>('aktif');
+
+  useEffect(() => {
+    const handleCloudSync = () => {
+      setSetoranList(loadSetoranPengantaranFromStorage());
+      setOpeningKreditList(loadOpeningKreditItems());
+      setPenagihanList(loadSetoranPenagihanFromStorage());
+      setReturFullMap(loadReturFullDateByFaktur());
+    };
+    window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+    return () => window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+  }, []);
+
   // Report table state — strictly hidden until user clicks Search
   const [hasSearched, setHasSearched] = useState<boolean>(false);
-  const [reportRows, setReportRows] = useState<SetoranPengantaranItem[]>([]);
+  const [reportRows, setReportRows] = useState<ListKreditDisplayRow[]>([]);
   const [appliedMeta, setAppliedMeta] = useState({
     startDate: '',
     endDate: '',
@@ -158,9 +236,20 @@ export function ListKreditModule() {
     noFaktur: '',
   });
 
+  const allCreditRows = useMemo(
+    () =>
+      computeRemainingCreditRows(setoranList, openingKreditList, penagihanList, returFullMap),
+    [setoranList, openingKreditList, penagihanList, returFullMap]
+  );
+
   const liveOutstandingCredits = useMemo(
-    () => computeRemainingCreditRows(setoranList, openingKreditList, penagihanList),
-    [setoranList, openingKreditList, penagihanList]
+    () => allCreditRows.filter((r) => !r.isLunasReturFull && r.kredit > 0),
+    [allCreditRows]
+  );
+
+  const returFullCreditCount = useMemo(
+    () => allCreditRows.filter((r) => r.isLunasReturFull).length,
+    [allCreditRows]
   );
 
   const existingSetoranKreditFakturSet = useMemo(() => {
@@ -199,22 +288,35 @@ export function ListKreditModule() {
   );
 
   const hasAnyFilterValue = Boolean(
-    startDate || endDate || selectedPic || selectedDivisi || noFakturQuery.trim()
+    startDate ||
+      endDate ||
+      selectedPic ||
+      selectedDivisi ||
+      noFakturQuery.trim() ||
+      statusFilter !== 'aktif'
   );
 
   const runSearchWithData = (
     latestSetoran: SetoranPengantaranItem[],
     latestOpening: OpeningKreditItem[],
-    latestPenagihan: SetoranPenagihanItem[]
+    latestPenagihan: SetoranPenagihanItem[],
+    latestReturFullMap: Map<string, string> = returFullMap,
+    overrideStatus?: ListKreditStatusFilter
   ) => {
-    const outstandingCredits = computeRemainingCreditRows(
+    const activeStatus = overrideStatus ?? statusFilter;
+    const allCredits = computeRemainingCreditRows(
       latestSetoran,
       latestOpening,
-      latestPenagihan
+      latestPenagihan,
+      latestReturFullMap
     );
     const fakturQ = noFakturQuery.trim().toLowerCase();
 
-    const filtered = outstandingCredits.filter((row) => {
+    const filtered = allCredits.filter((row) => {
+      // Status filter (when user explicitly searches a specific No Faktur on 'aktif', also reveal matching Lunas Retur Full)
+      if (activeStatus === 'aktif' && row.isLunasReturFull && !fakturQ) return false;
+      if (activeStatus === 'retur_full' && !row.isLunasReturFull) return false;
+
       // Filter 1: Tgl Kredit (mapped from Tgl Setor)
       if (startDate && row.tglSetor < startDate) return false;
       if (endDate && row.tglSetor > endDate) return false;
@@ -253,10 +355,12 @@ export function ListKreditModule() {
     const latestSetoran = loadSetoranPengantaranFromStorage();
     const latestOpening = loadOpeningKreditItems();
     const latestPenagihan = loadSetoranPenagihanFromStorage();
+    const latestReturFull = loadReturFullDateByFaktur();
     setSetoranList(latestSetoran);
     setOpeningKreditList(latestOpening);
     setPenagihanList(latestPenagihan);
-    runSearchWithData(latestSetoran, latestOpening, latestPenagihan);
+    setReturFullMap(latestReturFull);
+    runSearchWithData(latestSetoran, latestOpening, latestPenagihan, latestReturFull);
   };
 
   const handleImportOpeningKredit = (
@@ -327,6 +431,7 @@ export function ListKreditModule() {
     setSelectedPic('');
     setSelectedDivisi('');
     setNoFakturQuery('');
+    setStatusFilter('aktif');
   };
 
   const handleExportExcel = () => {
@@ -561,6 +666,46 @@ export function ListKreditModule() {
               </div>
             </div>
 
+            {/* 5. Status Kredit */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3">
+              <label
+                htmlFor="lk-status"
+                className="sm:col-span-3 text-xs font-semibold text-slate-800"
+              >
+                Status
+              </label>
+              <div className="sm:col-span-9">
+                <select
+                  id="lk-status"
+                  value={statusFilter}
+                  onChange={(e) => {
+                    const nextStatus = e.target.value as ListKreditStatusFilter;
+                    setStatusFilter(nextStatus);
+                    if (hasSearched) {
+                      runSearchWithData(
+                        setoranList,
+                        openingKreditList,
+                        penagihanList,
+                        returFullMap,
+                        nextStatus
+                      );
+                    }
+                  }}
+                  className="w-full sm:w-72 px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                >
+                  <option value="aktif">
+                    Aktif / Belum Lunas ({totalAvailableCreditCount})
+                  </option>
+                  <option value="retur_full">
+                    Lunas (Retur Full) ({returFullCreditCount})
+                  </option>
+                  <option value="semua">
+                    Semua ({totalAvailableCreditCount + returFullCreditCount})
+                  </option>
+                </select>
+              </div>
+            </div>
+
             {/* Baris Tombol Search */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:gap-3 pt-1.5">
               <div className="sm:col-span-3" />
@@ -671,15 +816,30 @@ export function ListKreditModule() {
                         {row.namaToko}
                       </td>
 
-                      {/* 5. Jumlah (nominal kolom Kredit dari Setoran Pengantaran) */}
+                      {/* 5. Jumlah (sisa kredit — Rp 0 apabila Lunas Retur Full) */}
                       <td className="px-3 py-2 border-r border-slate-200 text-right whitespace-nowrap font-mono tabular-nums font-semibold text-slate-900">
-                        {formatNominal(row.kredit)}
+                        <div>{formatNominal(row.kredit)}</div>
+                        {row.isLunasReturFull && row.originalKredit && row.originalKredit > 0 && (
+                          <div className="text-[10px] font-normal text-slate-400">
+                            Awal: {formatNominal(row.originalKredit)}
+                          </div>
+                        )}
                       </td>
 
                       {/* 6. Keterangan */}
                       <td className="px-3 py-2 text-slate-700">
                         <div className="flex items-center justify-between gap-2">
-                          <span>{row.ketPending || '-'}</span>
+                          <div className="flex flex-col items-start gap-0.5">
+                            {row.isLunasReturFull && (
+                              <span className="inline-flex items-center rounded bg-rose-50 border border-rose-200 px-2 py-0.5 text-[11px] font-semibold text-rose-800 whitespace-nowrap">
+                                Lunas (Retur Full)
+                                {row.returFullDate
+                                  ? ` · ${formatDateDDMMYYYY(row.returFullDate)}`
+                                  : ''}
+                              </span>
+                            )}
+                            <span>{row.ketPending || '-'}</span>
+                          </div>
                           {canDeleteData && row.deliveryId.startsWith('lka_') && (
                             <button
                               type="button"

@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import { PenjualanItem } from '../types/penjualan';
 import { TandaTerimaItem } from '../types/tandaTerima';
-import { applyExcelNumberFormatAndCols } from './excelExports';
+import { exportStyledExcel } from './excelStyled';
 import { generateId, getTodayISO, toCleanNumber } from './format';
 
 export interface TandaTerimaParseResult {
@@ -68,23 +68,28 @@ export function downloadTandaTerimaTemplate(): void {
     ],
   ];
 
-  const worksheet = XLSX.utils.aoa_to_sheet(sampleRows);
-  applyExcelNumberFormatAndCols(worksheet, [
-    { wch: 14 }, // Divisi
-    { wch: 18 }, // Tgl Tanda Terima
-    { wch: 18 }, // No Tanda Terima
-    { wch: 14 }, // Tgl Faktur
-    { wch: 14 }, // No Rekap
-    { wch: 18 }, // No Faktur
-    { wch: 26 }, // Nama Toko
-    { wch: 16 }, // Area
-    { wch: 16 }, // Jumlah Manual
-    { wch: 28 }, // Keterangan
-  ]);
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, 'Template Tanda Terima');
-  XLSX.writeFile(workbook, 'Template_Import_Tanda_Terima_SKPPF.xlsx');
+  exportStyledExcel({
+    fileName: 'Template_Import_Tanda_Terima_SKPPF.xlsx',
+    sheets: [
+      {
+        name: 'Template Tanda Terima',
+        data: sampleRows,
+        headerRowIndex: 0,
+        baseCols: [
+          { wch: 14 }, // Divisi
+          { wch: 18 }, // Tgl Tanda Terima
+          { wch: 18 }, // No Tanda Terima
+          { wch: 14 }, // Tgl Faktur
+          { wch: 14 }, // No Rekap
+          { wch: 18 }, // No Faktur
+          { wch: 26 }, // Nama Toko
+          { wch: 16 }, // Area
+          { wch: 16 }, // Jumlah Manual
+          { wch: 28 }, // Keterangan
+        ],
+      },
+    ],
+  });
 }
 
 function normalizeHeader(raw: string): string {
