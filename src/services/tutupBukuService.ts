@@ -77,10 +77,6 @@ import {
 import { buildInvoiceAllocationMap, normInvoiceKey } from '../utils/partialInvoice';
 import { recordAuditLog } from './auditLogService';
 import { commitStorageKeysInChunkedBatches } from './firestoreSync';
-import {
-  isNormalSingleTTAutoSelesai,
-  requiresManualKonfirmasiSelesai,
-} from './konfirmasiSelesaiService';
 
 const INDONESIAN_MONTHS_SHORT = [
   'Jan',
@@ -592,23 +588,10 @@ function buildTutupBukuPlan(
       .forEach((part) => faktursWithLinkedFM.add(part));
   });
 
-  const isParentAutoNormalSingleTT = (parentInv: PenjualanItem): boolean => {
-    const alloc = invoiceAllocationMap.get(parentInv.id);
-    const fk = normInvoiceKey(parentInv.noFaktur);
-    const hasFM =
-      penjualanIdsWithLinkedFM.has(parentInv.id) || (fk !== '' && faktursWithLinkedFM.has(fk));
-    return isNormalSingleTTAutoSelesai({
-      ttCount: alloc?.entries.length ?? 0,
-      ttTotalManual: alloc?.allocatedManual ?? 0,
-      nilaiFaktur: Math.max(0, Number(parentInv.jumlah) || 0),
-      sjCount: hasFM ? 1 : 0,
-    });
-  };
-
   // A6. STRICT RULE — Tanda Terima & Parent Nomor Induk (`noFaktur`):
-  //     Special-case parent invoices require `isConfirmedSelesai === true` (`isPenjualanConfirmedSelesai`),
-  //     normal single-TT exact matches auto-pass the manual flag, and EVERY Tanda Terima must be
-  //     financially settled/lunas before the chain may be deleted.
+  //     EVERY Tanda Terima and its parent invoice MUST be explicitly confirmed `Selesai`
+  //     (`isConfirmedSelesai === true`, either via Form ADD/Edit Tanda Terima or Beranda)
+  //     AND financially settled/lunas before the chain may be deleted by Tutup Buku.
   const deliveriesByTTId = new Map<string, DeliveryItem[]>();
   const deliveriesByTTFakturKey = new Map<string, DeliveryItem[]>();
   deliveryList.forEach((dlv) => {
@@ -652,21 +635,17 @@ function buildTutupBukuPlan(
       (tt.penjualanId ? penjualanById.get(tt.penjualanId) : undefined) ??
       (fk ? penjualanByFaktur.get(fk) : undefined);
 
-    const isStandaloneNormalExact =
-      !parentInv &&
-      (Number(tt.jumlahFaktur) || 0) > 0 &&
-      (Number(tt.jumlahManual) || 0) === (Number(tt.jumlahFaktur) || 0) &&
-      (ttCountByFaktur.get(fk) ?? 1) === 1;
-
+    // STRICT: Only confirmed Selesai (`isConfirmedSelesai === true`) may proceed to settlement check.
+    // Any Tanda Terima still marked Belum Selesai is ALWAYS preserved intact with its entire chain.
     const isConfirmationSatisfied = parentInv
-      ? isPenjualanConfirmedSelesai(parentInv) || isParentAutoNormalSingleTT(parentInv)
-      : isTandaTerimaConfirmedSelesai(tt) || isStandaloneNormalExact;
+      ? isPenjualanConfirmedSelesai(parentInv)
+      : isTandaTerimaConfirmedSelesai(tt);
 
     if (!isConfirmationSatisfied) {
       unconfirmedTTIds.add(tt.id);
       const label = parentInv
-        ? 'Nomor Induk Belum Konfirmasi Selesai'
-        : 'Tanda Terima Belum Konfirmasi Selesai';
+        ? 'Tanda Terima / Nomor Induk Belum Dicentang Selesai'
+        : 'Tanda Terima Belum Dicentang Selesai';
       markActiveFaktur(tt.noFaktur, label);
       if (parentInv) {
         markActiveFaktur(parentInv.noFaktur, label);
@@ -745,9 +724,9 @@ function buildTutupBukuPlan(
   });
 
   // A8. STRICT RULE — Faktur Penjualan Induk (`noFaktur`):
-  //     Special-case parent invoices (multi-TT, excess/bonus, or linked SJ) or partial-TT invoices
-  //     may ONLY be deleted if `isConfirmedSelesai === true` on the parent `noFaktur` AND
-  //     all linked Tanda Terima & Delivery records are settled/lunas.
+  //     EVERY parent invoice with Tanda Terima or linked Faktur Menyusul may ONLY be deleted
+  //     if `isConfirmedSelesai === true` on the parent `noFaktur` AND all linked Tanda Terima
+  //     & Delivery records are financially settled/lunas.
   penjualanList.forEach((inv) => {
     const alloc = invoiceAllocationMap.get(inv.id);
     const ttCount = alloc?.entries.length ?? 0;
@@ -760,20 +739,12 @@ function buildTutupBukuPlan(
     if (isPenjualanConfirmedSelesai(inv)) return;
     if (!fk || fk === '-') return;
 
-    const needsManual = requiresManualKonfirmasiSelesai({
-      ttCount,
-      ttTotalManual: alloc?.allocatedManual ?? 0,
-      nilaiFaktur: Math.max(0, Number(inv.jumlah) || 0),
-      sjCount: hasFM ? 1 : 0,
-    });
     const isPartialTT = hasTT && (alloc?.sisaNominal ?? 0) > 0;
-
-    if (!needsManual && !isPartialTT) return;
 
     markActiveFaktur(
       inv.noFaktur,
       isPartialTT
-        ? 'Tanda Terima Parsial (Belum Konfirmasi Selesai)'
+        ? 'Tanda Terima Parsial (Belum Selesai)'
         : 'Nomor Induk Belum Konfirmasi Selesai'
     );
   });

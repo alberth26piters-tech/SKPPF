@@ -33,6 +33,7 @@ import {
 } from '../../types/setoranPenagihan';
 import { exportLaporanSetoranPenagihanToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 
 const SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }[] = [
   { key: 'retur', label: 'Retur' },
@@ -186,12 +187,8 @@ export function LaporanSetoranPenagihanModule() {
       return true;
     });
 
-    // Sort newest Tgl Setor first, then No Faktur
-    const sorted = [...filtered].sort((a, b) => {
-      const cmpDate = (b.tglSetor || '').localeCompare(a.tglSetor || '');
-      if (cmpDate !== 0) return cmpDate;
-      return a.noFaktur.localeCompare(b.noFaktur, 'id', { numeric: true });
-    });
+    // Sort ascending by No Rekap, then No Faktur (multi-level natural sort)
+    const sorted = sortByNoRekapAndNoFaktur(filtered);
 
     setIsEditing(false);
     setDraftRows([]);
@@ -209,7 +206,10 @@ export function LaporanSetoranPenagihanModule() {
     setHasSearched(true);
   };
 
-  const activeRows = isEditing ? draftRows : rows;
+  const activeRows = useMemo(
+    () => sortByNoRekapAndNoFaktur(isEditing ? draftRows : rows),
+    [isEditing, draftRows, rows]
+  );
 
   const paginatedRows = useMemo(
     () => paginateItems(activeRows, currentPage, pageSize),

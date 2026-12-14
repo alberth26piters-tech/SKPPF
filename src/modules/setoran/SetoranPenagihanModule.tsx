@@ -50,6 +50,7 @@ import {
 } from '../../types/setoranPenagihan';
 import { exportSetoranPenagihanToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
+import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import { AddSetoranPenagihanDrawer } from './AddSetoranPenagihanDrawer';
 
 const YELLOW_SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }[] = [
@@ -192,7 +193,7 @@ export function SetoranPenagihanModule() {
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
 
-    return activeSource.filter((row) => {
+    const matched = activeSource.filter((row) => {
       if (q) {
         const matches =
           row.noFaktur.toLowerCase().includes(q) ||
@@ -223,6 +224,8 @@ export function SetoranPenagihanModule() {
 
       return true;
     });
+
+    return sortByNoRekapAndNoFaktur(matched);
   }, [activeSource, searchQuery, startDate, endDate, selectedPic, selectedDivisi]);
 
   const totals = useMemo(() => {

@@ -1,3 +1,5 @@
+export type JenisTandaTerima = 'REKAP' | 'FAKTUR';
+
 export interface TandaTerimaItem {
   id: string;
   /** ISO date format YYYY-MM-DD (used for Periode filter) */
@@ -12,6 +14,8 @@ export interface TandaTerimaItem {
   jumlahFaktur: number;
   jumlahManual: number;
   keterangan: string;
+  /** Mode penarikan Tanda Terima ('REKAP' = dari No Rekap, 'FAKTUR' = penarikan faktur satuan/pecahan) */
+  jenisTT?: JenisTandaTerima;
   /** Optional link back to source PenjualanItem id */
   penjualanId?: string;
   /** Optional invoice date YYYY-MM-DD (especially for manual/imported standalone Tanda Terima) */
@@ -43,6 +47,48 @@ export function isTandaTerimaConfirmedSelesai(
 ): boolean {
   if (!tt) return false;
   return tt.isConfirmedSelesai === true || tt.isConfirmedTT === true || tt.status === 'Selesai';
+}
+
+/**
+ * Auto-detect jenis Tanda Terima ('REKAP' vs 'FAKTUR') untuk dokumen lama maupun baru:
+ * - Jika field eksplisit `jenisTT` tersimpan di dokumen, gunakan nilai tersebut.
+ * - Jika belum ada (dokumen lama):
+ *   - Klasifikasikan sebagai 'REKAP' jika `noRekap` terisi (tidak kosong / '-')
+ *     DAN/ATAU memuat > 1 faktur dari rekap yang sama.
+ *   - Klasifikasikan sebagai 'FAKTUR' jika `noRekap` kosong / '-' (penarikan faktur satuan/pecahan).
+ */
+export function detectTandaTerimaJenis(
+  groupRows: readonly Pick<TandaTerimaItem, 'jenisTT' | 'noRekap'>[]
+): JenisTandaTerima {
+  if (groupRows.length === 0) return 'FAKTUR';
+
+  const explicitValues = groupRows
+    .map((r) => r.jenisTT)
+    .filter((v): v is JenisTandaTerima => v === 'REKAP' || v === 'FAKTUR');
+
+  if (explicitValues.length > 0) {
+    if (explicitValues.every((v) => v === 'FAKTUR')) return 'FAKTUR';
+    if (explicitValues.every((v) => v === 'REKAP')) return 'REKAP';
+    // Mixed explicit rows: honor the most recently saved/majority mode, defaulting to first explicit
+    return explicitValues[0];
+  }
+
+  const rekapCounts = new Map<string, number>();
+  let hasFilledRekap = false;
+  for (const row of groupRows) {
+    const cleaned = (row.noRekap || '').trim();
+    if (cleaned && cleaned !== '-') {
+      hasFilledRekap = true;
+      const key = cleaned.toUpperCase();
+      rekapCounts.set(key, (rekapCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  const hasMultipleFromSameRekap = Array.from(rekapCounts.values()).some((cnt) => cnt > 1);
+  if (hasFilledRekap || hasMultipleFromSameRekap) {
+    return 'REKAP';
+  }
+  return 'FAKTUR';
 }
 
 export const TANDA_TERIMA_STORAGE_KEY = 'skppf_tanda_terima';

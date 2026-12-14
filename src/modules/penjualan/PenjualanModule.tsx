@@ -1157,16 +1157,9 @@ export function PenjualanModule() {
                       const ttCount = alloc?.entries.length ?? 0;
                       const hasTT = ttCount > 0;
                       const sjCount = fmCountByPenjualanId.get(row.id) ?? 0;
-                      const nilaiFaktur = Math.max(0, Number(row.jumlah) || 0);
                       const isZeroAllocation = hasTT && alloc!.sisaNominal === 0;
                       const excessNominal = alloc?.excessNominal ?? 0;
                       const confirmed = isPenjualanConfirmedSelesai(row);
-                      const isAutoNormalSingleTT =
-                        !confirmed &&
-                        sjCount === 0 &&
-                        ttCount === 1 &&
-                        nilaiFaktur > 0 &&
-                        alloc!.allocatedManual === nilaiFaktur;
 
                       return (
                         <td className="px-3 py-2 border-l border-slate-200">
@@ -1183,14 +1176,9 @@ export function PenjualanModule() {
                                   </span>
                                 )}
                               </>
-                            ) : isAutoNormalSingleTT ? (
-                              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
-                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                                Selesai (TT Pas)
-                              </span>
                             ) : isZeroAllocation ? (
                               <span className="inline-flex items-center rounded bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800 whitespace-nowrap">
-                                Dalam Tanda Terima (Perlu Kontrol Beranda)
+                                Menunggu Centang Selesai
                               </span>
                             ) : hasTT ? (
                               <>

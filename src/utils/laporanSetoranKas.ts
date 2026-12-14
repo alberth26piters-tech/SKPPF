@@ -6,6 +6,7 @@ import {
 import { SetoranPenagihanItem } from '../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
 import { toCleanNumber } from './format';
+import { sortByNoRekapAndNoFaktur } from './sortSetoran';
 
 export interface LaporanSetoranKasResult {
   // 5 Main Summary Lines
@@ -89,26 +90,30 @@ export function computeLaporanSetoranKas(params: {
   } = params;
 
   // 1. Setoran Pengantaran matching Kas & Tgl Setor with cash/transfer/cek activity
-  const pengantaranRows = setoranPengantaran.filter((row) => {
-    if (!matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas)) {
-      return false;
-    }
-    const tunai = toCleanNumber(row.tunai);
-    const transfer = toCleanNumber(row.transfer);
-    const cek = toCleanNumber(row.cek);
-    return tunai > 0 || transfer > 0 || cek > 0;
-  });
+  const pengantaranRows = sortByNoRekapAndNoFaktur(
+    setoranPengantaran.filter((row) => {
+      if (!matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas)) {
+        return false;
+      }
+      const tunai = toCleanNumber(row.tunai);
+      const transfer = toCleanNumber(row.transfer);
+      const cek = toCleanNumber(row.cek);
+      return tunai > 0 || transfer > 0 || cek > 0;
+    })
+  );
 
   // 2. Setoran Penagihan matching Kas & Tgl Setor with cash/transfer/cek activity
-  const penagihanRows = setoranPenagihan.filter((row) => {
-    if (!matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas)) {
-      return false;
-    }
-    const tunai = toCleanNumber(row.tunai);
-    const transfer = toCleanNumber(row.transfer);
-    const cek = toCleanNumber(row.cek);
-    return tunai > 0 || transfer > 0 || cek > 0;
-  });
+  const penagihanRows = sortByNoRekapAndNoFaktur(
+    setoranPenagihan.filter((row) => {
+      if (!matchesFilter(row.tglSetor || '', row.kas || '', tglSetor, kas)) {
+        return false;
+      }
+      const tunai = toCleanNumber(row.tunai);
+      const transfer = toCleanNumber(row.transfer);
+      const cek = toCleanNumber(row.cek);
+      return tunai > 0 || transfer > 0 || cek > 0;
+    })
+  );
 
   // 3. Penerimaan Lainnya matching Kas & Tgl Setor with Tunai/Transfer/Cek activity
   const penerimaanLainnyaRows = penerimaanLainnya.filter(

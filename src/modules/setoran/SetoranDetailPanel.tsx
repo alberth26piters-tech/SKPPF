@@ -70,6 +70,7 @@ import {
   resolveDeliveryDivisi,
   SetoranMuatanSummary,
 } from '../../utils/setoranMuatan';
+import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import { TautkanFakturModal } from '../delivery/TautkanFakturModal';
 import { AddKanvasFakturModal, ImportKanvasFakturModal } from './KanvasFakturModals';
 
@@ -295,7 +296,11 @@ export function SetoranDetailPanel({
       });
     }
 
-    return { mergedRows, nextSavedIds, nextTglFakturMap };
+    return {
+      mergedRows: sortByNoRekapAndNoFaktur(mergedRows),
+      nextSavedIds,
+      nextTglFakturMap,
+    };
   };
 
   // Called after adding or importing Kanvas invoices directly inside Panel Kanan
@@ -429,7 +434,7 @@ export function SetoranDetailPanel({
     setSavedRowIds(nextSavedIds);
     setTglFakturByDeliveryId(nextTglFakturMap);
     setDeliveryMetaById(nextDeliveryMeta);
-    setRows(mergedRows);
+    setRows(sortByNoRekapAndNoFaktur(mergedRows));
     setHasSearched(true);
   };
 
@@ -450,7 +455,7 @@ export function SetoranDetailPanel({
 
   const visibleRows = useMemo(() => {
     const normalizedQuery = filterSearch.trim().toLowerCase();
-    return activeRows.filter((row) => {
+    const filtered = activeRows.filter((row) => {
       if (normalizedQuery) {
         const namaToko = (row.namaToko || '').toLowerCase();
         const noFaktur = (row.noFaktur || '').toLowerCase();
@@ -465,6 +470,7 @@ export function SetoranDetailPanel({
       }
       return true;
     });
+    return sortByNoRekapAndNoFaktur(filtered);
   }, [activeRows, filterSearch]);
 
   const visibleDeliveryIdSet = useMemo(
@@ -574,7 +580,7 @@ export function SetoranDetailPanel({
   const handleStartEdit = () => {
     if (!hasSearched || rows.length === 0) return;
     setMasterKas(loadMasterKas());
-    setDraftRows(rows.map((r) => ({ ...r })));
+    setDraftRows(sortByNoRekapAndNoFaktur(rows.map((r) => ({ ...r }))));
     setResetDeliveryIds(new Set());
     setSmartTunaiIds(new Set());
     setSelectedDeliveryIds(new Set());

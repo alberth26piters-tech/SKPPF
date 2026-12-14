@@ -34,6 +34,7 @@ import {
 import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 
 const NUMERIC_COLUMNS: { key: SetoranNumericField; label: string }[] = [
   { key: 'pending', label: 'Pending' },
@@ -272,14 +273,8 @@ export function LaporanSetoranPengantaranModule() {
       return true;
     });
 
-    // Sort newest Tgl Setor first, then Tgl Muat, then No Faktur
-    const sorted = [...filtered].sort((a, b) => {
-      const cmpSetor = (b.tglSetor || '').localeCompare(a.tglSetor || '');
-      if (cmpSetor !== 0) return cmpSetor;
-      const cmpMuat = (b.tglMuat || '').localeCompare(a.tglMuat || '');
-      if (cmpMuat !== 0) return cmpMuat;
-      return a.noFaktur.localeCompare(b.noFaktur, 'id', { numeric: true });
-    });
+    // Sort ascending by No Rekap, then No Faktur (multi-level natural sort)
+    const sorted = sortByNoRekapAndNoFaktur(filtered);
 
     setIsEditing(false);
     setDraftRows([]);
@@ -300,7 +295,10 @@ export function LaporanSetoranPengantaranModule() {
     setHasSearched(true);
   };
 
-  const activeRows = isEditing ? draftRows : rows;
+  const activeRows = useMemo(
+    () => sortByNoRekapAndNoFaktur(isEditing ? draftRows : rows),
+    [isEditing, draftRows, rows]
+  );
 
   const paginatedRows = useMemo(
     () => paginateItems(activeRows, currentPage, pageSize),

@@ -19,6 +19,7 @@ import { formatDateDDMMYYYY, formatNominal, getTodayISO, toCleanNumber } from '.
 import { LaporanLKRow } from './laporanLK';
 import { LaporanSetoranKasResult } from './laporanSetoranKas';
 import { SetoranMuatanSummary } from './setoranMuatan';
+import { sortByNoRekapAndNoFaktur } from './sortSetoran';
 
 export interface ReturFullExportRow {
   tglRetur: string;
@@ -398,7 +399,8 @@ export function exportSetoranPengantaranToExcel(
     divisi: string;
   }
 ): void {
-  const totals = rows.reduce(
+  const sortedRows = sortByNoRekapAndNoFaktur(rows);
+  const totals = sortedRows.reduce(
     (acc, r) => {
       acc.jumlah += toCleanNumber(r.jumlah);
       acc.pending += toCleanNumber(r.pending);
@@ -450,7 +452,7 @@ export function exportSetoranPengantaranToExcel(
       'Kas',
       'Ket Pending',
     ],
-    ...rows.map((r) => [
+    ...sortedRows.map((r) => [
       r.divisi,
       r.noRekap,
       r.noFaktur,
@@ -471,7 +473,7 @@ export function exportSetoranPengantaranToExcel(
       '',
       '',
       '',
-      `Total (${rows.length} Faktur)`,
+      `Total (${sortedRows.length} Faktur)`,
       toCleanNumber(totals.jumlah),
       toCleanNumber(totals.pending),
       toCleanNumber(totals.retur),
@@ -514,7 +516,8 @@ export function exportSetoranPenagihanToExcel(
   rows: SetoranPenagihanItem[],
   meta: { searchQuery: string; startDate: string; endDate: string }
 ): void {
-  const totals = rows.reduce(
+  const sortedRows = sortByNoRekapAndNoFaktur(rows);
+  const totals = sortedRows.reduce(
     (acc, r) => {
       const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
       const disetor = toCleanNumber(computePelunasanTotal(r));
@@ -557,7 +560,7 @@ export function exportSetoranPenagihanToExcel(
       'Kas',
       'Keterangan',
     ],
-    ...rows.map((r) => {
+    ...sortedRows.map((r) => {
       const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
       const disetor = toCleanNumber(computePelunasanTotal(r));
       const saldo = jumlahTagihan - disetor;
@@ -583,7 +586,7 @@ export function exportSetoranPenagihanToExcel(
       '',
       '',
       '',
-      `Total (${rows.length} Faktur)`,
+      `Total (${sortedRows.length} Faktur)`,
       toCleanNumber(totals.jumlahTagihan),
       toCleanNumber(totals.retur),
       toCleanNumber(totals.tunai),
@@ -632,7 +635,8 @@ export function exportLaporanSetoranPengantaranToExcel(
     divisi: string;
   }
 ): void {
-  const totals = rows.reduce(
+  const sortedRows = sortByNoRekapAndNoFaktur(rows);
+  const totals = sortedRows.reduce(
     (acc, r) => {
       acc.jumlah += toCleanNumber(r.jumlah);
       acc.pending += toCleanNumber(r.pending);
@@ -684,7 +688,7 @@ export function exportLaporanSetoranPengantaranToExcel(
       'Kas',
       'Ket Pending',
     ],
-    ...rows.map((r) => [
+    ...sortedRows.map((r) => [
       r.divisi,
       r.noRekap,
       r.noFaktur,
@@ -705,7 +709,7 @@ export function exportLaporanSetoranPengantaranToExcel(
       '',
       '',
       '',
-      `Total (${rows.length} Faktur)`,
+      `Total (${sortedRows.length} Faktur)`,
       toCleanNumber(totals.jumlah),
       toCleanNumber(totals.pending),
       toCleanNumber(totals.retur),
@@ -754,7 +758,8 @@ export function exportLaporanSetoranPenagihanToExcel(
     kas: string;
   }
 ): void {
-  const totals = rows.reduce(
+  const sortedRows = sortByNoRekapAndNoFaktur(rows);
+  const totals = sortedRows.reduce(
     (acc, r) => {
       const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
       const disetor = toCleanNumber(computePelunasanTotal(r));
@@ -798,7 +803,7 @@ export function exportLaporanSetoranPenagihanToExcel(
       'Saldo',
       'Kas',
     ],
-    ...rows.map((r) => {
+    ...sortedRows.map((r) => {
       const jumlahTagihan = toCleanNumber(getPenagihanTagihanNominal(r));
       const disetor = toCleanNumber(computePelunasanTotal(r));
       const saldo = jumlahTagihan - disetor;
@@ -823,7 +828,7 @@ export function exportLaporanSetoranPenagihanToExcel(
       '',
       '',
       '',
-      `Total (${rows.length} Faktur)`,
+      `Total (${sortedRows.length} Faktur)`,
       toCleanNumber(totals.jumlahTagihan),
       toCleanNumber(totals.retur),
       toCleanNumber(totals.tunai),
@@ -1003,6 +1008,7 @@ export function exportLaporanSetoranKasToExcel(
   XLSX.utils.book_append_sheet(wb, wsSummary, 'Rekap Setoran Kas');
 
   // Sheet 2: Rincian Setoran Pengantaran
+  const sortedPengantaranRows = sortByNoRekapAndNoFaktur(result.pengantaranRows);
   const pengantaranSheetData: (string | number)[][] = [
     [getCompanyName()],
     ['RINCIAN SETORAN PENGANTARAN — LAPORAN SETORAN KAS'],
@@ -1022,7 +1028,7 @@ export function exportLaporanSetoranKasToExcel(
       'Cek',
       'Tunai + Transfer',
     ],
-    ...result.pengantaranRows.map((r, idx) => {
+    ...sortedPengantaranRows.map((r, idx) => {
       const tunai = toCleanNumber(r.tunai);
       const transfer = toCleanNumber(r.transfer);
       const cek = toCleanNumber(r.cek);
@@ -1048,7 +1054,7 @@ export function exportLaporanSetoranKasToExcel(
       '',
       '',
       '',
-      `Total (${result.pengantaranRows.length} Transaksi)`,
+      `Total (${sortedPengantaranRows.length} Transaksi)`,
       '',
       toCleanNumber(result.pengantaranTunai),
       toCleanNumber(result.pengantaranTransfer),
@@ -1074,6 +1080,7 @@ export function exportLaporanSetoranKasToExcel(
   XLSX.utils.book_append_sheet(wb, wsPengantaran, 'Rincian Pengantaran');
 
   // Sheet 3: Rincian Setoran Penagihan
+  const sortedPenagihanRows = sortByNoRekapAndNoFaktur(result.penagihanRows);
   const penagihanSheetData: (string | number)[][] = [
     [getCompanyName()],
     ['RINCIAN SETORAN PENAGIHAN — LAPORAN SETORAN KAS'],
@@ -1092,7 +1099,7 @@ export function exportLaporanSetoranKasToExcel(
       'Cek',
       'Tunai + Transfer',
     ],
-    ...result.penagihanRows.map((r, idx) => {
+    ...sortedPenagihanRows.map((r, idx) => {
       const tunai = toCleanNumber(r.tunai);
       const transfer = toCleanNumber(r.transfer);
       const cek = toCleanNumber(r.cek);
@@ -1116,7 +1123,7 @@ export function exportLaporanSetoranKasToExcel(
       '',
       '',
       '',
-      `Total (${result.penagihanRows.length} Transaksi)`,
+      `Total (${sortedPenagihanRows.length} Transaksi)`,
       '',
       toCleanNumber(result.penagihanTunai),
       toCleanNumber(result.penagihanTransfer),

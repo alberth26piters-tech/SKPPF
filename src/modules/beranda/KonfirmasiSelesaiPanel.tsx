@@ -213,9 +213,9 @@ export function KonfirmasiSelesaiPanel({
               </span>
             </div>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Kontrol terpusat per <strong>No Faktur Induk</strong> khusus kasus pecahan multi-TT,
-              nilai lebih/barang bonus, atau faktur susulan dari Surat Jalan (faktur tunggal dengan
-              nilai TT pas otomatis dianggap selesai).
+              Kontrol terpusat per <strong>No Faktur Induk</strong> untuk faktur yang alokasi Tanda
+              Terimanya sudah mencapai <strong>Sisa Alokasi &le; Rp 0</strong> (pas maupun lebih)
+              tetapi belum dicentang <strong>Selesai</strong>, serta faktur susulan dari Surat Jalan.
             </p>
           </div>
         </div>
@@ -273,11 +273,11 @@ export function KonfirmasiSelesaiPanel({
             <div className="rounded-md border border-emerald-200 bg-emerald-50/50 px-4 py-6 text-center">
               <CheckCircle2 className="w-7 h-7 text-emerald-600 mx-auto mb-1.5" />
               <p className="text-xs font-semibold text-emerald-950">
-                Tidak ada Nomor Induk kasus khusus yang menunggu Konfirmasi Selesai
+                Tidak ada Nomor Induk yang menunggu Konfirmasi Selesai
               </p>
               <p className="text-[11px] text-emerald-800/80 mt-0.5">
-                Faktur normal tunggal dengan nilai TT pas otomatis dianggap selesai; semua faktur
-                pecahan multi-TT, nilai lebih/bonus, dan faktur susulan SJ telah dikonfirmasi.
+                Semua faktur dengan Sisa Alokasi Tanda Terima &le; Rp 0 dan faktur susulan Surat
+                Jalan sudah dikonfirmasi Selesai.
               </p>
             </div>
           ) : (

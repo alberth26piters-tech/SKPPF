@@ -25,14 +25,10 @@ export type KonfirmasiEntityType = 'tanda-terima' | 'faktur-menyusul' | 'penjual
 
 /**
  * Returns true if a parent Penjualan invoice (`noFaktur`) requires manual
- * "Konfirmasi Selesai" in the Beranda control panel (special cases only):
- * 1) Split invoice across multiple Tanda Terima (`ttCount > 1`), OR
- * 2) Total Tanda Terima manual nominal exceeds invoice value (`ttTotalManual > nilaiFaktur`, e.g., bonus / price diff), OR
- * 3) Linked to one or more Faktur Menyusul / Surat Jalan deliveries (`sjCount > 0`).
- *
- * Normal single-TT invoices whose manual nominal matches the invoice value exactly
- * (`ttCount === 1 && ttTotalManual === nilaiFaktur && sjCount === 0`) are automatically
- * considered complete without entering the manual confirmation queue.
+ * "Konfirmasi Selesai" (either via checkbox in Form ADD/Edit Tanda Terima
+ * or via the Beranda Monitoring & Peringatan panel):
+ * - Any invoice with Tanda Terima allocation (`ttCount > 0`)
+ * - Any invoice linked to Faktur Menyusul / Surat Jalan (`sjCount > 0`)
  */
 export function requiresManualKonfirmasiSelesai(params: {
   ttCount: number;
@@ -41,23 +37,8 @@ export function requiresManualKonfirmasiSelesai(params: {
   sjCount: number;
 }): boolean {
   if (params.sjCount > 0) return true;
-  if (params.ttCount > 1) return true;
-  if (params.ttCount > 0 && params.ttTotalManual > params.nilaiFaktur) return true;
+  if (params.ttCount > 0) return true;
   return false;
-}
-
-export function isNormalSingleTTAutoSelesai(params: {
-  ttCount: number;
-  ttTotalManual: number;
-  nilaiFaktur: number;
-  sjCount: number;
-}): boolean {
-  return (
-    params.sjCount === 0 &&
-    params.ttCount === 1 &&
-    params.nilaiFaktur > 0 &&
-    params.ttTotalManual === params.nilaiFaktur
-  );
 }
 
 export interface LockedInvoiceLookup {
@@ -458,24 +439,24 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
         return true;
       });
 
-    // Trigger rules for Tab 1 ("Perlu Konfirmasi Selesai") — SPECIAL CASES ONLY:
-    // Normal single-TT invoices where `totalManual === nilaiFaktur` & no SJ are automatically
-    // considered selesai and MUST NOT clutter the manual confirmation queue in Beranda.
-    // Queue includes ONLY parent `noFaktur` matching:
-    // (1) Faktur pecahan multi-TT (`ttCount > 1`) whose allocation reached/exceeded nilaiFaktur, OR
-    // (2) Nilai lebih / barang bonus (`ttTotalManual > nilaiFaktur`), OR
-    // (3) Faktur susulan dari Surat Jalan (`sjCount > 0`) whose delivery has no active pending.
-    const isSpecialTTCase =
+    // Trigger rules for Tab 1 ("Perlu Konfirmasi Selesai"):
+    // 1) ANY parent `noFaktur` whose Tanda Terima allocation has reached Sisa Alokasi <= 0
+    //    (exact match OR exceeding invoice value) AND has NOT yet been checked `Selesai`
+    //    during ADD/Edit Tanda Terima or in Beranda.
+    // 2) ANY parent `noFaktur` linked to Faktur Menyusul (SJ) without active pending goods
+    //    that has NOT yet been confirmed `Selesai`.
+    const triggeredByTT =
       ttCount > 0 &&
       ttTotalManual > 0 &&
-      (ttTotalManual >= nilaiFaktur || ttSisaAlokasi <= 0) &&
-      (ttCount > 1 || ttExcessNominal > 0);
-    const triggeredByTT = isSpecialTTCase;
+      (ttTotalManual >= nilaiFaktur || ttSisaAlokasi <= 0);
     const triggeredByFM = sjCount > 0 && !hasActivePendingFM;
 
     const specialReasons: string[] = [];
     if (ttCount > 1) specialReasons.push('Faktur Pecahan Multi-TT');
     if (ttExcessNominal > 0) specialReasons.push('Nilai Lebih / Bonus');
+    if (triggeredByTT && ttCount === 1 && ttExcessNominal === 0) {
+      specialReasons.push('Sisa Alokasi Rp 0 (Belum Centang Selesai)');
+    }
     if (sjCount > 0) specialReasons.push('Faktur Susulan (SJ)');
 
     const ringkasanTautan = buildRingkasanTautan({
@@ -514,8 +495,7 @@ export function buildKonfirmasiSelesaiDashboardData(params?: {
       return;
     }
 
-    // Exclude normal single-TT exact matches (`ttCount === 1 && ttTotalManual === nilaiFaktur && sjCount === 0`),
-    // brand-new unpulled invoices, and still-partial single-TT invoices.
+    // Exclude brand-new unpulled invoices and still-partial invoices (Sisa Alokasi > 0) without SJ.
     if (!triggeredByTT && !triggeredByFM) return;
 
     pendingParentFakturs.push(summaryItem);
@@ -710,9 +690,12 @@ export function setPenjualanConfirmedSelesai(params: {
 
   savePenjualanToStorage(updatedList);
 
-  // On Undo ("Batalkan Selesai"), also clear any stale child TT / FM flags on the same parent noFaktur
-  // so that the parent invoice number unlocks immediately in all pickers.
-  if (!params.confirmed) {
+  // Sync child Tanda Terima rows for the same parent `noFaktur` in BOTH directions:
+  // - On Confirm (`confirmed: true`): mark all child TT rows `isConfirmedSelesai: true` so the
+  //   Tanda Terima immediately leaves the "Tanda Terima Belum Selesai" tab.
+  // - On Undo (`confirmed: false`): clear all child TT & FM confirmation flags so the parent
+  //   invoice number unlocks immediately across all Tanda Terima & Delivery pickers.
+  {
     const ttList = loadTandaTerimaFromStorage();
     let ttChanged = false;
     const nextTT = ttList.map((tt) => {
@@ -721,23 +704,38 @@ export function setPenjualanConfirmedSelesai(params: {
         (targetFakturKey !== '' &&
           targetFakturKey !== '-' &&
           normInvoiceKey(tt.noFaktur) === targetFakturKey);
-      if (sameParent && isTandaTerimaConfirmedSelesai(tt)) {
+      if (!sameParent) return tt;
+
+      if (params.confirmed) {
+        if (isTandaTerimaConfirmedSelesai(tt)) return tt;
         ttChanged = true;
         return {
           ...tt,
-          isConfirmedSelesai: false,
-          isConfirmedTT: false,
-          status: 'Aktif / Berjalan',
-          confirmedSelesaiAt: undefined,
-          confirmedSelesaiBy: undefined,
+          isConfirmedSelesai: true,
+          isConfirmedTT: true,
+          status: 'Selesai',
+          confirmedSelesaiAt: nowIso,
+          confirmedSelesaiBy: actorName,
         };
       }
-      return tt;
+
+      if (!isTandaTerimaConfirmedSelesai(tt)) return tt;
+      ttChanged = true;
+      return {
+        ...tt,
+        isConfirmedSelesai: false,
+        isConfirmedTT: false,
+        status: 'Aktif / Berjalan',
+        confirmedSelesaiAt: undefined,
+        confirmedSelesaiBy: undefined,
+      };
     });
     if (ttChanged) {
       saveTandaTerimaToStorage(nextTT);
     }
+  }
 
+  if (!params.confirmed) {
     const dlvList = loadDeliveryFromStorage();
     let dlvChanged = false;
     const nextDlv = dlvList.map((dlv) => {
@@ -783,4 +781,163 @@ export function setPenjualanConfirmedSelesai(params: {
   });
 
   return { updatedList, target };
+}
+
+export interface TandaTerimaFakturSelesaiDecision {
+  penjualanId?: string;
+  noFaktur: string;
+  confirmed: boolean;
+}
+
+/**
+ * Batch-synchronize per-invoice `Status Selesai` checkboxes from Form ADD or Form Edit Tanda Terima
+ * onto parent `skppf_penjualan` documents AND sibling `skppf_tanda_terima` rows sharing the same `noFaktur`.
+ *
+ * Guarantees immediate consistency across:
+ * - Form ADD / Edit pickers (locked when `confirmed === true`)
+ * - Beranda Tab 1 ("Perlu Konfirmasi Selesai") & Tab 2 ("Sudah Dikonfirmasi Selesai")
+ * - Tab "Tanda Terima Belum Selesai"
+ * - Tutup Buku Periode cleanup rules
+ */
+export function syncTandaTerimaSelesaiFlagsToParents(params: {
+  decisions: TandaTerimaFakturSelesaiDecision[];
+  noTandaTerima: string;
+  actor: AuthSession | null;
+  currentTandaTerimaList?: TandaTerimaItem[];
+  logAudit?: boolean;
+}): {
+  updatedTandaTerimaList: TandaTerimaItem[];
+  updatedPenjualanList: PenjualanItem[];
+  confirmedFakturs: string[];
+  unconfirmedFakturs: string[];
+} {
+  const actorName = resolveActorName(params.actor);
+  const nowIso = new Date().toISOString();
+
+  // Deduplicate decisions by normalized faktur key (if any decision for a faktur is true, honor latest decision)
+  const decisionByPenjualanId = new Map<string, boolean>();
+  const decisionByFakturKey = new Map<string, { confirmed: boolean; noFaktur: string }>();
+
+  params.decisions.forEach((d) => {
+    const fk = normInvoiceKey(d.noFaktur);
+    if (d.penjualanId && d.penjualanId.trim()) {
+      decisionByPenjualanId.set(d.penjualanId.trim(), d.confirmed);
+    }
+    if (fk && fk !== '-') {
+      decisionByFakturKey.set(fk, { confirmed: d.confirmed, noFaktur: d.noFaktur.trim() });
+    }
+  });
+
+  const confirmedFakturs: string[] = [];
+  const unconfirmedFakturs: string[] = [];
+
+  // 1. Update parent `skppf_penjualan`
+  const penjualanList = loadPenjualanFromStorage();
+  let penjualanChanged = false;
+  const updatedPenjualanList: PenjualanItem[] = penjualanList.map((inv) => {
+    const fk = normInvoiceKey(inv.noFaktur);
+    const hasPidDecision = decisionByPenjualanId.has(inv.id);
+    const fkDecision = fk && fk !== '-' ? decisionByFakturKey.get(fk) : undefined;
+    if (!hasPidDecision && !fkDecision) return inv;
+
+    const targetConfirmed = hasPidDecision
+      ? Boolean(decisionByPenjualanId.get(inv.id))
+      : Boolean(fkDecision?.confirmed);
+    const currentlyConfirmed = isPenjualanConfirmedSelesai(inv);
+    if (targetConfirmed === currentlyConfirmed) return inv;
+
+    penjualanChanged = true;
+    if (targetConfirmed) {
+      confirmedFakturs.push(inv.noFaktur);
+      return {
+        ...inv,
+        isConfirmedSelesai: true,
+        isConfirmedFaktur: true,
+        status: 'Selesai',
+        confirmedSelesaiAt: nowIso,
+        confirmedSelesaiBy: actorName,
+      };
+    }
+
+    unconfirmedFakturs.push(inv.noFaktur);
+    return {
+      ...inv,
+      isConfirmedSelesai: false,
+      isConfirmedFaktur: false,
+      status: 'Aktif / Berjalan',
+      confirmedSelesaiAt: undefined,
+      confirmedSelesaiBy: undefined,
+    };
+  });
+
+  if (penjualanChanged) {
+    savePenjualanToStorage(updatedPenjualanList);
+  }
+
+  // 2. Sync sibling `skppf_tanda_terima` rows belonging to the same parent `noFaktur`
+  const ttSource = params.currentTandaTerimaList ?? loadTandaTerimaFromStorage();
+  let ttChanged = false;
+  const updatedTandaTerimaList: TandaTerimaItem[] = ttSource.map((tt) => {
+    const fk = normInvoiceKey(tt.noFaktur);
+    const hasPidDecision = Boolean(tt.penjualanId && decisionByPenjualanId.has(tt.penjualanId));
+    const fkDecision = fk && fk !== '-' ? decisionByFakturKey.get(fk) : undefined;
+    if (!hasPidDecision && !fkDecision) return tt;
+
+    const targetConfirmed = hasPidDecision
+      ? Boolean(decisionByPenjualanId.get(tt.penjualanId!))
+      : Boolean(fkDecision?.confirmed);
+    const currentlyConfirmed = isTandaTerimaConfirmedSelesai(tt);
+    if (targetConfirmed === currentlyConfirmed) return tt;
+
+    ttChanged = true;
+    if (targetConfirmed) {
+      return {
+        ...tt,
+        isConfirmedSelesai: true,
+        isConfirmedTT: true,
+        status: 'Selesai',
+        confirmedSelesaiAt: nowIso,
+        confirmedSelesaiBy: actorName,
+      };
+    }
+    return {
+      ...tt,
+      isConfirmedSelesai: false,
+      isConfirmedTT: false,
+      status: 'Aktif / Berjalan',
+      confirmedSelesaiAt: undefined,
+      confirmedSelesaiBy: undefined,
+    };
+  });
+
+  if (ttChanged) {
+    saveTandaTerimaToStorage(updatedTandaTerimaList);
+  }
+
+  if (params.logAudit !== false && (confirmedFakturs.length > 0 || unconfirmedFakturs.length > 0)) {
+    const parts: string[] = [];
+    if (confirmedFakturs.length > 0) {
+      parts.push(
+        `Dicentang Selesai (${confirmedFakturs.length} faktur: ${confirmedFakturs.slice(0, 5).join(', ')}${confirmedFakturs.length > 5 ? ', ...' : ''})`
+      );
+    }
+    if (unconfirmedFakturs.length > 0) {
+      parts.push(
+        `Dikembalikan Belum Selesai (${unconfirmedFakturs.length} faktur: ${unconfirmedFakturs.slice(0, 5).join(', ')}${unconfirmedFakturs.length > 5 ? ', ...' : ''})`
+      );
+    }
+    void recordAuditLog({
+      modul: 'Tanda Terima',
+      aksi: 'EDIT',
+      referensi: params.noTandaTerima || 'Sinkronisasi Status Selesai',
+      ringkasanPerubahan: `Sinkronisasi Status Selesai ke Nomor Induk Penjualan: ${parts.join(' | ')}`,
+    });
+  }
+
+  return {
+    updatedTandaTerimaList,
+    updatedPenjualanList,
+    confirmedFakturs,
+    unconfirmedFakturs,
+  };
 }
