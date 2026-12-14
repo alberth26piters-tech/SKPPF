@@ -12,6 +12,7 @@ import { loadPenjualanFromStorage } from './penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from './setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from './tandaTerimaStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
+import { buildGroupedPenagihanCreditCandidates } from '../utils/tandaTerimaRekapSetoran';
 
 export function loadSetoranPenagihanFromStorage(): SetoranPenagihanItem[] {
   try {
@@ -132,6 +133,7 @@ export function getCreditInvoiceCandidates(
         (dlv?.namaToko || '').trim() ||
         sp.namaToko;
       const resolvedNoTT =
+        (sp.noTandaTerima || '').trim() ||
         (dlv?.noTandaTerima || '').trim() ||
         (linkedTT?.noTandaTerima || '').trim() ||
         undefined;
@@ -190,4 +192,18 @@ export function getCreditInvoiceCandidates(
   });
 
   return candidates;
+}
+
+/**
+ * Grouped Credit candidates for Setoran Penagihan UI (`AddSetoranPenagihanDrawer`):
+ * Collapses `Tanda Terima Rekap` (new & legacy) into 1 compact candidate row per `noTandaTerima`
+ * while preserving legacy per-invoice settled Penagihan groups and `Tanda Terima Faktur` satuan.
+ */
+export function getGroupedCreditCandidatesForPenagihan(
+  existingPenagihan?: SetoranPenagihanItem[]
+): CreditInvoiceCandidate[] {
+  const penagihanList = existingPenagihan ?? loadSetoranPenagihanFromStorage();
+  const baseCandidates = getCreditInvoiceCandidates(penagihanList);
+  const tandaTerimaList = loadTandaTerimaFromStorage();
+  return buildGroupedPenagihanCreditCandidates(baseCandidates, penagihanList, tandaTerimaList);
 }

@@ -24,16 +24,23 @@ import {
   loadSetoranPenagihanFromStorage,
   saveSetoranPenagihanToStorage,
 } from '../../data/setoranPenagihanStorage';
+import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { diffAndLogRecordList } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import {
   computePelunasanTotal,
+  getPenagihanTagihanNominal,
   PenagihanSettlementField,
   SetoranPenagihanItem,
 } from '../../types/setoranPenagihan';
 import { exportLaporanSetoranPenagihanToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
+import {
+  buildDisplaySetoranPenagihanRows,
+  DisplaySetoranPenagihanRow,
+  expandDisplaySetoranPenagihanRow,
+} from '../../utils/tandaTerimaRekapSetoran';
 
 const SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }[] = [
   { key: 'retur', label: 'Retur' },
@@ -71,9 +78,9 @@ export function LaporanSetoranPenagihanModule() {
 
   // Table state — strictly hidden until user clicks Search
   const [hasSearched, setHasSearched] = useState<boolean>(false);
-  const [rows, setRows] = useState<SetoranPenagihanItem[]>([]);
+  const [rows, setRows] = useState<DisplaySetoranPenagihanRow[]>([]);
   const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [draftRows, setDraftRows] = useState<SetoranPenagihanItem[]>([]);
+  const [draftRows, setDraftRows] = useState<DisplaySetoranPenagihanRow[]>([]);
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
 
@@ -187,8 +194,10 @@ export function LaporanSetoranPenagihanModule() {
       return true;
     });
 
-    // Sort ascending by No Rekap, then No Faktur (multi-level natural sort)
-    const sorted = sortByNoRekapAndNoFaktur(filtered);
+    // Group Tanda Terima Rekap (baru & lama belum dilunasi per faktur) menjadi 1 baris per No TT,
+    // lalu sort ascending by No Rekap, then No Faktur (multi-level natural sort)
+    const grouped = buildDisplaySetoranPenagihanRows(filtered, loadTandaTerimaFromStorage());
+    const sorted = sortByNoRekapAndNoFaktur(grouped);
 
     setIsEditing(false);
     setDraftRows([]);
@@ -219,7 +228,7 @@ export function LaporanSetoranPenagihanModule() {
   const totals = useMemo(() => {
     return activeRows.reduce(
       (acc, row) => {
-        const jumlahTagihan = Number(row.sisaSebelumSetor) || 0;
+        const jumlahTagihan = getPenagihanTagihanNominal(row);
         const disetor = computePelunasanTotal(row);
         const saldo = jumlahTagihan - disetor;
         acc.jumlahTagihan += jumlahTagihan;
@@ -234,6 +243,15 @@ export function LaporanSetoranPenagihanModule() {
       { jumlahTagihan: 0, retur: 0, tunai: 0, transfer: 0, cek: 0, aje: 0, saldo: 0 }
     );
   }, [activeRows]);
+
+  const totalFakturCount = useMemo(
+    () =>
+      activeRows.reduce(
+        (sum, row) => sum + (row.isTTRekapGroup ? row.fakturCount ?? row.memberFakturs?.length ?? 1 : 1),
+        0
+      ),
+    [activeRows]
+  );
 
   const handleStartEdit = () => {
     if (!canEditOperational || !hasSearched || rows.length === 0) return;
@@ -252,13 +270,14 @@ export function LaporanSetoranPenagihanModule() {
 
   const handleSaveEdit = () => {
     if (!canEditOperational) return;
-    const sanitized: SetoranPenagihanItem[] = draftRows.map((row) => {
+    const sanitizedDisplayRows: DisplaySetoranPenagihanRow[] = draftRows.map((row) => {
       const retur = Math.max(0, Math.round(Number(row.retur) || 0));
       const tunai = Math.max(0, Math.round(Number(row.tunai) || 0));
       const transfer = Math.max(0, Math.round(Number(row.transfer) || 0));
       const cek = Math.max(0, Math.round(Number(row.cek) || 0));
       const aje = Math.round(Number(row.aje) || 0);
       const jumlahDisetor = retur + tunai + transfer + cek + aje;
+      const targetTagihan = getPenagihanTagihanNominal(row);
 
       return {
         ...row,
@@ -270,15 +289,26 @@ export function LaporanSetoranPenagihanModule() {
         cek,
         aje,
         jumlahDisetor,
-        saldoAkhir: Math.max(0, (Number(row.sisaSebelumSetor) || 0) - jumlahDisetor),
+        saldoAkhir: targetTagihan - jumlahDisetor,
       };
     });
 
-    // Merge edited rows & explicit deletions back into skppf_setoran_penagihan safely
+    // Merge edited rows & explicit deletions back into skppf_setoran_penagihan safely.
+    // For 1-row Tanda Terima Rekap groups, expand exact settlement values back to all member invoices.
     const deletedSet = new Set(canDeleteData ? deletedIds : []);
     const updatedById = new Map<string, SetoranPenagihanItem>();
-    sanitized.forEach((item) => {
-      updatedById.set(item.id, item);
+    const syncedDisplayRows: DisplaySetoranPenagihanRow[] = sanitizedDisplayRows.map((item) => {
+      const expanded = expandDisplaySetoranPenagihanRow(item);
+      expanded.forEach((child) => {
+        updatedById.set(child.id, child);
+      });
+      if (item.isTTRekapGroup) {
+        return {
+          ...item,
+          memberRows: expanded,
+        };
+      }
+      return item;
     });
 
     const latestStored = loadSetoranPenagihanFromStorage();
@@ -299,15 +329,18 @@ export function LaporanSetoranPenagihanModule() {
     diffAndLogRecordList({
       modul: 'Setoran Penagihan',
       beforeItems: rows,
-      afterItems: sanitized,
+      afterItems: syncedDisplayRows,
       getId: (r) => r.id,
-      getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+      getReferensi: (r) =>
+        r.isTTRekapGroup
+          ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount ?? r.memberFakturs?.length ?? 1} Faktur Rekap · ${r.namaToko})`
+          : `${r.noFaktur} (${r.namaToko})`,
       fields: LAP_SETORAN_PENAGIHAN_AUDIT_FIELDS,
       formatDeletedSummary: (r) =>
         `Setoran penagihan dihapus via Laporan (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic}; Disetor: ${formatNominal(computePelunasanTotal(r))})`,
     });
     setAllStoredItems(merged);
-    setRows(sanitized);
+    setRows(syncedDisplayRows);
     setDraftRows([]);
     setDeletedIds([]);
     setSmartTunaiIds(new Set());
@@ -315,7 +348,7 @@ export function LaporanSetoranPenagihanModule() {
 
     const deletedMsg =
       deletedSet.size > 0
-        ? ` (${deletedSet.size} baris dihapus — sisa piutang di List Kredit & Laporan LK otomatis diperbarui)`
+        ? ` (${deletedSet.size} faktur dihapus — sisa piutang di List Kredit & Laporan LK otomatis diperbarui)`
         : '';
     triggerNotice(
       `Perubahan Laporan Setoran Penagihan berhasil disimpan ke penyimpanan${deletedMsg}.`
@@ -342,13 +375,13 @@ export function LaporanSetoranPenagihanModule() {
     setDraftRows((prev) =>
       prev.map((row) => {
         if (row.id !== id) return row;
-        const next: SetoranPenagihanItem = { ...row, [field]: value };
+        const next: DisplaySetoranPenagihanRow = { ...row, [field]: value };
 
         if (isExceptionField) {
           const num = Number(value) || 0;
           const oldVal = Number(row[field]) || 0;
           const oldTunai = Number(row.tunai) || 0;
-          const targetTotal = Number(row.sisaSebelumSetor) || 0;
+          const targetTotal = getPenagihanTagihanNominal(row);
           const oldSaldo = targetTotal - computePelunasanTotal(row);
 
           if (isSmartRow) {
@@ -367,7 +400,7 @@ export function LaporanSetoranPenagihanModule() {
         return {
           ...next,
           jumlahDisetor,
-          saldoAkhir: (Number(next.sisaSebelumSetor) || 0) - jumlahDisetor,
+          saldoAkhir: getPenagihanTagihanNominal(next) - jumlahDisetor,
         };
       })
     );
@@ -383,14 +416,15 @@ export function LaporanSetoranPenagihanModule() {
     setDraftRows((prev) =>
       prev.map((row) => {
         if (row.id !== id) return row;
-        const currentSaldo = (Number(row.sisaSebelumSetor) || 0) - computePelunasanTotal(row);
+        const targetTotal = getPenagihanTagihanNominal(row);
+        const currentSaldo = targetTotal - computePelunasanTotal(row);
         const nextTunai = Math.max(0, (Number(row.tunai) || 0) + currentSaldo);
         const next = { ...row, tunai: nextTunai };
         const jumlahDisetor = computePelunasanTotal(next);
         return {
           ...next,
           jumlahDisetor,
-          saldoAkhir: (Number(next.sisaSebelumSetor) || 0) - jumlahDisetor,
+          saldoAkhir: targetTotal - jumlahDisetor,
         };
       })
     );
@@ -402,7 +436,7 @@ export function LaporanSetoranPenagihanModule() {
     const nextSmart = new Set(smartTunaiIds);
 
     const updated = draftRows.map((row) => {
-      const targetTotal = Number(row.sisaSebelumSetor) || 0;
+      const targetTotal = getPenagihanTagihanNominal(row);
       const currentSaldo = targetTotal - computePelunasanTotal(row);
       if (currentSaldo > 0) {
         filledCount += 1;
@@ -426,8 +460,8 @@ export function LaporanSetoranPenagihanModule() {
     setDraftRows(updated);
     triggerNotice(
       filledCount > 0
-        ? `${filledCount} faktur penagihan otomatis diisi lunas Tunai (Saldo = 0). Edit kolom Transfer/Retur/Cek untuk pengecualian.`
-        : 'Seluruh faktur pada hasil pencarian ini sudah lunas penuh (Saldo = 0).'
+        ? `${filledCount} baris penagihan otomatis diisi lunas Tunai (Saldo = 0). Edit kolom Transfer/Retur/Cek untuk pengecualian.`
+        : 'Seluruh transaksi pada hasil pencarian ini sudah lunas penuh (Saldo = 0).'
     );
   };
 
@@ -443,16 +477,28 @@ export function LaporanSetoranPenagihanModule() {
         cek: 0,
         aje: 0,
         jumlahDisetor: 0,
-        saldoAkhir: Number(row.sisaSebelumSetor) || 0,
+        saldoAkhir: getPenagihanTagihanNominal(row),
       }))
     );
-    triggerNotice(`Seluruh nominal pelunasan (${draftRows.length} faktur) direset ke 0.`);
+    triggerNotice(`Seluruh nominal pelunasan (${draftRows.length} baris) direset ke 0.`);
   };
 
   const handleDeleteDraftRow = (id: string) => {
     if (!canDeleteData) return;
+    const target = draftRows.find((row) => row.id === id);
+    const idsToDelete =
+      target?.isTTRekapGroup && target.memberRowIds && target.memberRowIds.length > 0
+        ? target.memberRowIds
+        : [id];
+
     setDraftRows((prev) => prev.filter((row) => row.id !== id));
-    setDeletedIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setDeletedIds((prev) => {
+      const next = [...prev];
+      idsToDelete.forEach((memberId) => {
+        if (!next.includes(memberId)) next.push(memberId);
+      });
+      return next;
+    });
     setSmartTunaiIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
@@ -481,7 +527,9 @@ export function LaporanSetoranPenagihanModule() {
           <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
             {hasSearched ? (
               <>
-                {activeRows.length} transaksi ditemukan
+                {totalFakturCount > activeRows.length
+                  ? `${activeRows.length} baris (${totalFakturCount} faktur) ditemukan`
+                  : `${activeRows.length} transaksi ditemukan`}
                 <span aria-hidden="true" className="mx-1.5">·</span>
                 Jumlah Tagihan Rp {formatNominal(totals.jumlahTagihan)}
                 <span aria-hidden="true" className="mx-1.5">·</span>
@@ -756,8 +804,8 @@ export function LaporanSetoranPenagihanModule() {
                     <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-24">
                       Divisi
                     </th>
-                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
-                      No Faktur
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-44">
+                      No Faktur / No TT
                     </th>
                     <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap min-w-[160px]">
                       Nama Toko
@@ -804,7 +852,7 @@ export function LaporanSetoranPenagihanModule() {
                     </tr>
                   ) : (
                     paginatedRows.map((row, idx) => {
-                      const jumlahTagihan = Number(row.sisaSebelumSetor) || 0;
+                      const jumlahTagihan = getPenagihanTagihanNominal(row);
                       const disetor = computePelunasanTotal(row);
                       const saldo = jumlahTagihan - disetor;
 
@@ -860,13 +908,43 @@ export function LaporanSetoranPenagihanModule() {
                             {row.divisi}
                           </td>
 
-                          {/* 4. No Faktur */}
-                          <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums font-medium text-slate-900">
-                            {row.noFaktur}
+                          {/* 4. No Faktur / No TT */}
+                          <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono tabular-nums font-medium text-slate-900">
+                                {row.isTTRekapGroup
+                                  ? row.noTandaTerima || row.noFaktur
+                                  : row.noFaktur}
+                              </span>
+                              {row.isTTRekapGroup && (
+                                <span
+                                  title={
+                                    row.memberFakturs && row.memberFakturs.length > 0
+                                      ? `Rincian faktur: ${row.memberFakturs.join(', ')}`
+                                      : undefined
+                                  }
+                                  className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded"
+                                >
+                                  {row.fakturCount ?? row.memberFakturs?.length ?? 1} Faktur Rekap
+                                </span>
+                              )}
+                            </div>
+                            {row.isTTRekapGroup && row.noRekap && row.noRekap !== '-' && (
+                              <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                                Rekap {row.noRekap}
+                              </div>
+                            )}
                           </td>
 
                           {/* 5. Nama Toko */}
-                          <td className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900">
+                          <td
+                            title={
+                              row.isTTRekapGroup && row.allStoresLabel
+                                ? row.allStoresLabel
+                                : undefined
+                            }
+                            className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900"
+                          >
                             {row.namaToko}
                           </td>
 
@@ -1009,7 +1087,9 @@ export function LaporanSetoranPenagihanModule() {
                 <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
                   <tr>
                     <td colSpan={5} className="px-2.5 py-2.5 text-right border-r border-slate-200">
-                      Total ({activeRows.length} Faktur)
+                      {totalFakturCount > activeRows.length
+                        ? `Total (${activeRows.length} Baris · ${totalFakturCount} Faktur)`
+                        : `Total (${activeRows.length} Faktur)`}
                     </td>
                     <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">
                       {formatNominal(totals.jumlahTagihan)}

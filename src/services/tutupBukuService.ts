@@ -594,6 +594,7 @@ function buildTutupBukuPlan(
   //     AND financially settled/lunas before the chain may be deleted by Tutup Buku.
   const deliveriesByTTId = new Map<string, DeliveryItem[]>();
   const deliveriesByTTFakturKey = new Map<string, DeliveryItem[]>();
+  const legacyRegularDeliveriesByFaktur = new Map<string, DeliveryItem[]>();
   deliveryList.forEach((dlv) => {
     if (dlv.tandaTerimaId) {
       const arr = deliveriesByTTId.get(dlv.tandaTerimaId) ?? [];
@@ -607,6 +608,19 @@ function buildTutupBukuPlan(
       const arr = deliveriesByTTFakturKey.get(comp) ?? [];
       arr.push(dlv);
       deliveriesByTTFakturKey.set(comp, arr);
+    }
+    if (
+      !dlv.tandaTerimaId &&
+      (!noTT || noTT === '-') &&
+      dlvFk &&
+      dlvFk !== '-' &&
+      !isKanvasParentDelivery(dlv) &&
+      !isFakturMenyusulDelivery(dlv) &&
+      !isMergedDelivery(dlv)
+    ) {
+      const arr = legacyRegularDeliveriesByFaktur.get(dlvFk) ?? [];
+      arr.push(dlv);
+      legacyRegularDeliveriesByFaktur.set(dlvFk, arr);
     }
   });
 
@@ -658,7 +672,10 @@ function buildTutupBukuPlan(
     const noTT = normInvoiceKey(tt.noTandaTerima);
     const comp = noTT && noTT !== '-' && fk && fk !== '-' ? `${noTT}::${fk}` : '';
     const linkedDeliveries =
-      deliveriesByTTId.get(tt.id) ?? (comp ? deliveriesByTTFakturKey.get(comp) : undefined) ?? [];
+      deliveriesByTTId.get(tt.id) ??
+      (comp ? deliveriesByTTFakturKey.get(comp) : undefined) ??
+      (fk ? legacyRegularDeliveriesByFaktur.get(fk) : undefined) ??
+      [];
 
     const ttSettled =
       linkedDeliveries.length > 0 && linkedDeliveries.every((dlv) => isDeliveryRowFinanciallySettled(dlv));

@@ -6,7 +6,7 @@ import {
 } from '../../components/SelectedRowsBulkBar';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import { loadMasterKas } from '../../data/masterDataStorage';
-import { getCreditInvoiceCandidates } from '../../data/setoranPenagihanStorage';
+import { getGroupedCreditCandidatesForPenagihan } from '../../data/setoranPenagihanStorage';
 import {
   computePelunasanTotal,
   CreditInvoiceCandidate,
@@ -14,6 +14,7 @@ import {
   SetoranPenagihanItem,
 } from '../../types/setoranPenagihan';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
+import { distributeSetoranPenagihanToMembers } from '../../utils/tandaTerimaRekapSetoran';
 
 interface AddSetoranPenagihanDrawerProps {
   open: boolean;
@@ -40,6 +41,10 @@ interface StagedPenagihanRow {
   aje: number;
   kas: string;
   keterangan: string;
+  isTTRekap?: boolean;
+  fakturCount?: number;
+  memberFakturs?: string[];
+  memberCredits?: CreditInvoiceCandidate[];
 }
 
 interface InlineFeedback {
@@ -91,7 +96,7 @@ export function AddSetoranPenagihanDrawer({
     if (!open) return;
     const kasList = loadMasterKas();
     setMasterKas(kasList);
-    setCreditCandidates(getCreditInvoiceCandidates(existingItems));
+    setCreditCandidates(getGroupedCreditCandidatesForPenagihan(existingItems));
     setTglSetor(getTodayISO());
     setPic('');
     setKas(kasList[0] ?? '');
@@ -154,7 +159,8 @@ export function AddSetoranPenagihanDrawer({
           (c.noTandaTerima || '').toLowerCase().includes(q) ||
           c.namaToko.toLowerCase().includes(q) ||
           c.divisi.toLowerCase().includes(q) ||
-          c.noRekap.toLowerCase().includes(q)
+          c.noRekap.toLowerCase().includes(q) ||
+          (c.memberFakturs?.some((f) => f.toLowerCase().includes(q)) ?? false)
         );
       })
       .slice(0, 30);
@@ -259,6 +265,10 @@ export function AddSetoranPenagihanDrawer({
       aje: 0,
       kas: kas.trim(),
       keterangan: defaultKeterangan.trim(),
+      isTTRekap: candidate.isTTRekap,
+      fakturCount: candidate.fakturCount,
+      memberFakturs: candidate.memberFakturs,
+      memberCredits: candidate.memberCredits,
     };
 
     setStagedRows((prev) => [...prev, newRow]);
@@ -302,6 +312,7 @@ export function AddSetoranPenagihanDrawer({
       unpaidCreditInvoices.find(
         (c) =>
           c.noFaktur.trim().toLowerCase() === q ||
+          (c.noTandaTerima || '').trim().toLowerCase() === q ||
           formatSuggestionLabel(c).toLowerCase() === q
       ) ??
       (filteredSuggestions.length === 1 ? filteredSuggestions[0] : undefined);
@@ -659,9 +670,38 @@ export function AddSetoranPenagihanDrawer({
       }
     }
 
-    const created: SetoranPenagihanItem[] = stagedRows.map((row) => {
+    const created: SetoranPenagihanItem[] = [];
+    stagedRows.forEach((row) => {
+      if (row.isTTRekap && row.memberCredits && row.memberCredits.length > 0) {
+        const distributed = distributeSetoranPenagihanToMembers({
+          members: row.memberCredits.map((mc) => ({
+            deliveryId: mc.deliveryId,
+            divisi: mc.divisi,
+            noRekap: mc.noRekap,
+            noFaktur: mc.noFaktur,
+            tglFaktur: mc.tglFaktur,
+            namaToko: mc.namaToko,
+            kreditAwal: mc.nominalKredit,
+            sisaSebelumSetor: mc.sisaKredit,
+          })),
+          rekapGroupId: generateId('spg-grp'),
+          noTandaTerima: (row.noTandaTerima || row.noFaktur).trim(),
+          tglSetor,
+          pic: pic.trim(),
+          kas: row.kas.trim(),
+          keterangan: (row.keterangan || defaultKeterangan).trim(),
+          retur: row.retur,
+          tunai: row.tunai,
+          transfer: row.transfer,
+          cek: row.cek,
+          aje: row.aje,
+        });
+        created.push(...distributed);
+        return;
+      }
+
       const jumlahDisetor = computePelunasanTotal(row);
-      return {
+      created.push({
         id: generateId('spg'),
         deliveryId: row.deliveryId,
         divisi: row.divisi,
@@ -683,7 +723,7 @@ export function AddSetoranPenagihanDrawer({
         jumlahDisetor,
         saldoAkhir: row.sisaKredit - jumlahDisetor,
         keterangan: (row.keterangan || defaultKeterangan).trim(),
-      };
+      });
     });
 
     onSave(created);
@@ -908,13 +948,19 @@ export function AddSetoranPenagihanDrawer({
                               <div className="text-xs font-medium text-slate-900 font-mono truncate">
                                 {label}
                               </div>
-                              <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                                {candidate.noTandaTerima && (
-                                  <span className="font-mono font-semibold text-blue-700">
-                                    TT: {candidate.noTandaTerima} ·{' '}
+                              <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums flex flex-wrap items-center gap-1">
+                                {candidate.isTTRekap ? (
+                                  <span className="inline-block px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                    {candidate.fakturCount || candidate.memberFakturs?.length || 1} Faktur Rekap
                                   </span>
-                                )}
-                                Rekap: {candidate.noRekap} · Kredit Awal: Rp {formatNominal(candidate.nominalKredit)}
+                                ) : candidate.noTandaTerima ? (
+                                  <span className="font-mono font-semibold text-blue-700">
+                                    TT: {candidate.noTandaTerima} ·
+                                  </span>
+                                ) : null}
+                                <span>
+                                  Rekap: {candidate.noRekap} · Kredit Awal: Rp {formatNominal(candidate.nominalKredit)}
+                                </span>
                                 {candidate.totalDilunasi > 0 && (
                                   <span>
                                     {' '}· Sudah dibayar: Rp {formatNominal(candidate.totalDilunasi)}
@@ -1086,11 +1132,27 @@ export function AddSetoranPenagihanDrawer({
                             </td>
 
                             <td className="px-2.5 py-2 border-r border-slate-200">
-                              <div className="font-mono font-semibold text-slate-900 whitespace-nowrap">
-                                {row.noFaktur}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`font-mono font-semibold whitespace-nowrap ${
+                                    row.isTTRekap ? 'text-indigo-950' : 'text-slate-900'
+                                  }`}
+                                  title={
+                                    row.memberFakturs?.length
+                                      ? `Anggota Faktur (${row.memberFakturs.length}): ${row.memberFakturs.join(', ')}`
+                                      : undefined
+                                  }
+                                >
+                                  {row.noFaktur}
+                                </span>
+                                {row.isTTRekap && (
+                                  <span className="inline-block px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200 whitespace-nowrap">
+                                    {row.fakturCount || row.memberFakturs?.length || 1} Faktur Rekap
+                                  </span>
+                                )}
                               </div>
-                              <div className="text-[11px] text-slate-500 truncate max-w-[180px]">
-                                {row.noTandaTerima ? `TT: ${row.noTandaTerima} · ` : ''}
+                              <div className="text-[11px] text-slate-500 truncate max-w-[220px]">
+                                {!row.isTTRekap && row.noTandaTerima ? `TT: ${row.noTandaTerima} · ` : ''}
                                 {row.divisi} · {row.namaToko}
                               </div>
                             </td>

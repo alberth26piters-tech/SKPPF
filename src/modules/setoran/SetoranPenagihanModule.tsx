@@ -36,6 +36,7 @@ import {
   loadSetoranPenagihanFromStorage,
   saveSetoranPenagihanToStorage,
 } from '../../data/setoranPenagihanStorage';
+import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import {
   diffAndLogRecordList,
   recordAuditLog,
@@ -51,6 +52,11 @@ import {
 import { exportSetoranPenagihanToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
+import {
+  buildDisplaySetoranPenagihanRows,
+  DisplaySetoranPenagihanRow,
+  expandDisplaySetoranPenagihanRow,
+} from '../../utils/tandaTerimaRekapSetoran';
 import { AddSetoranPenagihanDrawer } from './AddSetoranPenagihanDrawer';
 
 const YELLOW_SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }[] = [
@@ -114,7 +120,7 @@ export function SetoranPenagihanModule() {
 
   // Edit / Save mode
   const [isEditing, setIsEditing] = useState(false);
-  const [draftItems, setDraftItems] = useState<SetoranPenagihanItem[]>([]);
+  const [draftItems, setDraftItems] = useState<DisplaySetoranPenagihanRow[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [bulkKasValue, setBulkKasValue] = useState('');
@@ -137,7 +143,12 @@ export function SetoranPenagihanModule() {
     }, 3400);
   };
 
-  const activeSource = isEditing ? draftItems : items;
+  const displayItems = useMemo(
+    () => buildDisplaySetoranPenagihanRows(items, loadTandaTerimaFromStorage()),
+    [items]
+  );
+
+  const activeSource = isEditing ? draftItems : displayItems;
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor & PIC terpilih
   const { picOptions, divisiOptions } = useMemo(() => {
@@ -200,10 +211,12 @@ export function SetoranPenagihanModule() {
           (row.noTandaTerima || '').toLowerCase().includes(q) ||
           (row.noRekap || '').toLowerCase().includes(q) ||
           row.namaToko.toLowerCase().includes(q) ||
+          (row.allStoresLabel || '').toLowerCase().includes(q) ||
           row.pic.toLowerCase().includes(q) ||
           row.divisi.toLowerCase().includes(q) ||
           (row.kas || '').toLowerCase().includes(q) ||
-          (row.keterangan || '').toLowerCase().includes(q);
+          (row.keterangan || '').toLowerCase().includes(q) ||
+          (row.memberFakturs?.some((f) => f.toLowerCase().includes(q)) ?? false);
         if (!matches) return false;
       }
 
@@ -346,7 +359,7 @@ export function SetoranPenagihanModule() {
 
   const handleStartEdit = () => {
     setMasterKas(loadMasterKas());
-    setDraftItems(items.map((row) => ({ ...row })));
+    setDraftItems(displayItems.map((row) => ({ ...row })));
     setSmartTunaiIds(new Set());
     setSelectedRowIds(new Set());
     setBulkKasValue('');
@@ -362,7 +375,7 @@ export function SetoranPenagihanModule() {
   };
 
   const handleSaveEdit = () => {
-    const sanitized: SetoranPenagihanItem[] = draftItems.map((row) => {
+    const sanitizedDisplayDrafts: DisplaySetoranPenagihanRow[] = draftItems.map((row) => {
       const retur = Math.max(0, Math.round(Number(row.retur) || 0));
       const tunai = Math.max(0, Math.round(Number(row.tunai) || 0));
       const transfer = Math.max(0, Math.round(Number(row.transfer) || 0));
@@ -386,15 +399,22 @@ export function SetoranPenagihanModule() {
       };
     });
 
-    const deletedCount = Math.max(0, items.length - sanitized.length);
-    setItems(sanitized);
-    saveSetoranPenagihanToStorage(sanitized);
+    const expandedStorageItems: SetoranPenagihanItem[] = sanitizedDisplayDrafts.flatMap((row) =>
+      expandDisplaySetoranPenagihanRow(row)
+    );
+
+    const deletedDisplayCount = Math.max(0, displayItems.length - sanitizedDisplayDrafts.length);
+    setItems(expandedStorageItems);
+    saveSetoranPenagihanToStorage(expandedStorageItems);
     diffAndLogRecordList({
       modul: 'Setoran Penagihan',
-      beforeItems: items,
-      afterItems: sanitized,
+      beforeItems: displayItems,
+      afterItems: sanitizedDisplayDrafts,
       getId: (r) => r.id,
-      getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+      getReferensi: (r) =>
+        r.isTTRekapGroup
+          ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount || r.memberFakturs?.length || 1} Faktur Rekap · ${r.namaToko})`
+          : `${r.noFaktur} (${r.namaToko})`,
       fields: SETORAN_PENAGIHAN_AUDIT_FIELDS,
       formatDeletedSummary: (r) =>
         `Setoran penagihan dihapus (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic}; Disetor: ${formatNominal(computePelunasanTotal(r))})`,
@@ -405,8 +425,8 @@ export function SetoranPenagihanModule() {
     setBulkKasValue('');
     setIsEditing(false);
     triggerNotice(
-      deletedCount > 0
-        ? `Perubahan Setoran Penagihan disimpan (${deletedCount} baris dihapus — sisa piutang di List Kredit & Laporan LK otomatis diperbarui).`
+      deletedDisplayCount > 0
+        ? `Perubahan Setoran Penagihan disimpan (${deletedDisplayCount} baris dihapus — sisa piutang di List Kredit & Laporan LK otomatis diperbarui).`
         : 'Perubahan data Setoran Penagihan berhasil disimpan.'
     );
   };
@@ -431,7 +451,7 @@ export function SetoranPenagihanModule() {
     setDraftItems((prev) =>
       prev.map((row) => {
         if (row.id !== id) return row;
-        const next: SetoranPenagihanItem = { ...row, [field]: value };
+        const next: DisplaySetoranPenagihanRow = { ...row, [field]: value };
         const targetTotal = getPenagihanTagihanNominal(row);
 
         if (isExceptionField) {
@@ -547,7 +567,7 @@ export function SetoranPenagihanModule() {
           ? (Number(row.aje) || 0) + currentSaldo
           : Math.max(0, (Number(row[targetField]) || 0) + currentSaldo);
 
-      const nextRow: SetoranPenagihanItem = {
+      const nextRow: DisplaySetoranPenagihanRow = {
         ...row,
         [targetField]: nextTargetVal,
       };
@@ -651,7 +671,7 @@ export function SetoranPenagihanModule() {
       if (target === 'tunai') nextSmart.add(row.id);
       else nextSmart.delete(row.id);
 
-      const nextRow: SetoranPenagihanItem = {
+      const nextRow: DisplaySetoranPenagihanRow = {
         ...row,
         retur: existingRetur,
         tunai: 0,
@@ -760,10 +780,19 @@ export function SetoranPenagihanModule() {
       }
     }
     if (isEditing) {
-      setDraftItems(updated.map((row) => ({ ...row })));
+      setDraftItems(
+        buildDisplaySetoranPenagihanRows(updated, loadTandaTerimaFromStorage()).map((row) => ({
+          ...row,
+        }))
+      );
     }
     setCurrentPage(1);
-    triggerNotice(`${newEntries.length} setoran penagihan berhasil disimpan.`);
+    const hasGroupedNew = newEntries.some((e) => e.isTTRekapGrouped === true);
+    triggerNotice(
+      hasGroupedNew
+        ? `Setoran penagihan (${newEntries.length} faktur induk) berhasil disimpan & disinkronkan.`
+        : `${newEntries.length} setoran penagihan berhasil disimpan.`
+    );
   };
 
   const colCount = 14 + (isEditing ? 1 : 0) + (isEditing && canDeleteData ? 1 : 0);
@@ -950,9 +979,9 @@ export function SetoranPenagihanModule() {
             {isEditing ? (
               <span className="text-amber-800 font-medium">
                 Mode Edit aktif — edit langsung kolom kuning, Kas, Tgl Setor, PIC, atau Keterangan (double-click Tunai/Transfer untuk isi sisa Saldo).
-                {canDeleteData && items.length > draftItems.length && (
+                {canDeleteData && displayItems.length > draftItems.length && (
                   <strong className="ml-1.5 text-red-700">
-                    ({items.length - draftItems.length} baris akan dihapus saat Save)
+                    ({displayItems.length - draftItems.length} baris akan dihapus saat Save)
                   </strong>
                 )}
               </span>
@@ -960,8 +989,8 @@ export function SetoranPenagihanModule() {
               <span className="inline-flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-400" />
                 {canEditOperational
-                  ? `Read-only · Menampilkan ${filteredItems.length} dari ${items.length} data · Klik Edit untuk ubah pelunasan`
-                  : `Mode Viewer (Read-only) · Menampilkan ${filteredItems.length} dari ${items.length} data`}
+                  ? `Read-only · Menampilkan ${filteredItems.length} dari ${displayItems.length} data · Klik Edit untuk ubah pelunasan`
+                  : `Mode Viewer (Read-only) · Menampilkan ${filteredItems.length} dari ${displayItems.length} data`}
               </span>
             )}
           </div>
@@ -1031,7 +1060,7 @@ export function SetoranPenagihanModule() {
                 <button
                   type="button"
                   onClick={handleStartEdit}
-                  disabled={items.length === 0}
+                  disabled={displayItems.length === 0}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5" />
@@ -1083,8 +1112,8 @@ export function SetoranPenagihanModule() {
                 <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-32">
                   PIC
                 </th>
-                <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-36">
-                  No Faktur
+                <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-40">
+                  No Faktur / No TT
                 </th>
                 <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[165px]">
                   Nama Toko
@@ -1237,27 +1266,70 @@ export function SetoranPenagihanModule() {
                         )}
                       </td>
 
-                      {/* 4. No Faktur (+ sub-teks No TT / Tgl Faktur / No Rekap) */}
+                      {/* 4. No Faktur / No TT (+ badge Rekap / sub-teks Tgl Faktur / No Rekap) */}
                       <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap">
-                        <div className="font-mono tabular-nums font-medium text-slate-900">
-                          {row.noFaktur}
-                        </div>
-                        {row.noTandaTerima && (
-                          <div className="text-[10px] font-mono tabular-nums font-semibold text-blue-700 mt-0.5">
-                            TT: {row.noTandaTerima}
+                        {row.isTTRekapGroup ? (
+                          <div className="flex flex-col items-start gap-0.5">
+                            <div
+                              className="font-mono tabular-nums font-semibold text-indigo-950"
+                              title={
+                                row.memberFakturs?.length
+                                  ? `Anggota Faktur (${row.memberFakturs.length}): ${row.memberFakturs.join(', ')}`
+                                  : undefined
+                              }
+                            >
+                              {row.noTandaTerima || row.noFaktur}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                title={
+                                  row.memberFakturs?.length
+                                    ? `Anggota Faktur: ${row.memberFakturs.join(', ')}`
+                                    : undefined
+                                }
+                                className="inline-block px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200"
+                              >
+                                {row.fakturCount || row.memberFakturs?.length || 1} Faktur Rekap
+                              </span>
+                              {hasRekap && (
+                                <span className="text-[10px] font-mono tabular-nums text-slate-400">
+                                  Rekap: {row.noRekap}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                        )}
-                        {(resolvedTglFaktur || hasRekap) && (
-                          <div className="text-[10px] font-mono tabular-nums text-slate-400 mt-0.5">
-                            {resolvedTglFaktur ? `Faktur: ${formatDateDDMMYYYY(resolvedTglFaktur)}` : ''}
-                            {resolvedTglFaktur && hasRekap ? ' · ' : ''}
-                            {hasRekap ? `Rekap: ${row.noRekap}` : ''}
-                          </div>
+                        ) : (
+                          <>
+                            <div className="font-mono tabular-nums font-medium text-slate-900">
+                              {row.noFaktur}
+                            </div>
+                            {row.noTandaTerima && (
+                              <div className="text-[10px] font-mono tabular-nums font-semibold text-blue-700 mt-0.5">
+                                TT: {row.noTandaTerima}
+                              </div>
+                            )}
+                            {(resolvedTglFaktur || hasRekap) && (
+                              <div className="text-[10px] font-mono tabular-nums text-slate-400 mt-0.5">
+                                {resolvedTglFaktur
+                                  ? `Faktur: ${formatDateDDMMYYYY(resolvedTglFaktur)}`
+                                  : ''}
+                                {resolvedTglFaktur && hasRekap ? ' · ' : ''}
+                                {hasRekap ? `Rekap: ${row.noRekap}` : ''}
+                              </div>
+                            )}
+                          </>
                         )}
                       </td>
 
                       {/* 5. Nama Toko */}
-                      <td className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900">
+                      <td
+                        className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900"
+                        title={
+                          row.isTTRekapGroup && row.allStoresLabel
+                            ? row.allStoresLabel
+                            : undefined
+                        }
+                      >
                         {row.namaToko}
                       </td>
 
@@ -1434,8 +1506,8 @@ export function SetoranPenagihanModule() {
                   className="px-3 py-2.5 text-right border-r border-slate-200"
                 >
                   {hasActiveFilter
-                    ? `Total (Menampilkan ${filteredItems.length} dari ${items.length} faktur)`
-                    : `Total (${filteredItems.length} Faktur)`}
+                    ? `Total (Menampilkan ${filteredItems.length} dari ${displayItems.length} baris)`
+                    : `Total (${filteredItems.length} Baris)`}
                 </td>
                 <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">
                   {formatNominal(totals.jumlahFaktur)}

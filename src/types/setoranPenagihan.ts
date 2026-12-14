@@ -28,6 +28,10 @@ export interface SetoranPenagihanItem {
   keterangan?: string;
   /** Optional Tanda Terima number if credit originated from a Tanda Terima */
   noTandaTerima?: string;
+  /** Penanda bahwa pelunasan disimpan secara ringkas 1 baris per No Tanda Terima Rekap */
+  isTTRekapGrouped?: boolean;
+  /** ID sesi pembayaran batch untuk 1 baris Tanda Terima Rekap (mendukung cicilan lintas tanggal) */
+  rekapGroupId?: string;
   /** Penanda otomatis apabila riwayat setoran dibawa sebagai Saldo Awal setelah Tutup Buku */
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai baris ini */
@@ -47,6 +51,14 @@ export interface CreditInvoiceCandidate {
   nominalKredit: number;
   totalDilunasi: number;
   sisaKredit: number;
+  /** True apabila kandidat ini merupakan 1 baris ringkas Tanda Terima Rekap */
+  isTTRekap?: boolean;
+  /** Jumlah faktur induk di dalam Tanda Terima Rekap */
+  fakturCount?: number;
+  /** Daftar nomor faktur induk di dalam Tanda Terima Rekap */
+  memberFakturs?: string[];
+  /** Rincian kandidat kredit per deliveryId untuk distribusi pelunasan otomatis */
+  memberCredits?: CreditInvoiceCandidate[];
 }
 
 export type PenagihanSettlementField = 'retur' | 'tunai' | 'transfer' | 'cek' | 'aje';

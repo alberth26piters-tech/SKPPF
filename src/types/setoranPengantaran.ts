@@ -20,6 +20,10 @@ export interface SetoranPengantaranItem {
   aje: number;
   kas: string;
   ketPending: string;
+  /** Penanda bahwa pelunasan disimpan secara ringkas 1 baris per No Tanda Terima Rekap */
+  isTTRekapGrouped?: boolean;
+  /** Nomor Tanda Terima induk apabila baris ini berasal dari Tanda Terima */
+  noTandaTerima?: string;
   /** ID batch sesi import (khususnya Kanvas / cascade Delivery) untuk pelacakan & rollback */
   import_batch_id?: string;
   /** Penanda otomatis apabila riwayat setoran dibawa sebagai Saldo Awal setelah Tutup Buku */

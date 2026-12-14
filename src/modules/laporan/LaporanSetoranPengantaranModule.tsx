@@ -19,13 +19,16 @@ import {
   TablePagination,
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterKas } from '../../data/masterDataStorage';
 import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from '../../data/setoranPengantaranStorage';
+import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { diffAndLogRecordList } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
+import { DeliveryItem } from '../../types/delivery';
 import {
   computeSetoranSaldo,
   SetoranNumericField,
@@ -35,6 +38,11 @@ import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
+import {
+  buildDisplaySetoranPengantaranRows,
+  DisplaySetoranPengantaranRow,
+  distributeSetoranPengantaranToMembers,
+} from '../../utils/tandaTerimaRekapSetoran';
 
 const NUMERIC_COLUMNS: { key: SetoranNumericField; label: string }[] = [
   { key: 'pending', label: 'Pending' },
@@ -78,9 +86,9 @@ export function LaporanSetoranPengantaranModule() {
 
   // Table state — strictly hidden until user clicks Search
   const [hasSearched, setHasSearched] = useState<boolean>(false);
-  const [rows, setRows] = useState<SetoranPengantaranItem[]>([]);
+  const [rows, setRows] = useState<DisplaySetoranPengantaranRow[]>([]);
   const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [draftRows, setDraftRows] = useState<SetoranPengantaranItem[]>([]);
+  const [draftRows, setDraftRows] = useState<DisplaySetoranPengantaranRow[]>([]);
   const [deletedDeliveryIds, setDeletedDeliveryIds] = useState<string[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
 
@@ -273,14 +281,27 @@ export function LaporanSetoranPengantaranModule() {
       return true;
     });
 
-    // Sort ascending by No Rekap, then No Faktur (multi-level natural sort)
-    const sorted = sortByNoRekapAndNoFaktur(filtered);
+    const deliveryList = loadDeliveryFromStorage();
+    const deliveryMetaById: Record<string, DeliveryItem> = {};
+    deliveryList.forEach((d) => {
+      deliveryMetaById[d.id] = d;
+    });
+    const tandaTerimaList = loadTandaTerimaFromStorage();
+
+    // Group Tanda Terima Rekap (baru & lama belum dilunasi per faktur) menjadi 1 baris per No TT,
+    // lalu urutkan menaik berdasarkan No Rekap & No Faktur
+    const { displayRows } = buildDisplaySetoranPengantaranRows({
+      rawRows: filtered,
+      deliveryMetaById,
+      savedRowIds: new Set(filtered.map((r) => r.deliveryId)),
+      tandaTerimaList,
+    });
 
     setIsEditing(false);
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setSmartTunaiIds(new Set());
-    setRows(sorted);
+    setRows(displayRows);
     setAppliedMeta({
       tglSetorStart,
       tglSetorEnd,
@@ -333,6 +354,15 @@ export function LaporanSetoranPengantaranModule() {
     return acc;
   }, [activeRows]);
 
+  const totalFakturCount = useMemo(
+    () =>
+      activeRows.reduce(
+        (sum, row) => sum + (row.isTTRekapGroup ? row.fakturCount ?? row.memberFakturs?.length ?? 1 : 1),
+        0
+      ),
+    [activeRows]
+  );
+
   const handleStartEdit = () => {
     if (!canEditOperational || !hasSearched || rows.length === 0) return;
     setMasterKas(loadMasterKas());
@@ -351,7 +381,7 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleSaveEdit = () => {
     if (!canEditOperational) return;
-    const sanitized: SetoranPengantaranItem[] = draftRows.map((row) => ({
+    const sanitizedDisplayRows: DisplaySetoranPengantaranRow[] = draftRows.map((row) => ({
       ...row,
       pending: Math.max(0, Math.round(Number(row.pending) || 0)),
       retur: Math.max(0, Math.round(Number(row.retur) || 0)),
@@ -364,11 +394,37 @@ export function LaporanSetoranPengantaranModule() {
       ketPending: row.ketPending.trim(),
     }));
 
-    // Merge updates & explicit deletions cleanly without disturbing records outside active filter
+    // Merge updates & explicit deletions cleanly without disturbing records outside active filter.
+    // For 1-row Tanda Terima Rekap groups, distribute exact values back into all member delivery rows.
     const deletedSet = new Set(canDeleteData ? deletedDeliveryIds : []);
     const updatedByDeliveryId = new Map<string, SetoranPengantaranItem>();
-    sanitized.forEach((item) => {
-      updatedByDeliveryId.set(item.deliveryId, item);
+    const syncedDisplayRows: DisplaySetoranPengantaranRow[] = sanitizedDisplayRows.map((item) => {
+      if (item.isTTRekapGroup && item.memberRows && item.memberRows.length > 0) {
+        const distributed = distributeSetoranPengantaranToMembers(item, item.tglSetor, {
+          tglMuat: item.tglMuat,
+          pic: item.pic,
+          dTeam: item.dTeam,
+          rit: item.rit,
+        });
+        distributed.forEach((child) => {
+          updatedByDeliveryId.set(child.deliveryId, child);
+        });
+        return {
+          ...item,
+          memberRows: distributed,
+        };
+      }
+      const {
+        isTTRekapGroup: _g,
+        fakturCount: _fc,
+        memberFakturs: _mf,
+        memberDeliveryIds: _md,
+        memberRows: _mr,
+        allStoresLabel: _as,
+        ...plainItem
+      } = item;
+      updatedByDeliveryId.set(plainItem.deliveryId, plainItem);
+      return item;
     });
 
     const latestStored = loadSetoranPengantaranFromStorage();
@@ -391,22 +447,25 @@ export function LaporanSetoranPengantaranModule() {
     diffAndLogRecordList({
       modul: 'Setoran Pengantaran',
       beforeItems: rows,
-      afterItems: sanitized,
+      afterItems: syncedDisplayRows,
       getId: (r) => r.deliveryId,
-      getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
+      getReferensi: (r) =>
+        r.isTTRekapGroup
+          ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount ?? r.memberFakturs?.length ?? 1} Faktur Rekap · ${r.namaToko})`
+          : `${r.noFaktur} (${r.namaToko})`,
       fields: LAP_SETORAN_PENGANTARAN_AUDIT_FIELDS,
       formatDeletedSummary: (r) =>
         `Setoran pengantaran dihapus via Laporan (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic})`,
     });
     setAllStoredItems(merged);
-    setRows(sanitized);
+    setRows(syncedDisplayRows);
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setSmartTunaiIds(new Set());
     setIsEditing(false);
 
     const deletedMsg =
-      deletedSet.size > 0 ? ` (${deletedSet.size} baris dihapus)` : '';
+      deletedSet.size > 0 ? ` (${deletedSet.size} faktur dihapus)` : '';
     triggerNotice(
       `Perubahan Laporan Setoran Pengantaran berhasil disimpan ke penyimpanan${deletedMsg}.`
     );
@@ -440,7 +499,7 @@ export function LaporanSetoranPengantaranModule() {
     setDraftRows((prev) =>
       prev.map((row) => {
         if (row.deliveryId !== deliveryId) return row;
-        const nextRow: SetoranPengantaranItem = { ...row, [field]: num };
+        const nextRow: DisplaySetoranPengantaranRow = { ...row, [field]: num };
 
         if (isExceptionField) {
           const oldVal = Number(row[field]) || 0;
@@ -560,10 +619,20 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleDeleteDraftRow = (deliveryId: string) => {
     if (!canDeleteData) return;
+    const target = draftRows.find((row) => row.deliveryId === deliveryId);
+    const idsToDelete =
+      target?.isTTRekapGroup && target.memberDeliveryIds && target.memberDeliveryIds.length > 0
+        ? target.memberDeliveryIds
+        : [deliveryId];
+
     setDraftRows((prev) => prev.filter((row) => row.deliveryId !== deliveryId));
-    setDeletedDeliveryIds((prev) =>
-      prev.includes(deliveryId) ? prev : [...prev, deliveryId]
-    );
+    setDeletedDeliveryIds((prev) => {
+      const next = [...prev];
+      idsToDelete.forEach((id) => {
+        if (!next.includes(id)) next.push(id);
+      });
+      return next;
+    });
     setSmartTunaiIds((prev) => {
       if (!prev.has(deliveryId)) return prev;
       const next = new Set(prev);
@@ -592,7 +661,9 @@ export function LaporanSetoranPengantaranModule() {
           <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
             {hasSearched ? (
               <>
-                {activeRows.length} faktur ditemukan
+                {totalFakturCount > activeRows.length
+                  ? `${activeRows.length} baris (${totalFakturCount} faktur) ditemukan`
+                  : `${activeRows.length} faktur ditemukan`}
                 <span aria-hidden="true" className="mx-1.5">·</span>
                 Jumlah Rp {formatNominal(totals.jumlah)}
                 <span aria-hidden="true" className="mx-1.5">·</span>
@@ -933,8 +1004,8 @@ export function LaporanSetoranPengantaranModule() {
                     <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-28">
                       No Rekap
                     </th>
-                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-36">
-                      No Faktur
+                    <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap w-44">
+                      No Faktur / No TT
                     </th>
                     <th className="px-2.5 py-2.5 text-left bg-slate-100 text-slate-700 border-r border-slate-200 whitespace-nowrap min-w-[160px]">
                       Nama Toko
@@ -1008,10 +1079,26 @@ export function LaporanSetoranPengantaranModule() {
                             {row.noRekap}
                           </td>
 
-                          {/* 3. No Faktur */}
+                          {/* 3. No Faktur / No TT */}
                           <td className="px-2.5 py-2 border-r border-slate-200 whitespace-nowrap">
-                            <div className="font-mono tabular-nums font-medium text-slate-900">
-                              {row.noFaktur}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono tabular-nums font-medium text-slate-900">
+                                {row.isTTRekapGroup
+                                  ? row.noTandaTerima || row.noFaktur
+                                  : row.noFaktur}
+                              </span>
+                              {row.isTTRekapGroup && (
+                                <span
+                                  title={
+                                    row.memberFakturs && row.memberFakturs.length > 0
+                                      ? `Rincian faktur: ${row.memberFakturs.join(', ')}`
+                                      : undefined
+                                  }
+                                  className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded"
+                                >
+                                  {row.fakturCount ?? row.memberFakturs?.length ?? 1} Faktur Rekap
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] font-mono tabular-nums text-slate-400">
                               Setor {formatDateDDMMYYYY(row.tglSetor)} · {row.pic}
@@ -1019,7 +1106,14 @@ export function LaporanSetoranPengantaranModule() {
                           </td>
 
                           {/* 4. Nama Toko */}
-                          <td className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900">
+                          <td
+                            title={
+                              row.isTTRekapGroup && row.allStoresLabel
+                                ? row.allStoresLabel
+                                : undefined
+                            }
+                            className="px-2.5 py-2 border-r border-slate-200 font-medium text-slate-900"
+                          >
                             {row.namaToko}
                           </td>
 
@@ -1191,7 +1285,9 @@ export function LaporanSetoranPengantaranModule() {
                 <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
                   <tr>
                     <td colSpan={4} className="px-2.5 py-2.5 text-right border-r border-slate-200">
-                      Total ({activeRows.length} Faktur)
+                      {totalFakturCount > activeRows.length
+                        ? `Total (${activeRows.length} Baris · ${totalFakturCount} Faktur)`
+                        : `Total (${activeRows.length} Faktur)`}
                     </td>
                     <td className="px-2.5 py-2.5 text-right border-r border-slate-300 font-mono tabular-nums whitespace-nowrap">
                       {formatNominal(totals.jumlah)}
