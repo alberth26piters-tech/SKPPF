@@ -21,6 +21,10 @@ export interface PenjualanItem {
   isConfirmedSelesai?: boolean;
   /** Alias eksplisit konfirmasi selesai faktur induk (disinkronkan dengan isConfirmedSelesai) */
   isConfirmedFaktur?: boolean;
+  /** Kunci khusus Tanda Terima: HANYA menyembunyikan faktur dari form pembuatan/edit Tanda Terima baru (tidak memblokir Delivery) */
+  isTTLocked?: boolean;
+  /** Kunci khusus Faktur Menyusul: HANYA dikontrol dari Konfirmasi Selesai Faktur Menyusul di Beranda */
+  isFMLocked?: boolean;
   /** Status konfirmasi faktur induk ('Aktif / Berjalan' | 'Selesai') */
   status?: 'Aktif / Berjalan' | 'Selesai' | string;
   /** Timestamp ISO saat faktur dikonfirmasi selesai secara manual */
@@ -34,6 +38,31 @@ export function isPenjualanConfirmedSelesai(
 ): boolean {
   if (!inv) return false;
   return inv.isConfirmedSelesai === true || inv.isConfirmedFaktur === true || inv.status === 'Selesai';
+}
+
+/**
+ * Returns true if this parent invoice is locked from being pulled into NEW Tanda Terima forms.
+ */
+export function isPenjualanTTLocked(
+  inv:
+    | Pick<PenjualanItem, 'isTTLocked' | 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'>
+    | null
+    | undefined
+): boolean {
+  if (!inv) return false;
+  if (typeof inv.isTTLocked === 'boolean') return inv.isTTLocked;
+  return isPenjualanConfirmedSelesai(inv);
+}
+
+/**
+ * Returns true if this parent invoice is locked from being linked in NEW Faktur Menyusul (Delivery) forms.
+ * Strictly separate from `isTTLocked`.
+ */
+export function isPenjualanFMLocked(
+  inv: Pick<PenjualanItem, 'isFMLocked'> | null | undefined
+): boolean {
+  if (!inv) return false;
+  return inv.isFMLocked === true;
 }
 
 export const PENJUALAN_STORAGE_KEY = 'skppf_penjualan';

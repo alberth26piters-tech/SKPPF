@@ -34,6 +34,8 @@ export interface TandaTerimaItem {
   isConfirmedSelesai?: boolean;
   /** Alias eksplisit konfirmasi selesai Tanda Terima (disinkronkan dengan isConfirmedSelesai) */
   isConfirmedTT?: boolean;
+  /** Kunci khusus Tanda Terima agar faktur tidak ditarik ulang di form Tanda Terima baru (tidak memblokir Delivery) */
+  isTTLocked?: boolean;
   /** Status konfirmasi Tanda Terima ('Aktif / Berjalan' | 'Selesai') */
   status?: 'Aktif / Berjalan' | 'Selesai' | string;
   /** Timestamp ISO saat Tanda Terima dikonfirmasi selesai */
@@ -43,10 +45,18 @@ export interface TandaTerimaItem {
 }
 
 export function isTandaTerimaConfirmedSelesai(
-  tt: Pick<TandaTerimaItem, 'isConfirmedSelesai' | 'isConfirmedTT' | 'status'> | null | undefined
+  tt:
+    | Pick<TandaTerimaItem, 'isConfirmedSelesai' | 'isConfirmedTT' | 'isTTLocked' | 'status'>
+    | null
+    | undefined
 ): boolean {
   if (!tt) return false;
-  return tt.isConfirmedSelesai === true || tt.isConfirmedTT === true || tt.status === 'Selesai';
+  return (
+    tt.isConfirmedSelesai === true ||
+    tt.isConfirmedTT === true ||
+    tt.isTTLocked === true ||
+    tt.status === 'Selesai'
+  );
 }
 
 /**

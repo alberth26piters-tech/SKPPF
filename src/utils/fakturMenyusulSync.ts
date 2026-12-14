@@ -4,7 +4,6 @@ import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from '../data/setoranPengantaranStorage';
-import { loadTandaTerimaFromStorage } from '../data/tandaTerimaStorage';
 import {
   DeliveryItem,
   isDeliveryConfirmedSelesai,
@@ -13,8 +12,7 @@ import {
   isLinkedFromFakturMenyusul,
   isMergedDelivery,
 } from '../types/delivery';
-import { isPenjualanConfirmedSelesai, PenjualanItem } from '../types/penjualan';
-import { isTandaTerimaConfirmedSelesai } from '../types/tandaTerima';
+import { isPenjualanFMLocked, PenjualanItem } from '../types/penjualan';
 import { normInvoiceKey } from './partialInvoice';
 
 /**
@@ -174,16 +172,10 @@ export function getAvailableInvoicesForLinking(
     }
   });
 
-  // Any Tanda Terima confirmed "Selesai" also locks its parent invoice number
-  loadTandaTerimaFromStorage().forEach((tt) => {
-    if (!isTandaTerimaConfirmedSelesai(tt)) return;
-    if (tt.penjualanId) lockedPenjualanIds.add(tt.penjualanId);
-    const fk = normInvoiceKey(tt.noFaktur);
-    if (fk && fk !== '-') lockedFakturKeys.add(fk);
-  });
-
+  // Only Faktur Menyusul lock (`isFMLocked` from Beranda or confirmed FM delivery) blocks FM linking.
+  // Tanda Terima `isTTLocked` NEVER blocks Faktur Menyusul / Delivery.
   return penjualanList.filter((inv) => {
-    if (isPenjualanConfirmedSelesai(inv)) return false;
+    if (isPenjualanFMLocked(inv)) return false;
     if (lockedPenjualanIds.has(inv.id)) return false;
     if (loadedPenjualanIds.has(inv.id)) return false;
     const fKey = normInvoiceKey(inv.noFaktur);

@@ -12,7 +12,12 @@ import {
   isMergedDelivery,
 } from '../types/delivery';
 import { makeFakturPendingKey } from '../types/fakturPending';
-import { isPenjualanConfirmedSelesai, PenjualanItem } from '../types/penjualan';
+import {
+  isPenjualanConfirmedSelesai,
+  isPenjualanFMLocked,
+  isPenjualanTTLocked,
+  PenjualanItem,
+} from '../types/penjualan';
 import { computePelunasanTotal, SetoranPenagihanItem } from '../types/setoranPenagihan';
 import { computeSetoranSaldo, SetoranPengantaranItem } from '../types/setoranPengantaran';
 import { isTandaTerimaConfirmedSelesai, TandaTerimaItem } from '../types/tandaTerima';
@@ -49,19 +54,79 @@ export interface LockedInvoiceLookup {
 
 /**
  * Compute all parent invoice IDs and normalized invoice keys that are LOCKED
- * because the parent Faktur Penjualan (`noFaktur`) — or an associated Tanda Terima /
- * Faktur Menyusul record — has been manually confirmed as "Selesai".
+ * specifically for NEW Tanda Terima creation/editing (`isTTLocked: true`).
  *
- * When admin later clicks "Batalkan Selesai" on the parent `noFaktur`, its status flips
- * back to `isConfirmedSelesai: false` and the invoice number is immediately unlocked.
+ * IMPORTANT: This lock ONLY hides invoices from Tanda Terima pickers (mode Faktur & Rekap).
+ * It NEVER blocks Input Pengantaran / Delivery or Faktur Menyusul linking.
  */
-export function buildLockedInvoiceLookup(params?: {
+export function buildTTLockedInvoiceLookup(params?: {
   penjualanList?: PenjualanItem[];
   tandaTerimaList?: TandaTerimaItem[];
-  deliveryList?: DeliveryItem[];
 }): LockedInvoiceLookup {
   const penjualanList = params?.penjualanList ?? loadPenjualanFromStorage();
   const tandaTerimaList = params?.tandaTerimaList ?? loadTandaTerimaFromStorage();
+
+  const lockedPenjualanIds = new Set<string>();
+  const lockedFakturKeys = new Set<string>();
+  const reasonByFakturKey = new Map<string, string>();
+
+  const lockFaktur = (penjualanId: string | undefined, noFaktur: string | undefined, reason: string) => {
+    if (penjualanId && penjualanId.trim()) {
+      lockedPenjualanIds.add(penjualanId.trim());
+    }
+    const fk = normInvoiceKey(noFaktur);
+    if (fk && fk !== '-') {
+      lockedFakturKeys.add(fk);
+      if (!reasonByFakturKey.has(fk)) {
+        reasonByFakturKey.set(fk, reason);
+      }
+    }
+  };
+
+  penjualanList.forEach((inv) => {
+    if (isPenjualanTTLocked(inv)) {
+      lockFaktur(inv.id, inv.noFaktur, 'No Faktur sudah ditandai Selesai pada Tanda Terima');
+    }
+  });
+
+  tandaTerimaList.forEach((tt) => {
+    if (isTandaTerimaConfirmedSelesai(tt)) {
+      lockFaktur(
+        tt.penjualanId,
+        tt.noFaktur,
+        `Tanda Terima ${tt.noTandaTerima} sudah dicentang Selesai`
+      );
+    }
+  });
+
+  return { lockedPenjualanIds, lockedFakturKeys, reasonByFakturKey };
+}
+
+export function isInvoiceTTLocked(
+  inv: Pick<
+    PenjualanItem,
+    'id' | 'noFaktur' | 'isTTLocked' | 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'
+  >,
+  lookup: LockedInvoiceLookup
+): boolean {
+  if (isPenjualanTTLocked(inv)) return true;
+  if (inv.id && lookup.lockedPenjualanIds.has(inv.id)) return true;
+  const fk = normInvoiceKey(inv.noFaktur);
+  return Boolean(fk && fk !== '-' && lookup.lockedFakturKeys.has(fk));
+}
+
+/**
+ * Compute all parent invoice IDs and normalized invoice keys that are LOCKED
+ * specifically for NEW Faktur Menyusul (Delivery) linking (`isFMLocked: true`).
+ *
+ * Strictly controlled ONLY by "Konfirmasi Selesai" on Faktur Menyusul in Beranda
+ * (or legacy FM Delivery confirmed flag) — NEVER triggered by Tanda Terima `isTTLocked`.
+ */
+export function buildFMLockedInvoiceLookup(params?: {
+  penjualanList?: PenjualanItem[];
+  deliveryList?: DeliveryItem[];
+}): LockedInvoiceLookup {
+  const penjualanList = params?.penjualanList ?? loadPenjualanFromStorage();
   const deliveryList = params?.deliveryList ?? loadDeliveryFromStorage();
 
   const lockedPenjualanIds = new Set<string>();
@@ -82,18 +147,8 @@ export function buildLockedInvoiceLookup(params?: {
   };
 
   penjualanList.forEach((inv) => {
-    if (isPenjualanConfirmedSelesai(inv)) {
-      lockFaktur(inv.id, inv.noFaktur, 'Nomor Induk Faktur sudah dikonfirmasi Selesai');
-    }
-  });
-
-  tandaTerimaList.forEach((tt) => {
-    if (isTandaTerimaConfirmedSelesai(tt)) {
-      lockFaktur(
-        tt.penjualanId,
-        tt.noFaktur,
-        `Tanda Terima ${tt.noTandaTerima} sudah dikonfirmasi Selesai`
-      );
+    if (isPenjualanFMLocked(inv)) {
+      lockFaktur(inv.id, inv.noFaktur, 'Faktur Menyusul sudah dikonfirmasi Selesai di Beranda');
     }
   });
 
@@ -117,14 +172,38 @@ export function buildLockedInvoiceLookup(params?: {
   return { lockedPenjualanIds, lockedFakturKeys, reasonByFakturKey };
 }
 
-export function isInvoiceLockedAsSelesai(
-  inv: Pick<PenjualanItem, 'id' | 'noFaktur' | 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'>,
+export function isInvoiceFMLocked(
+  inv: Pick<PenjualanItem, 'id' | 'noFaktur' | 'isFMLocked'>,
   lookup: LockedInvoiceLookup
 ): boolean {
-  if (isPenjualanConfirmedSelesai(inv)) return true;
+  if (isPenjualanFMLocked(inv)) return true;
   if (inv.id && lookup.lockedPenjualanIds.has(inv.id)) return true;
   const fk = normInvoiceKey(inv.noFaktur);
   return Boolean(fk && fk !== '-' && lookup.lockedFakturKeys.has(fk));
+}
+
+/**
+ * Legacy alias preserved for Tanda Terima callers; delegates to `buildTTLockedInvoiceLookup`.
+ */
+export function buildLockedInvoiceLookup(params?: {
+  penjualanList?: PenjualanItem[];
+  tandaTerimaList?: TandaTerimaItem[];
+  deliveryList?: DeliveryItem[];
+}): LockedInvoiceLookup {
+  return buildTTLockedInvoiceLookup({
+    penjualanList: params?.penjualanList,
+    tandaTerimaList: params?.tandaTerimaList,
+  });
+}
+
+export function isInvoiceLockedAsSelesai(
+  inv: Pick<
+    PenjualanItem,
+    'id' | 'noFaktur' | 'isTTLocked' | 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'
+  >,
+  lookup: LockedInvoiceLookup
+): boolean {
+  return isInvoiceTTLocked(inv, lookup);
 }
 
 /**
@@ -644,6 +723,10 @@ export function setPenjualanConfirmedSelesai(params: {
   currentList?: PenjualanItem[];
   totalTT?: number;
   ringkasanTautan?: string;
+  /** Set true when confirming a Faktur Menyusul entry in Beranda so FM linking is locked separately */
+  lockFakturMenyusul?: boolean;
+  /** Set true when confirming a Tanda Terima entry in Beranda so TT creation is locked */
+  lockTandaTerima?: boolean;
 }): { updatedList: PenjualanItem[]; target?: PenjualanItem } {
   const list = params.currentList ?? loadPenjualanFromStorage();
   const target = list.find((r) => r.id === params.penjualanId);
@@ -653,12 +736,33 @@ export function setPenjualanConfirmedSelesai(params: {
   const nowIso = new Date().toISOString();
   const targetFakturKey = normInvoiceKey(target.noFaktur);
 
+  const ttList = loadTandaTerimaFromStorage();
+  const dlvList = loadDeliveryFromStorage();
+
   let resolvedTotalTT = params.totalTT;
+  const alloc = buildInvoiceAllocationMap(list, ttList).get(target.id);
   if (resolvedTotalTT === undefined) {
-    const ttList = loadTandaTerimaFromStorage();
-    const alloc = buildInvoiceAllocationMap(list, ttList).get(target.id);
     resolvedTotalTT = alloc?.allocatedManual ?? 0;
   }
+
+  const hasLinkedTT = (alloc?.entries.length ?? 0) > 0;
+  const hasLinkedFM = dlvList.some((dlv) => {
+    if (!isLinkedFromFakturMenyusul(dlv)) return false;
+    const mergedKeys = (dlv.merged_into_faktur ?? '')
+      .split(',')
+      .map((p) => normInvoiceKey(p))
+      .filter(Boolean);
+    return (
+      dlv.penjualanId === target.id ||
+      (targetFakturKey !== '' &&
+        targetFakturKey !== '-' &&
+        (normInvoiceKey(dlv.noFaktur) === targetFakturKey ||
+          mergedKeys.includes(targetFakturKey)))
+    );
+  });
+
+  const shouldLockTT = params.lockTandaTerima ?? hasLinkedTT;
+  const shouldLockFM = params.lockFakturMenyusul ?? hasLinkedFM;
 
   const updatedList: PenjualanItem[] = list.map((row) => {
     const isMatch =
@@ -673,6 +777,8 @@ export function setPenjualanConfirmedSelesai(params: {
         ...row,
         isConfirmedSelesai: true,
         isConfirmedFaktur: true,
+        isTTLocked: shouldLockTT ? true : row.isTTLocked,
+        isFMLocked: shouldLockFM ? true : row.isFMLocked,
         status: 'Selesai',
         confirmedSelesaiAt: nowIso,
         confirmedSelesaiBy: actorName,
@@ -682,6 +788,8 @@ export function setPenjualanConfirmedSelesai(params: {
       ...row,
       isConfirmedSelesai: false,
       isConfirmedFaktur: false,
+      isTTLocked: false,
+      isFMLocked: false,
       status: 'Aktif / Berjalan',
       confirmedSelesaiAt: undefined,
       confirmedSelesaiBy: undefined,
@@ -690,13 +798,8 @@ export function setPenjualanConfirmedSelesai(params: {
 
   savePenjualanToStorage(updatedList);
 
-  // Sync child Tanda Terima rows for the same parent `noFaktur` in BOTH directions:
-  // - On Confirm (`confirmed: true`): mark all child TT rows `isConfirmedSelesai: true` so the
-  //   Tanda Terima immediately leaves the "Tanda Terima Belum Selesai" tab.
-  // - On Undo (`confirmed: false`): clear all child TT & FM confirmation flags so the parent
-  //   invoice number unlocks immediately across all Tanda Terima & Delivery pickers.
+  // Sync child Tanda Terima rows for the same parent `noFaktur` in BOTH directions
   {
-    const ttList = loadTandaTerimaFromStorage();
     let ttChanged = false;
     const nextTT = ttList.map((tt) => {
       const sameParent =
@@ -707,24 +810,26 @@ export function setPenjualanConfirmedSelesai(params: {
       if (!sameParent) return tt;
 
       if (params.confirmed) {
-        if (isTandaTerimaConfirmedSelesai(tt)) return tt;
+        if (isTandaTerimaConfirmedSelesai(tt) && tt.isTTLocked === true) return tt;
         ttChanged = true;
         return {
           ...tt,
           isConfirmedSelesai: true,
           isConfirmedTT: true,
+          isTTLocked: true,
           status: 'Selesai',
           confirmedSelesaiAt: nowIso,
           confirmedSelesaiBy: actorName,
         };
       }
 
-      if (!isTandaTerimaConfirmedSelesai(tt)) return tt;
+      if (!isTandaTerimaConfirmedSelesai(tt) && !tt.isTTLocked) return tt;
       ttChanged = true;
       return {
         ...tt,
         isConfirmedSelesai: false,
         isConfirmedTT: false,
+        isTTLocked: false,
         status: 'Aktif / Berjalan',
         confirmedSelesaiAt: undefined,
         confirmedSelesaiBy: undefined,
@@ -735,11 +840,11 @@ export function setPenjualanConfirmedSelesai(params: {
     }
   }
 
-  if (!params.confirmed) {
-    const dlvList = loadDeliveryFromStorage();
+  // Sync linked Faktur Menyusul Delivery rows ONLY when FM lock applies or on Undo
+  if (shouldLockFM || !params.confirmed) {
     let dlvChanged = false;
     const nextDlv = dlvList.map((dlv) => {
-      if (!isLinkedFromFakturMenyusul(dlv) || !isDeliveryConfirmedSelesai(dlv)) return dlv;
+      if (!isLinkedFromFakturMenyusul(dlv)) return dlv;
       const mergedKeys = (dlv.merged_into_faktur ?? '')
         .split(',')
         .map((p) => normInvoiceKey(p))
@@ -750,7 +855,21 @@ export function setPenjualanConfirmedSelesai(params: {
           targetFakturKey !== '-' &&
           (normInvoiceKey(dlv.noFaktur) === targetFakturKey ||
             mergedKeys.includes(targetFakturKey)));
-      if (sameParent) {
+      if (!sameParent) return dlv;
+
+      if (params.confirmed && shouldLockFM) {
+        if (isDeliveryConfirmedSelesai(dlv)) return dlv;
+        dlvChanged = true;
+        return {
+          ...dlv,
+          isConfirmedSelesai: true,
+          status: 'Selesai',
+          confirmedSelesaiAt: nowIso,
+          confirmedSelesaiBy: actorName,
+        };
+      }
+
+      if (!params.confirmed && isDeliveryConfirmedSelesai(dlv)) {
         dlvChanged = true;
         return {
           ...dlv,
@@ -776,7 +895,7 @@ export function setPenjualanConfirmedSelesai(params: {
     aksi: 'EDIT',
     referensi: `${target.noFaktur} (${target.namaToko})`,
     ringkasanPerubahan: params.confirmed
-      ? `Konfirmasi manual Nomor Induk selesai (${detailStr}; No Faktur ${target.noFaktur} dikunci)`
+      ? `Konfirmasi manual Nomor Induk selesai (${detailStr}; kunci: ${[shouldLockTT ? 'Tanda Terima' : '', shouldLockFM ? 'Faktur Menyusul' : ''].filter(Boolean).join(' & ') || 'Selesai'})`
       : `Batalkan Konfirmasi Selesai Nomor Induk: Selesai → Aktif / Berjalan (No Faktur ${target.noFaktur} dibuka kembali)`,
   });
 
@@ -843,8 +962,8 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
     const targetConfirmed = hasPidDecision
       ? Boolean(decisionByPenjualanId.get(inv.id))
       : Boolean(fkDecision?.confirmed);
-    const currentlyConfirmed = isPenjualanConfirmedSelesai(inv);
-    if (targetConfirmed === currentlyConfirmed) return inv;
+    const currentlyConfirmed = isPenjualanConfirmedSelesai(inv) && inv.isTTLocked === true;
+    if (targetConfirmed === currentlyConfirmed && inv.isTTLocked === targetConfirmed) return inv;
 
     penjualanChanged = true;
     if (targetConfirmed) {
@@ -853,6 +972,8 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
         ...inv,
         isConfirmedSelesai: true,
         isConfirmedFaktur: true,
+        // Strictly set Tanda Terima lock ONLY — NEVER set isFMLocked here so Delivery remains open
+        isTTLocked: true,
         status: 'Selesai',
         confirmedSelesaiAt: nowIso,
         confirmedSelesaiBy: actorName,
@@ -864,6 +985,7 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
       ...inv,
       isConfirmedSelesai: false,
       isConfirmedFaktur: false,
+      isTTLocked: false,
       status: 'Aktif / Berjalan',
       confirmedSelesaiAt: undefined,
       confirmedSelesaiBy: undefined,
@@ -886,8 +1008,8 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
     const targetConfirmed = hasPidDecision
       ? Boolean(decisionByPenjualanId.get(tt.penjualanId!))
       : Boolean(fkDecision?.confirmed);
-    const currentlyConfirmed = isTandaTerimaConfirmedSelesai(tt);
-    if (targetConfirmed === currentlyConfirmed) return tt;
+    const currentlyConfirmed = isTandaTerimaConfirmedSelesai(tt) && tt.isTTLocked === true;
+    if (targetConfirmed === currentlyConfirmed && tt.isTTLocked === targetConfirmed) return tt;
 
     ttChanged = true;
     if (targetConfirmed) {
@@ -895,6 +1017,7 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
         ...tt,
         isConfirmedSelesai: true,
         isConfirmedTT: true,
+        isTTLocked: true,
         status: 'Selesai',
         confirmedSelesaiAt: nowIso,
         confirmedSelesaiBy: actorName,
@@ -904,6 +1027,7 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
       ...tt,
       isConfirmedSelesai: false,
       isConfirmedTT: false,
+      isTTLocked: false,
       status: 'Aktif / Berjalan',
       confirmedSelesaiAt: undefined,
       confirmedSelesaiBy: undefined,

@@ -99,11 +99,19 @@ export function KonfirmasiSelesaiPanel({
       actor: session,
       totalTT: entry.ttTotalManual,
       ringkasanTautan: entry.ringkasanTautan,
+      lockTandaTerima: entry.ttCount > 0 || entry.triggeredByTT,
+      lockFakturMenyusul: entry.sjCount > 0 || entry.triggeredByFM,
     });
     triggerReload();
     if (target) {
+      const lockScope =
+        entry.sjCount > 0 && entry.ttCount > 0
+          ? 'penarikan Tanda Terima baru & penautan Faktur Menyusul baru'
+          : entry.sjCount > 0
+            ? 'penautan Faktur Menyusul (Delivery) baru'
+            : 'pembuatan Tanda Terima baru (tetap dapat ditarik ke Pengantaran / Delivery)';
       onNotify(
-        `Nomor Induk ${target.noFaktur} (${target.namaToko}) dikonfirmasi Selesai & dikunci dari penarikan Tanda Terima / Delivery baru.`
+        `Nomor Induk ${target.noFaktur} (${target.namaToko}) dikonfirmasi Selesai & dikunci dari ${lockScope}.`
       );
     }
   };

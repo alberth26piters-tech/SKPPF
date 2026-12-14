@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import { FreeTextAutocompleteInput } from '../../components/FreeTextAutocompleteInput';
 import { useAuth } from '../../context/AuthContext';
-import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadAllKnownStoreNames,
@@ -25,14 +24,13 @@ import {
 } from '../../data/tandaTerimaStorage';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
 import {
-  buildLockedInvoiceLookup,
-  isInvoiceLockedAsSelesai,
+  buildTTLockedInvoiceLookup,
+  isInvoiceTTLocked,
   syncTandaTerimaSelesaiFlagsToParents,
   TandaTerimaFakturSelesaiDecision,
 } from '../../services/konfirmasiSelesaiService';
 import { AuditFieldDef } from '../../types/auditLog';
-import { DeliveryItem } from '../../types/delivery';
-import { isPenjualanConfirmedSelesai, PenjualanItem } from '../../types/penjualan';
+import { isPenjualanTTLocked, PenjualanItem } from '../../types/penjualan';
 import {
   detectTandaTerimaJenis,
   isTandaTerimaConfirmedSelesai,
@@ -93,7 +91,6 @@ export function EditTandaTerimaDrawer({
 }: EditTandaTerimaDrawerProps) {
   const { session, canDeleteData } = useAuth();
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
-  const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>([]);
   const [knownStoreNames, setKnownStoreNames] = useState<string[]>([]);
 
   const [mode, setMode] = useState<JenisTandaTerima>('REKAP');
@@ -114,9 +111,7 @@ export function EditTandaTerimaDrawer({
     if (!open || !targetNoTandaTerima) return;
 
     const latestPenjualan = loadPenjualanFromStorage();
-    const latestDelivery = loadDeliveryFromStorage();
     setPenjualanList(latestPenjualan);
-    setDeliveryList(latestDelivery);
     setKnownStoreNames(loadAllKnownStoreNames());
 
     const targetKey = normInvoiceKey(targetNoTandaTerima);
@@ -149,7 +144,7 @@ export function EditTandaTerimaDrawer({
         (fk ? penjualanByFaktur.get(fk) : undefined);
       const effectiveConfirmed =
         isTandaTerimaConfirmedSelesai(row) ||
-        (parent ? isPenjualanConfirmedSelesai(parent) : false);
+        (parent ? isPenjualanTTLocked(parent) : false);
 
       return {
         id: row.id,
@@ -250,15 +245,14 @@ export function EditTandaTerimaDrawer({
     };
   };
 
-  // Build locked invoice lookup to exclude already-confirmed Selesai invoices when adding follow-up invoices
+  // Build TT-only locked invoice lookup (`isTTLocked: true`) when adding follow-up invoices
   const lockedLookup = useMemo(
     () =>
-      buildLockedInvoiceLookup({
+      buildTTLockedInvoiceLookup({
         penjualanList,
         tandaTerimaList: allItems,
-        deliveryList,
       }),
-    [penjualanList, allItems, deliveryList]
+    [penjualanList, allItems]
   );
 
   // Keys already present inside current draftRows
@@ -273,10 +267,10 @@ export function EditTandaTerimaDrawer({
     return { pids, fks };
   }, [draftRows]);
 
-  // Invoices eligible to be added as follow-up rows (NOT locked Selesai, NOT already in this TT)
+  // Invoices eligible to be added as follow-up rows (NOT TT-locked, NOT already in this TT)
   const addableInvoices = useMemo(() => {
     return penjualanList.filter((inv) => {
-      if (isInvoiceLockedAsSelesai(inv, lockedLookup)) return false;
+      if (isInvoiceTTLocked(inv, lockedLookup)) return false;
       if (existingDraftKeys.pids.has(inv.id)) return false;
       const fk = normInvoiceKey(inv.noFaktur);
       if (fk && fk !== '-' && existingDraftKeys.fks.has(fk)) return false;
@@ -560,6 +554,7 @@ export function EditTandaTerimaDrawer({
         source: row.source ?? 'penjualan',
         isConfirmedSelesai: effectiveSelesai,
         isConfirmedTT: effectiveSelesai,
+        isTTLocked: effectiveSelesai,
         status: effectiveSelesai ? 'Selesai' : 'Aktif / Berjalan',
         confirmedSelesaiAt: effectiveSelesai
           ? row.confirmedSelesaiAt || nowIso

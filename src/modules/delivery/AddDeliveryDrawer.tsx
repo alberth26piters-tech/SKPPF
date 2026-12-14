@@ -7,10 +7,6 @@ import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import {
-  buildLockedInvoiceLookup,
-  isInvoiceLockedAsSelesai,
-} from '../../services/konfirmasiSelesaiService';
-import {
   DeliveryItem,
   DeliveryMode,
   isKanvasParentDelivery,
@@ -19,7 +15,7 @@ import {
 import { FakturPendingStatusRecord } from '../../types/fakturPending';
 import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
-import { isTandaTerimaConfirmedSelesai, TandaTerimaItem } from '../../types/tandaTerima';
+import { TandaTerimaItem } from '../../types/tandaTerima';
 import {
   buildDeliveryAvailabilityContext,
   DELIVERY_IN_PROGRESS_LABEL,
@@ -345,17 +341,6 @@ export function AddDeliveryDrawer({
     ]
   );
 
-  // Lookup faktur / TT yang sudah dikonfirmasi Selesai (terkunci)
-  const lockedLookup = useMemo(
-    () =>
-      buildLockedInvoiceLookup({
-        penjualanList,
-        tandaTerimaList,
-        deliveryList: existingItems,
-      }),
-    [penjualanList, tandaTerimaList, existingItems]
-  );
-
   // Build unified multi-source autocomplete index:
   // Pending (incl. Saldo Awal) + Tanda Terima (eligible only) + No Rekap (eligible + pending) + No Faktur satuan
   const allSuggestions = useMemo<SearchSuggestion[]>(() => {
@@ -435,12 +420,7 @@ export function AddDeliveryDrawer({
         const normF = normSyncKey(tt.noFaktur);
         if (!normF) return;
 
-        // Skip jika baris Tanda Terima ini sendiri sudah dikonfirmasi Selesai (terkunci)
-        if (isTandaTerimaConfirmedSelesai(tt)) {
-          return;
-        }
-
-        // Skip Retur Full
+        // Skip Retur Full (NOTE: isTTLocked / Status Selesai di Tanda Terima TIDAK memblokir Input Pengantaran!)
         if (
           (tt.penjualanId && availability.returFull.byPenjualanId.has(tt.penjualanId)) ||
           availability.returFull.byFaktur.has(normF)
@@ -581,11 +561,6 @@ export function AddDeliveryDrawer({
 
       bucket.totalKnownInvoices += 1;
 
-      // Skip jika faktur sudah dikonfirmasi Selesai (terkunci)
-      if (isInvoiceLockedAsSelesai(inv, lockedLookup)) {
-        return;
-      }
-
       // Skip Retur Full
       if (
         availability.returFull.byPenjualanId.has(inv.id) ||
@@ -694,7 +669,6 @@ export function AddDeliveryDrawer({
       if (!normF) return;
 
       if (
-        isInvoiceLockedAsSelesai(inv, lockedLookup) ||
         availability.returFull.byPenjualanId.has(inv.id) ||
         availability.returFull.byFaktur.has(normF) ||
         availability.blockedActiveFakturs.has(normF) ||
@@ -740,7 +714,7 @@ export function AddDeliveryDrawer({
     });
 
     return results;
-  }, [penjualanList, tandaTerimaList, penjualanLookup, allocationMap, availability, lockedLookup]);
+  }, [penjualanList, tandaTerimaList, penjualanLookup, allocationMap, availability]);
 
   // Filter suggestions based on searchScope & searchText
   const filteredSuggestions = useMemo(() => {

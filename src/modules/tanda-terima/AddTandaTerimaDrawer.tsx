@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import { FreeTextAutocompleteInput } from '../../components/FreeTextAutocompleteInput';
 import { useAuth } from '../../context/AuthContext';
-import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
@@ -24,10 +23,9 @@ import {
   loadAllKnownStoreNames,
 } from '../../data/tandaTerimaStorage';
 import {
-  buildLockedInvoiceLookup,
-  isInvoiceLockedAsSelesai,
+  buildTTLockedInvoiceLookup,
+  isInvoiceTTLocked,
 } from '../../services/konfirmasiSelesaiService';
-import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
 import { JenisTandaTerima, TandaTerimaItem } from '../../types/tandaTerima';
 import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
@@ -74,7 +72,6 @@ export function AddTandaTerimaDrawer({
   const [activeTab, setActiveTab] = useState<InputSourceTab>('penjualan');
   const [pullMode, setPullMode] = useState<JenisTandaTerima>('REKAP');
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
-  const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>([]);
   const [masterDivisi, setMasterDivisi] = useState<string[]>([]);
   const [knownStoreNames, setKnownStoreNames] = useState<string[]>([]);
 
@@ -116,7 +113,6 @@ export function AddTandaTerimaDrawer({
     setActiveTab('penjualan');
     setPullMode('REKAP');
     setPenjualanList(loadPenjualanFromStorage());
-    setDeliveryList(loadDeliveryFromStorage());
     setMasterDivisi(divisiList);
     setKnownStoreNames(loadAllKnownStoreNames());
     setTglTandaTerima(today);
@@ -157,22 +153,21 @@ export function AddTandaTerimaDrawer({
   const getAllocatedManual = (inv: PenjualanItem): number =>
     allocationMap.get(inv.id)?.allocatedManual ?? 0;
 
-  // Lookup nomor faktur yang sudah dikonfirmasi "Selesai" (di TT, Delivery FM, atau Penjualan) agar terkunci
+  // Lookup nomor faktur yang sudah terkunci khusus Tanda Terima (`isTTLocked: true`)
   const lockedLookup = useMemo(
     () =>
-      buildLockedInvoiceLookup({
+      buildTTLockedInvoiceLookup({
         penjualanList,
         tandaTerimaList: existingItems,
-        deliveryList,
       }),
-    [penjualanList, existingItems, deliveryList]
+    [penjualanList, existingItems]
   );
 
-  // Keep all invoices that are NOT locked as "Selesai" (including sisaNominal === 0 so admin can add split/bonus TT before confirming)
+  // Keep all invoices that are NOT locked for new Tanda Terima (`isTTLocked !== true`)
   const availableInvoices = useMemo(
     () =>
       penjualanList
-        .filter((inv) => !isInvoiceLockedAsSelesai(inv, lockedLookup))
+        .filter((inv) => !isInvoiceTTLocked(inv, lockedLookup))
         .sort((a, b) => {
           const sisaA = getSisaNominal(a) > 0 ? 0 : 1;
           const sisaB = getSisaNominal(b) > 0 ? 0 : 1;
@@ -592,7 +587,7 @@ export function AddTandaTerimaDrawer({
     const noFakturKey = normInvoiceKey(noFaktur);
     if (
       (noFakturKey && lockedLookup.lockedFakturKeys.has(noFakturKey)) ||
-      (matchedPenjualan && isInvoiceLockedAsSelesai(matchedPenjualan, lockedLookup))
+      (matchedPenjualan && isInvoiceTTLocked(matchedPenjualan, lockedLookup))
     ) {
       return {
         error: `No Faktur "${noFaktur}" sudah dikonfirmasi Selesai (terkunci) sehingga tidak dapat ditarik lagi. Batalkan status Selesai dari Beranda jika perlu koreksi.`,
@@ -765,6 +760,7 @@ export function AddTandaTerimaDrawer({
         source: 'penjualan',
         isConfirmedSelesai: effectiveSelesai,
         isConfirmedTT: effectiveSelesai,
+        isTTLocked: effectiveSelesai,
         status: effectiveSelesai ? 'Selesai' : 'Aktif / Berjalan',
         ...(effectiveSelesai
           ? {

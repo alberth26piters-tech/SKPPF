@@ -232,59 +232,83 @@ export function exportReturFullToExcel(
   XLSX.writeFile(wb, `Export_Retur_Full_${getTodayISO()}.xlsx`);
 }
 
+export interface TandaTerimaExcelRow extends TandaTerimaItem {
+  sisaAlokasi?: number;
+  statusSelesai?: 'Selesai' | 'Belum Selesai';
+}
+
 export function exportTandaTerimaToExcel(
-  rows: TandaTerimaItem[],
-  meta: { searchQuery: string; startDate: string; endDate: string }
+  rows: TandaTerimaExcelRow[],
+  meta: { searchQuery: string; startDate: string; endDate: string; tabLabel?: string }
 ): void {
+  const uniqueTTCount = new Set(
+    rows.map((r) => (r.noTandaTerima || '').trim().toUpperCase()).filter(Boolean)
+  ).size;
+
   const totals = rows.reduce(
     (acc, r) => {
       const jf = toCleanNumber(r.jumlahFaktur);
       const jm = toCleanNumber(r.jumlahManual);
+      const sisa =
+        typeof r.sisaAlokasi === 'number'
+          ? toCleanNumber(Math.max(0, r.sisaAlokasi))
+          : Math.max(0, jf - jm);
       acc.jumlahFaktur += jf;
       acc.jumlahManual += jm;
-      acc.selisih += jf - jm;
+      acc.sisaAlokasi += sisa;
       return acc;
     },
-    { jumlahFaktur: 0, jumlahManual: 0, selisih: 0 }
+    { jumlahFaktur: 0, jumlahManual: 0, sisaAlokasi: 0 }
   );
 
   const filterInfo = [
+    meta.tabLabel ? `Tampilan: ${meta.tabLabel}` : null,
     `Periode Tgl Tanda Terima: ${formatPeriodeLabel(meta.startDate, meta.endDate)}`,
     meta.searchQuery.trim() ? `Pencarian: ${meta.searchQuery.trim()}` : 'Pencarian: Semua',
-  ].join(' | ');
+    `Total: ${uniqueTTCount} No Tanda Terima (${rows.length} Baris Faktur)`,
+  ]
+    .filter(Boolean)
+    .join(' | ');
 
   const sheetData: (string | number)[][] = [
     [getCompanyName()],
-    ['DATA TANDA TERIMA / NOTA MANUAL (SKPPF)'],
+    ['DATA TANDA TERIMA / NOTA MANUAL — RINCIAN PER FAKTUR (SKPPF)'],
     [filterInfo],
     [],
     [
       'Divisi',
-      'Tgl Tanda Terima',
       'No Tanda Terima',
+      'Tanggal',
       'No Rekap',
       'No Faktur',
       'Nama Toko',
-      'Area',
       'Jumlah Faktur',
       'Jumlah Manual',
-      'Selisih',
+      'Sisa Alokasi',
+      'Status Selesai',
       'Keterangan',
     ],
     ...rows.map((r) => {
       const jf = toCleanNumber(r.jumlahFaktur);
       const jm = toCleanNumber(r.jumlahManual);
+      const sisa =
+        typeof r.sisaAlokasi === 'number'
+          ? toCleanNumber(Math.max(0, r.sisaAlokasi))
+          : Math.max(0, jf - jm);
+      const statusLabel =
+        r.statusSelesai ??
+        (r.isConfirmedSelesai || r.status === 'Selesai' ? 'Selesai' : 'Belum Selesai');
       return [
         r.divisi,
-        r.tglTandaTerima ? formatDateDDMMYYYY(r.tglTandaTerima) : '-',
         r.noTandaTerima,
-        r.noRekap,
-        r.noFaktur,
+        r.tglTandaTerima ? formatDateDDMMYYYY(r.tglTandaTerima) : '-',
+        r.noRekap || '-',
+        r.noFaktur || '-',
         r.namaToko,
-        r.area || '-',
         jf,
         jm,
-        jf - jm,
+        sisa,
+        statusLabel,
         r.keterangan || '',
       ];
     }),
@@ -294,11 +318,11 @@ export function exportTandaTerimaToExcel(
       '',
       '',
       '',
-      '',
-      `Total (${rows.length} Faktur)`,
+      `Total (${uniqueTTCount} TT · ${rows.length} Faktur)`,
       toCleanNumber(totals.jumlahFaktur),
       toCleanNumber(totals.jumlahManual),
-      toCleanNumber(totals.selisih),
+      toCleanNumber(totals.sisaAlokasi),
+      '',
       '',
     ],
   ];
@@ -306,14 +330,14 @@ export function exportTandaTerimaToExcel(
   const ws = XLSX.utils.aoa_to_sheet(sheetData);
   applyExcelNumberFormatAndCols(ws, [
     { wch: 14 },
+    { wch: 24 },
+    { wch: 14 },
     { wch: 16 },
     { wch: 18 },
+    { wch: 28 },
+    { wch: 18 },
+    { wch: 18 },
     { wch: 16 },
-    { wch: 18 },
-    { wch: 26 },
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 18 },
     { wch: 16 },
     { wch: 28 },
   ]);
