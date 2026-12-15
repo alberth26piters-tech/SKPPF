@@ -44,7 +44,8 @@ import {
   FAKTUR_PENDING_AWAL_STORAGE_KEY,
   LIST_KREDIT_AWAL_STORAGE_KEY,
   RETUR_FULL_STORAGE_KEY,
-} from '../utils/laporanLK';
+} from '../types/storageKeys';
+import { trackFirestoreRead, trackFirestoreWrite } from './firebaseUsageTracker';
 
 const MASTER_DIVISI_STORAGE_KEY = 'skppf_master_divisi';
 const MASTER_KAS_STORAGE_KEY = 'skppf_master_kas';
@@ -608,6 +609,7 @@ async function writeKeyToFirestore(
       saveHashRegistry(registry);
 
       sessionMetrics.serverWrites += writesNeeded;
+      trackFirestoreWrite(writesNeeded);
       recomputeCachedChunkCount();
       emitStateUpdate({
         lastSyncedAt: nowIso,
@@ -660,6 +662,7 @@ async function writeKeyToFirestore(
     saveHashRegistry(registry);
 
     sessionMetrics.serverWrites += 1;
+    trackFirestoreWrite(1);
     emitStateUpdate({
       lastSyncedAt: nowIso,
     });
@@ -958,6 +961,7 @@ export function startFirestoreRealtimeSync(
 
         if (!snapshot.metadata.fromCache && changes.length > 0) {
           sessionMetrics.serverReads += changes.length;
+          trackFirestoreRead(changes.length);
         }
 
         if (changes.length > 0) {
@@ -1019,6 +1023,7 @@ export function startFirestoreRealtimeSync(
 
       if (!snap.metadata.fromCache) {
         sessionMetrics.serverReads += snap.size;
+        trackFirestoreRead(Math.max(1, snap.size));
       }
 
       const incoming = snap.docs.map((d) => ({
@@ -1143,6 +1148,7 @@ export async function pullDeltaCloudDataToLocal(): Promise<{
     const snap = await getDocs(q);
     if (!snap.metadata.fromCache) {
       sessionMetrics.serverReads += snap.size;
+      trackFirestoreRead(Math.max(1, snap.size));
     }
 
     const incoming = snap.docs.map((d) => ({
@@ -1197,6 +1203,7 @@ export async function resetCacheAndFullPull(): Promise<{
     const snap = await getDocs(query(collection(db, SKPPF_FIRESTORE_COLLECTION), limit(500)));
     if (!snap.metadata.fromCache) {
       sessionMetrics.serverReads += snap.size;
+      trackFirestoreRead(Math.max(1, snap.size));
     }
 
     const incoming = snap.docs.map((d) => ({
@@ -1413,6 +1420,7 @@ export async function commitStorageKeysInChunkedBatches(
         });
         await batch.commit();
         sessionMetrics.serverWrites += slice.length;
+        trackFirestoreWrite(slice.length);
       }
 
       if (batchIdx < totalBatches - 1 && delayMs > 0) {

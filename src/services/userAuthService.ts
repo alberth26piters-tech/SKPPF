@@ -22,6 +22,7 @@ import {
   SkppfUserRecord,
   UserRole,
 } from '../types/auth';
+import { trackFirestoreRead, trackFirestoreWrite } from './firebaseUsageTracker';
 
 interface RawFirestoreUserDoc {
   id: string;
@@ -78,6 +79,7 @@ async function fetchAllRawUsersPreferServer(): Promise<RawFirestoreUserDoc[]> {
   const colRef = collection(db, SKPPF_USERS_COLLECTION);
   try {
     const snap = await getDocsFromServer(colRef);
+    trackFirestoreRead(Math.max(1, snap.size));
     return snap.docs.map((d) =>
       parseFirestoreUser(d.id, (d.data() ?? {}) as Record<string, unknown>)
     );
@@ -100,6 +102,7 @@ export async function ensureDefaultAdminIfEmpty(): Promise<boolean> {
   try {
     const checkQuery = query(collection(db, SKPPF_USERS_COLLECTION), limit(1));
     const snap = await getDocsFromServer(checkQuery);
+    trackFirestoreRead(Math.max(1, snap.size));
     if (!snap.empty) {
       return false;
     }
@@ -115,6 +118,7 @@ export async function ensureDefaultAdminIfEmpty(): Promise<boolean> {
       },
       { merge: true }
     );
+    trackFirestoreWrite(1);
     return true;
   } catch (error) {
     // Never seed if offline or permission denied — let caller handle gracefully
@@ -214,6 +218,9 @@ export function subscribeAllUsers(
   return onSnapshot(
     colRef,
     (snapshot) => {
+      if (!snapshot.metadata.fromCache) {
+        trackFirestoreRead(Math.max(1, snapshot.docChanges().length || snapshot.size));
+      }
       const list = snapshot.docs
         .map((d) =>
           toPublicUserRecord(parseFirestoreUser(d.id, (d.data() ?? {}) as Record<string, unknown>))
@@ -249,6 +256,9 @@ export function subscribeActiveSessionUser(
   return onSnapshot(
     userRef,
     (snap) => {
+      if (!snap.metadata.fromCache) {
+        trackFirestoreRead(1);
+      }
       // Avoid logging out from an empty local cache before server confirms
       if (!snap.exists()) {
         if (!snap.metadata.fromCache) {
@@ -325,6 +335,7 @@ export async function createUserAccount(input: CreateUserInput): Promise<void> {
     },
     { merge: true }
   );
+  trackFirestoreWrite(1);
 }
 
 export interface UpdateUserProfileInput {
@@ -354,6 +365,7 @@ export async function updateUserAccount(
     },
     { merge: true }
   );
+  trackFirestoreWrite(1);
 }
 
 export async function updateUserPassword(docId: string, newPassword: string): Promise<void> {
@@ -368,6 +380,7 @@ export async function updateUserPassword(docId: string, newPassword: string): Pr
     },
     { merge: true }
   );
+  trackFirestoreWrite(1);
 }
 
 export async function toggleUserActiveStatus(docId: string, aktif: boolean): Promise<void> {
@@ -378,4 +391,5 @@ export async function toggleUserActiveStatus(docId: string, aktif: boolean): Pro
     },
     { merge: true }
   );
+  trackFirestoreWrite(1);
 }

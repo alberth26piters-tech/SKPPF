@@ -24,11 +24,13 @@ import {
 import { recordAuditLog } from '../../services/auditLogService';
 import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
 import { AuditLogModule } from '../../types/auditLog';
+import { MenuKey } from '../../types/navigation';
 import { DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { getBackupReminderStatus, getLastBackupTimestamp } from '../../utils/backupRestore';
 import { formatDateDDMMYYYY } from '../../utils/format';
 import { BackupRestorePanel } from './BackupRestorePanel';
 import { FirebaseSyncPanel } from './FirebaseSyncPanel';
+import { FirebaseUsageCard } from './FirebaseUsageCard';
 
 interface MasterListSectionProps {
   title: string;
@@ -344,12 +346,14 @@ interface SetupModuleProps {
   companyName: string;
   onUpdateCompanyName: (newName: string) => void;
   onDatabaseChanged?: () => void;
+  onNavigateMenu?: (menu: MenuKey) => void;
 }
 
 export function SetupModule({
   companyName,
   onUpdateCompanyName,
   onDatabaseChanged,
+  onNavigateMenu,
 }: SetupModuleProps) {
   const { canDeleteData } = useAuth();
   const [activeTab, setActiveTab] = useState<SetupTab>('general');
@@ -626,9 +630,17 @@ export function SetupModule({
           <FirebaseSyncPanel
             onNotify={triggerNotice}
             onDatabaseChanged={handleDatabaseChanged}
+            onOpenTutupBuku={onNavigateMenu ? () => onNavigateMenu('tutup-buku') : undefined}
           />
         ) : (
           <>
+        {/* 0. Status Penggunaan & Kapasitas Firebase */}
+        <FirebaseUsageCard
+          canOpenTutupBuku={canDeleteData}
+          onOpenTutupBuku={onNavigateMenu ? () => onNavigateMenu('tutup-buku') : undefined}
+          onNotify={triggerNotice}
+        />
+
         {/* 1. Pengaturan Identitas Perusahaan */}
         <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
           <div className="flex items-center gap-2.5 px-4 py-3 bg-slate-50 border-b border-slate-200">

@@ -32,6 +32,14 @@ import {
   normalizeRole,
 } from '../types/auth';
 import { formatDateDDMMYYYY, formatNominal } from '../utils/format';
+import {
+  adjustCachedAuditLogStats,
+  estimateUtf8ByteLength,
+  trackFirestoreDelete,
+  trackFirestoreRead,
+  trackFirestoreWrite,
+  updateCachedAuditLogStats,
+} from './firebaseUsageTracker';
 
 export const AUDIT_SOURCE_WEB_VERCEL = 'Web Vercel';
 const MAX_BATCH_OPS = 400;
@@ -186,6 +194,8 @@ export async function recordAuditLog(input: AuditLogInput): Promise<void> {
 
   try {
     await setDoc(newDocRef, payload);
+    trackFirestoreWrite(1);
+    adjustCachedAuditLogStats(1, estimateUtf8ByteLength(JSON.stringify(payload)));
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `${SKPPF_AUDIT_LOGS_COLLECTION}/${newDocRef.id}`);
   }
@@ -213,11 +223,16 @@ export async function recordAuditLogsBatch(inputs: AuditLogInput[]): Promise<voi
     for (let i = 0; i < validInputs.length; i += MAX_BATCH_OPS) {
       const slice = validInputs.slice(i, i + MAX_BATCH_OPS);
       const batch = writeBatch(db);
+      let sliceBytes = 0;
       slice.forEach((entry, idx) => {
         const docRef = doc(colRef);
-        batch.set(docRef, buildAuditDocPayload(entry, actor, baseMs, i + idx));
+        const payload = buildAuditDocPayload(entry, actor, baseMs, i + idx);
+        sliceBytes += estimateUtf8ByteLength(JSON.stringify(payload));
+        batch.set(docRef, payload);
       });
       await batch.commit();
+      trackFirestoreWrite(slice.length);
+      adjustCachedAuditLogStats(slice.length, sliceBytes);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, SKPPF_AUDIT_LOGS_COLLECTION);
@@ -370,11 +385,15 @@ export async function fetchAuditLogs(maxLimit = 1000): Promise<AuditLogRecord[]>
     const colRef = collection(db, SKPPF_AUDIT_LOGS_COLLECTION);
     const q = query(colRef, orderBy('timestamp', 'desc'), limit(maxLimit));
     const snap = await getDocs(q);
+    if (!snap.metadata.fromCache) {
+      trackFirestoreRead(Math.max(1, snap.size));
+    }
     const list: AuditLogRecord[] = [];
     snap.forEach((docSnap) => {
       list.push(mapDocToAuditLog(docSnap.id, docSnap.data() as Record<string, unknown>));
     });
     list.sort((a, b) => b.timestampMs - a.timestampMs);
+    updateCachedAuditLogStats(list.length, estimateUtf8ByteLength(JSON.stringify(list)));
     return list;
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, SKPPF_AUDIT_LOGS_COLLECTION);
@@ -408,6 +427,9 @@ export async function purgeOldAuditLogs(daysOld = 90): Promise<{ deletedCount: n
     const colRef = collection(db, SKPPF_AUDIT_LOGS_COLLECTION);
     const oldQuery = query(colRef, where('timestamp', '<', cutoffIso));
     const snap = await getDocs(oldQuery);
+    if (!snap.metadata.fromCache) {
+      trackFirestoreRead(Math.max(1, snap.size));
+    }
 
     if (snap.empty) {
       return { deletedCount: 0 };
@@ -417,8 +439,14 @@ export async function purgeOldAuditLogs(daysOld = 90): Promise<{ deletedCount: n
     for (let i = 0; i < docs.length; i += MAX_BATCH_OPS) {
       const slice = docs.slice(i, i + MAX_BATCH_OPS);
       const batch = writeBatch(db);
-      slice.forEach((d) => batch.delete(d.ref));
+      let sliceBytes = 0;
+      slice.forEach((d) => {
+        sliceBytes += estimateUtf8ByteLength(JSON.stringify(d.data() ?? {}));
+        batch.delete(d.ref);
+      });
       await batch.commit();
+      trackFirestoreDelete(slice.length);
+      adjustCachedAuditLogStats(-slice.length, -sliceBytes);
     }
 
     return { deletedCount: docs.length };

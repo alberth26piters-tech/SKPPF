@@ -21,9 +21,17 @@ import {
   normInvoiceKey,
 } from './partialInvoice';
 
-export const RETUR_FULL_STORAGE_KEY = 'skppf_retur_full';
-export const FAKTUR_PENDING_AWAL_STORAGE_KEY = 'skppf_faktur_pending_awal';
-export const LIST_KREDIT_AWAL_STORAGE_KEY = 'skppf_list_kredit_awal';
+import {
+  FAKTUR_PENDING_AWAL_STORAGE_KEY,
+  LIST_KREDIT_AWAL_STORAGE_KEY,
+  RETUR_FULL_STORAGE_KEY,
+} from '../types/storageKeys';
+
+export {
+  FAKTUR_PENDING_AWAL_STORAGE_KEY,
+  LIST_KREDIT_AWAL_STORAGE_KEY,
+  RETUR_FULL_STORAGE_KEY,
+};
 
 export type LaporanLKStatus =
   | 'Retur Full'

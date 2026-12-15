@@ -248,6 +248,7 @@ export default function App() {
             companyName={companyName}
             onUpdateCompanyName={handleUpdateCompanyName}
             onDatabaseChanged={() => setCompanyName(loadCompanyName())}
+            onNavigateMenu={handleSelectMenu}
           />
         ) : null;
       case 'manajemen-user':

@@ -15,10 +15,12 @@ import { useAuth } from '../../context/AuthContext';
 import { useFirebase } from '../../context/FirebaseContext';
 import { FIREBASE_CONFIG_STORAGE_KEY } from '../../firebase';
 import { LAST_SYNC_AT_STORAGE_KEY, SYNCED_SKPPF_KEYS } from '../../services/firestoreSync';
+import { FirebaseUsageCard } from './FirebaseUsageCard';
 
 interface FirebaseSyncPanelProps {
   onNotify: (msg: string) => void;
   onDatabaseChanged?: () => void;
+  onOpenTutupBuku?: () => void;
 }
 
 function formatSyncTimestamp(iso: string | null): string {
@@ -34,7 +36,11 @@ function formatSyncTimestamp(iso: string | null): string {
   return `${dd}/${mm}/${yyyy} ${hh}:${min}:${ss}`;
 }
 
-export function FirebaseSyncPanel({ onNotify, onDatabaseChanged }: FirebaseSyncPanelProps) {
+export function FirebaseSyncPanel({
+  onNotify,
+  onDatabaseChanged,
+  onOpenTutupBuku,
+}: FirebaseSyncPanelProps) {
   const { canDeleteData } = useAuth();
   const {
     projectId,
@@ -147,6 +153,13 @@ service cloud.firestore {
 
   return (
     <div className="space-y-6">
+      {/* 0. Status Penggunaan & Kapasitas Firebase (Paket Spark — 1 GB) */}
+      <FirebaseUsageCard
+        canOpenTutupBuku={canDeleteData}
+        onOpenTutupBuku={onOpenTutupBuku}
+        onNotify={onNotify}
+      />
+
       {/* 1. Widget Pemantau Penghematan Kuota Sesi Ini */}
       <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-slate-50 border-b border-slate-200">
