@@ -1,23 +1,36 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Check,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
+  MapPin,
   Pencil,
   Plus,
   Search,
   Shield,
   ShieldCheck,
+  Sparkles,
   UserCheck,
   UserCog,
   UserX,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import {
+  CabangWilayah,
+  getWilayahForKas,
+  loadKasWilayahMap,
+  loadMasterKas,
+  MASTER_KAS_STORAGE_KEY,
+  MASTER_KAS_WILAYAH_STORAGE_KEY,
+} from '../../data/masterDataStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { buildFieldDiffSummary, recordAuditLog } from '../../services/auditLogService';
 import {
   createUserAccount,
@@ -27,7 +40,21 @@ import {
   updateUserPassword,
 } from '../../services/userAuthService';
 import { AuditFieldDef } from '../../types/auditLog';
-import { ROLE_OPTIONS, SkppfUserRecord, UserRole } from '../../types/auth';
+import {
+  buildUserAccessPreset,
+  createDefaultAccessConfigForRole,
+  HomebaseCabang,
+  PERMISSION_ACTION_COLUMNS,
+  PERMISSION_MENU_ROWS,
+  PermissionAction,
+  PermissionMenuGroup,
+  resolveUserAccessConfig,
+  ROLE_OPTIONS,
+  SkppfUserRecord,
+  UserAccessConfig,
+  UserAccessPresetKey,
+  UserRole,
+} from '../../types/auth';
 
 const USER_AUDIT_FIELDS: AuditFieldDef<
   Pick<SkppfUserRecord, 'namaLengkap' | 'role' | 'aktif'>
@@ -43,7 +70,90 @@ type ModalMode =
   | { type: 'edit'; user: SkppfUserRecord }
   | { type: 'password'; user: SkppfUserRecord };
 
-export function UserManagementModule() {
+interface UserManagementModuleProps {
+  embedded?: boolean;
+}
+
+const PRESET_BUTTONS: {
+  key: UserAccessPresetKey;
+  label: string;
+  desc: string;
+  badgeClass: string;
+}[] = [
+  {
+    key: 'admin_poso',
+    label: 'Admin Poso (PS)',
+    desc: 'Import PS+MW, Ops PS, Kas Seri 1, Lintas Cabang (TT, Setoran, Kredit)',
+    badgeClass: 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100',
+  },
+  {
+    key: 'admin_morowali',
+    label: 'Admin Morowali (MW)',
+    desc: 'Import MW, Ops MW, Kas Seri 2, Lintas Cabang (TT, Setoran, Kredit)',
+    badgeClass: 'border-teal-300 bg-teal-50 text-teal-800 hover:bg-teal-100',
+  },
+  {
+    key: 'kasir_setoran',
+    label: 'Kasir Setoran',
+    desc: 'Fokus Setoran & Kas sesuai cabang + Lintas Cabang (TT, Setoran, Kredit)',
+    badgeClass: 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100',
+  },
+  {
+    key: 'viewer',
+    label: 'Viewer (Baca Saja)',
+    desc: 'Lihat semua data & tarik laporan Excel/Cetak',
+    badgeClass: 'border-slate-300 bg-slate-50 text-slate-800 hover:bg-slate-100',
+  },
+];
+
+function summarizeAccessConfig(
+  user: SkppfUserRecord,
+  masterKas: readonly string[]
+): {
+  homebaseLabel: string;
+  homebaseClass: string;
+  importLabel: string;
+  kasLabel: string;
+  lintasCabang: boolean;
+} {
+  const cfg = resolveUserAccessConfig(user, masterKas);
+  const homebaseLabel =
+    user.role === 'Administrator' || cfg.homebaseCabang === 'ALL'
+      ? 'Semua Cabang'
+      : cfg.homebaseCabang === 'PS'
+        ? 'Poso (PS)'
+        : 'Morowali (MW)';
+  const homebaseClass =
+    user.role === 'Administrator' || cfg.homebaseCabang === 'ALL'
+      ? 'bg-slate-100 text-slate-700 border-slate-300'
+      : cfg.homebaseCabang === 'PS'
+        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+        : 'bg-teal-50 text-teal-800 border-teal-200';
+
+  const importLabel =
+    cfg.aksesImportWilayah.length === 2
+      ? 'Import: PS & MW'
+      : cfg.aksesImportWilayah.length === 1
+        ? `Import: ${cfg.aksesImportWilayah[0]}`
+        : 'Tanpa Import';
+
+  const kasLabel =
+    user.role === 'Administrator' || cfg.aksesKas.length >= masterKas.length
+      ? 'Semua Kas'
+      : cfg.aksesKas.length > 0
+        ? cfg.aksesKas.join(', ')
+        : 'Belum dipilih';
+
+  return {
+    homebaseLabel,
+    homebaseClass,
+    importLabel,
+    kasLabel,
+    lintasCabang: user.role === 'Administrator' || cfg.izinLintasCabangSetoran,
+  };
+}
+
+export function UserManagementModule({ embedded = false }: UserManagementModuleProps) {
   const { session, canManageUsers } = useAuth();
   const [users, setUsers] = useState<SkppfUserRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -54,17 +164,33 @@ export function UserManagementModule() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
+  const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
+  const [kasWilayahMap, setKasWilayahMap] = useState(() => loadKasWilayahMap(loadMasterKas()));
+
   // Modal state
   const [modal, setModal] = useState<ModalMode>({ type: 'none' });
   const [formUsername, setFormUsername] = useState('');
   const [formNamaLengkap, setFormNamaLengkap] = useState('');
   const [formPassword, setFormPassword] = useState('');
   const [formConfirmPassword, setFormConfirmPassword] = useState('');
-  const [formRole, setFormRole] = useState<UserRole>('Viewer');
+  const [formRole, setFormRole] = useState<UserRole>('Admin Staf');
   const [formAktif, setFormAktif] = useState(true);
+  const [formAccess, setFormAccess] = useState<UserAccessConfig>(() =>
+    createDefaultAccessConfigForRole('Admin Staf', loadMasterKas())
+  );
   const [showPwd, setShowPwd] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+
+  useBackgroundSync({
+    isLocked: modal.type !== 'none',
+    watchKeys: [MASTER_KAS_STORAGE_KEY, MASTER_KAS_WILAYAH_STORAGE_KEY],
+    onSilentRefresh: () => {
+      const nextKas = loadMasterKas();
+      setMasterKas(nextKas);
+      setKasWilayahMap(loadKasWilayahMap(nextKas));
+    },
+  });
 
   useEffect(() => {
     setLoading(true);
@@ -89,6 +215,12 @@ export function UserManagementModule() {
       setNotice((curr) => (curr === message ? null : curr));
     }, 3500);
   };
+
+  const kasByWilayah = useMemo(() => {
+    const ps = masterKas.filter((k) => getWilayahForKas(k, kasWilayahMap) === 'PS');
+    const mw = masterKas.filter((k) => getWilayahForKas(k, kasWilayahMap) === 'MW');
+    return { ps, mw };
+  }, [masterKas, kasWilayahMap]);
 
   const activeAdminCount = useMemo(
     () => users.filter((u) => u.role === 'Administrator' && u.aktif).length,
@@ -136,22 +268,35 @@ export function UserManagementModule() {
   };
 
   const openCreateModal = () => {
+    const freshKas = loadMasterKas();
+    const freshMap = loadKasWilayahMap(freshKas);
+    setMasterKas(freshKas);
+    setKasWilayahMap(freshMap);
+    const preset = buildUserAccessPreset('admin_poso', freshKas, freshMap);
+
     setFormUsername('');
     setFormNamaLengkap('');
     setFormPassword('');
     setFormConfirmPassword('');
-    setFormRole('Viewer');
+    setFormRole(preset.role);
     setFormAktif(true);
+    setFormAccess(preset.accessConfig);
     setShowPwd(false);
     setModalError(null);
     setModal({ type: 'create' });
   };
 
   const openEditModal = (user: SkppfUserRecord) => {
+    const freshKas = loadMasterKas();
+    const freshMap = loadKasWilayahMap(freshKas);
+    setMasterKas(freshKas);
+    setKasWilayahMap(freshMap);
+
     setFormUsername(user.username);
     setFormNamaLengkap(user.namaLengkap);
     setFormRole(user.role);
     setFormAktif(user.aktif);
+    setFormAccess(resolveUserAccessConfig(user, freshKas));
     setModalError(null);
     setModal({ type: 'edit', user });
   };
@@ -164,8 +309,148 @@ export function UserManagementModule() {
     setModal({ type: 'password', user });
   };
 
+  const handleApplyPreset = (presetKey: UserAccessPresetKey) => {
+    const preferredBranch: CabangWilayah =
+      formAccess.homebaseCabang === 'MW' ? 'MW' : 'PS';
+    const next = buildUserAccessPreset(presetKey, masterKas, kasWilayahMap, preferredBranch);
+    setFormRole(next.role);
+    setFormAccess(next.accessConfig);
+  };
+
+  const handleRoleChange = (nextRole: UserRole) => {
+    setFormRole(nextRole);
+    if (nextRole === 'Administrator') {
+      setFormAccess(createDefaultAccessConfigForRole('Administrator', masterKas));
+    } else if (nextRole === 'Viewer') {
+      setFormAccess((prev) => ({
+        ...prev,
+        aksesImportWilayah: [],
+        izinLintasCabangSetoran: false,
+        menuPermissions: createDefaultAccessConfigForRole('Viewer', masterKas).menuPermissions,
+      }));
+    }
+  };
+
+  const handleHomebaseChange = (nextHomebase: HomebaseCabang) => {
+    setFormAccess((prev) => {
+      if (nextHomebase === 'ALL') {
+        return {
+          ...prev,
+          homebaseCabang: 'ALL',
+          aksesOperasionalWilayah: ['PS', 'MW'],
+          aksesKas: [...masterKas],
+        };
+      }
+      const matchingKas = nextHomebase === 'PS' ? kasByWilayah.ps : kasByWilayah.mw;
+      return {
+        ...prev,
+        homebaseCabang: nextHomebase,
+        aksesOperasionalWilayah: [nextHomebase],
+        aksesKas: matchingKas.length > 0 ? matchingKas : prev.aksesKas,
+      };
+    });
+  };
+
+  const toggleBranchList = (
+    field: 'aksesImportWilayah' | 'aksesOperasionalWilayah',
+    branch: CabangWilayah
+  ) => {
+    setFormAccess((prev) => {
+      const current = prev[field];
+      const exists = current.includes(branch);
+      const nextList = exists
+        ? current.filter((b) => b !== branch)
+        : [...current, branch];
+      // Operational branch must keep at least 1 checked
+      if (field === 'aksesOperasionalWilayah' && nextList.length === 0) {
+        return prev;
+      }
+      return {
+        ...prev,
+        [field]: nextList,
+      };
+    });
+  };
+
+  const toggleKasSelection = (kasName: string) => {
+    setFormAccess((prev) => {
+      const exists = prev.aksesKas.includes(kasName);
+      return {
+        ...prev,
+        aksesKas: exists
+          ? prev.aksesKas.filter((k) => k !== kasName)
+          : [...prev.aksesKas, kasName],
+      };
+    });
+  };
+
+  const selectKasSeries = (wilayah: CabangWilayah | 'ALL') => {
+    setFormAccess((prev) => ({
+      ...prev,
+      aksesKas:
+        wilayah === 'ALL'
+          ? [...masterKas]
+          : wilayah === 'PS'
+            ? [...kasByWilayah.ps]
+            : [...kasByWilayah.mw],
+    }));
+  };
+
+  const toggleMatrixCell = (group: PermissionMenuGroup, action: PermissionAction) => {
+    setFormAccess((prev) => {
+      const currentFlags = prev.menuPermissions[group];
+      const nextVal = !currentFlags[action];
+      const updatedFlags = {
+        ...currentFlags,
+        [action]: nextVal,
+      };
+      // Checking Tambah/Edit/Hapus/ImportExport automatically enables Lihat; unchecking Lihat clears write flags
+      if (action !== 'lihat' && nextVal) {
+        updatedFlags.lihat = true;
+      }
+      if (action === 'lihat' && !nextVal) {
+        updatedFlags.tambah = false;
+        updatedFlags.edit = false;
+        updatedFlags.hapus = false;
+        updatedFlags.importExport = false;
+      }
+      return {
+        ...prev,
+        menuPermissions: {
+          ...prev.menuPermissions,
+          [group]: updatedFlags,
+        },
+      };
+    });
+  };
+
+  const toggleMatrixRowAll = (group: PermissionMenuGroup) => {
+    setFormAccess((prev) => {
+      const current = prev.menuPermissions[group];
+      const allChecked =
+        current.lihat && current.tambah && current.edit && current.hapus && current.importExport;
+      const nextVal = !allChecked;
+      return {
+        ...prev,
+        menuPermissions: {
+          ...prev.menuPermissions,
+          [group]: {
+            lihat: nextVal,
+            tambah: nextVal,
+            edit: nextVal,
+            hapus: nextVal,
+            importExport: nextVal,
+          },
+        },
+      };
+    });
+  };
+
   const isCurrentUser = (u: SkppfUserRecord): boolean =>
-    Boolean(session && (session.id === u.id || session.username.toLowerCase() === u.username.toLowerCase()));
+    Boolean(
+      session &&
+        (session.id === u.id || session.username.toLowerCase() === u.username.toLowerCase())
+    );
 
   const handleToggleActive = async (user: SkppfUserRecord) => {
     if (togglingId) return;
@@ -210,6 +495,10 @@ export function UserManagementModule() {
         setModalError('Konfirmasi password tidak cocok.');
         return;
       }
+      if (formRole !== 'Administrator' && formAccess.aksesKas.length === 0) {
+        setModalError('Pilih minimal 1 Buku Kas yang dapat diakses oleh akun ini.');
+        return;
+      }
       setSubmitting(true);
       try {
         await createUserAccount({
@@ -218,6 +507,7 @@ export function UserManagementModule() {
           namaLengkap: formNamaLengkap,
           role: formRole,
           aktif: formAktif,
+          accessConfig: formAccess,
         });
         const cleanUser = formUsername.trim();
         const cleanName = formNamaLengkap.trim() || cleanUser;
@@ -225,7 +515,7 @@ export function UserManagementModule() {
           modul: 'Manajemen User',
           aksi: 'TAMBAH',
           referensi: `${cleanUser} (${cleanName})`,
-          ringkasanPerubahan: `Role: ${formRole}; Status: ${formAktif ? 'Aktif' : 'Nonaktif'}`,
+          ringkasanPerubahan: `Role: ${formRole}; Cabang: ${formAccess.homebaseCabang}; Kas: ${formAccess.aksesKas.join(', ') || 'Semua'}; Lintas Cabang: ${formAccess.izinLintasCabangSetoran ? 'Ya' : 'Tidak'}`,
         });
         setModal({ type: 'none' });
         triggerNotice(`User "${cleanUser}" berhasil ditambahkan.`);
@@ -254,6 +544,10 @@ export function UserManagementModule() {
         setModalError('Minimal harus tersisa 1 akun Administrator yang aktif.');
         return;
       }
+      if (formRole !== 'Administrator' && formAccess.aksesKas.length === 0) {
+        setModalError('Pilih minimal 1 Buku Kas yang dapat diakses oleh akun ini.');
+        return;
+      }
 
       setSubmitting(true);
       try {
@@ -261,6 +555,7 @@ export function UserManagementModule() {
           namaLengkap: formNamaLengkap,
           role: formRole,
           aktif: formAktif,
+          accessConfig: formAccess,
         });
         const nextName = formNamaLengkap.trim() || target.username;
         const diffSummary = buildFieldDiffSummary(
@@ -268,16 +563,28 @@ export function UserManagementModule() {
           { namaLengkap: nextName, role: formRole, aktif: formAktif },
           USER_AUDIT_FIELDS
         );
-        if (diffSummary) {
+        const accessChanged =
+          JSON.stringify(resolveUserAccessConfig(target, masterKas)) !==
+          JSON.stringify(formAccess);
+        const finalSummary = [
+          diffSummary,
+          accessChanged
+            ? `Hak Akses diperbarui (Cabang: ${formAccess.homebaseCabang}, Kas: ${formAccess.aksesKas.join(', ')}, Lintas Cabang: ${formAccess.izinLintasCabangSetoran ? 'Ya' : 'Tidak'})`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('; ');
+
+        if (finalSummary) {
           void recordAuditLog({
             modul: 'Manajemen User',
             aksi: 'EDIT',
             referensi: `${target.username} (${nextName})`,
-            ringkasanPerubahan: diffSummary,
+            ringkasanPerubahan: finalSummary,
           });
         }
         setModal({ type: 'none' });
-        triggerNotice(`Data akun "${target.username}" berhasil diperbarui.`);
+        triggerNotice(`Data & hak akses akun "${target.username}" berhasil diperbarui.`);
       } catch (err) {
         setModalError(err instanceof Error ? err.message : 'Gagal menyimpan perubahan akun.');
       } finally {
@@ -299,12 +606,12 @@ export function UserManagementModule() {
           modul: 'Manajemen User',
           aksi: 'EDIT',
           referensi: `${target.username} (${target.namaLengkap})`,
-          ringkasanPerubahan: 'Password: [Diubah]',
+          ringkasanPerubahan: 'Password: [Di-reset oleh Administrator]',
         });
         setModal({ type: 'none' });
-        triggerNotice(`Password untuk "${target.username}" berhasil diperbarui.`);
+        triggerNotice(`Password untuk "${target.username}" berhasil di-reset.`);
       } catch (err) {
-        setModalError(err instanceof Error ? err.message : 'Gagal mengganti password.');
+        setModalError(err instanceof Error ? err.message : 'Gagal me-reset password.');
       } finally {
         setSubmitting(false);
       }
@@ -317,31 +624,45 @@ export function UserManagementModule() {
 
   const selectedRoleOption =
     ROLE_OPTIONS.find((opt) => opt.value === formRole) ?? ROLE_OPTIONS[2];
+  const isAdminSelected = formRole === 'Administrator';
 
   return (
     <div className="flex flex-col flex-1 min-h-full w-full max-w-full min-w-0 overflow-x-hidden">
-      {/* Header */}
-      <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="min-w-0">
-          <h2 className="text-lg font-bold text-slate-900 tracking-tight flex items-center gap-2">
-            <Users className="w-5 h-5 text-blue-700 shrink-0" />
-            Manajemen User &amp; Hak Akses
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Kelola akun pengguna SKPPF (skppf_users) — Administrator (kontrol penuh), Admin Staf (input &amp; edit operasional), Viewer (lihat &amp; tarik laporan).
-          </p>
-        </div>
+      {/* Header (omitted redundant outer padding when embedded in Setup tab) */}
+      {!embedded && (
+        <div className="px-5 sm:px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold text-slate-900 tracking-tight flex items-center gap-2">
+              <Users className="w-5 h-5 text-blue-700 shrink-0" />
+              Manajemen User &amp; Daftar Hak Akses
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Atur akun, cabang wilayah (Poso PS / Morowali MW), pilihan buku kas, izin jembatan lintas cabang, dan matriks hak akses per menu.
+            </p>
+          </div>
 
-        {notice && (
-          <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+          {notice && (
+            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+              <Check className="w-4 h-4 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Body */}
+      <div
+        className={`flex-1 flex flex-col min-h-0 space-y-4 ${
+          embedded ? '' : 'px-5 sm:px-6 py-4'
+        }`}
+      >
+        {embedded && notice && (
+          <div className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md">
             <Check className="w-4 h-4 shrink-0" />
             <span>{notice}</span>
           </div>
         )}
-      </div>
 
-      {/* Body */}
-      <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-4">
         {/* Ringkasan Akun */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 shrink-0">
           <div className="p-3.5 rounded-md border border-slate-200 bg-slate-50/70">
@@ -446,14 +767,18 @@ export function UserManagementModule() {
 
         {/* Users Table */}
         <div className="flex-1 min-h-[300px] border border-slate-300 rounded-md overflow-x-auto overflow-y-auto bg-white">
-          <table className="w-full text-xs border-collapse min-w-[780px]">
+          <table className="w-full text-xs border-collapse min-w-[960px]">
             <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-300">
               <tr className="font-semibold text-slate-700">
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 w-44">Username</th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200">Nama Lengkap</th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 w-40">Username</th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 w-44">
+                  Nama Lengkap
+                </th>
                 <th className="px-3 py-2.5 text-left border-r border-slate-200 w-32">Role</th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 w-32">Status</th>
-                <th className="px-3 py-2.5 text-left border-r border-slate-200 w-28">Password</th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200">
+                  Cakupan Cabang &amp; Buku Kas
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 w-24">Status</th>
                 <th className="px-3 py-2.5 text-center w-64">Aksi</th>
               </tr>
             </thead>
@@ -477,6 +802,7 @@ export function UserManagementModule() {
                 filteredUsers.map((user, idx) => {
                   const self = isCurrentUser(user);
                   const isBusy = togglingId === user.id;
+                  const scope = summarizeAccessConfig(user, masterKas);
 
                   return (
                     <tr
@@ -517,6 +843,32 @@ export function UserManagementModule() {
                         </span>
                       </td>
                       <td className="px-3 py-2.5 border-r border-slate-200">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border ${scope.homebaseClass}`}
+                          >
+                            <MapPin className="w-2.5 h-2.5" />
+                            {scope.homebaseLabel}
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-slate-200 bg-slate-50 text-slate-700">
+                            {scope.importLabel}
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-blue-200 bg-blue-50/70 text-blue-800">
+                            <Wallet className="w-2.5 h-2.5" />
+                            {scope.kasLabel}
+                          </span>
+                          {scope.lintasCabang && (
+                            <span
+                              title="Boleh Tarik Faktur Lintas Cabang (PS ↔ MW): Tanda Terima Manual/Pecah Nota, Setoran Pengantaran & Penagihan, serta List Kredit"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border border-violet-200 bg-violet-50 text-violet-800"
+                            >
+                              <ArrowLeftRight className="w-2.5 h-2.5" />
+                              Lintas Cabang (TT · Setoran · Kredit)
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 border-r border-slate-200">
                         <span
                           className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded border ${
                             user.aktif
@@ -527,9 +879,6 @@ export function UserManagementModule() {
                           {user.aktif ? 'Aktif' : 'Nonaktif'}
                         </span>
                       </td>
-                      <td className="px-3 py-2.5 border-r border-slate-200 font-mono text-slate-400 tracking-widest">
-                        ••••••••
-                      </td>
                       <td className="px-3 py-2 text-center">
                         <div className="inline-flex items-center justify-center gap-1.5">
                           <button
@@ -538,15 +887,16 @@ export function UserManagementModule() {
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded cursor-pointer"
                           >
                             <Pencil className="w-3 h-3" />
-                            Edit
+                            Edit Akses
                           </button>
                           <button
                             type="button"
                             onClick={() => openPasswordModal(user)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded cursor-pointer"
+                            title={`Reset password untuk akun ${user.username}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded whitespace-nowrap cursor-pointer"
                           >
                             <KeyRound className="w-3 h-3" />
-                            Password
+                            Reset Password
                           </button>
                           <button
                             type="button"
@@ -599,16 +949,18 @@ export function UserManagementModule() {
           onClick={closeModal}
         >
           <div
-            className="w-full max-w-md bg-white border border-slate-300 rounded-xl shadow-2xl overflow-hidden"
+            className={`w-full ${
+              modal.type === 'password' ? 'max-w-md' : 'max-w-4xl'
+            } max-h-[92vh] flex flex-col bg-white border border-slate-300 rounded-xl shadow-2xl overflow-hidden`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 bg-slate-50">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
               <h3 className="text-sm font-bold text-slate-900">
                 {modal.type === 'create'
-                  ? 'Tambah User Baru'
+                  ? 'Tambah User Baru & Atur Hak Akses'
                   : modal.type === 'edit'
-                    ? `Edit User — ${modal.user.username}`
-                    : `Ganti Password — ${modal.user.username}`}
+                    ? `Edit User & Daftar Hak Akses — ${modal.user.username}`
+                    : `Reset Password — ${modal.user.username}`}
               </h3>
               <button
                 type="button"
@@ -620,143 +972,460 @@ export function UserManagementModule() {
               </button>
             </div>
 
-            <form onSubmit={handleModalSubmit} className="p-5 space-y-4">
-              {modalError && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2 px-3 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{modalError}</span>
-                </div>
-              )}
-
-              {modal.type === 'create' && (
-                <div>
-                  <label
-                    htmlFor="usr-username"
-                    className="block text-xs font-semibold text-slate-800 mb-1"
+            <form
+              onSubmit={handleModalSubmit}
+              className="flex-1 flex flex-col min-h-0 overflow-hidden"
+            >
+              <div className="flex-1 overflow-y-auto p-5 space-y-5">
+                {modalError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 px-3 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md"
                   >
-                    Username <span className="text-red-600">*</span>
-                  </label>
-                  <input
-                    id="usr-username"
-                    type="text"
-                    value={formUsername}
-                    onChange={(e) => setFormUsername(e.target.value)}
-                    placeholder="Contoh: kasir1 atau viewer_pusat"
-                    autoFocus
-                    className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
-              )}
-
-              {(modal.type === 'create' || modal.type === 'edit') && (
-                <>
-                  <div>
-                    <label
-                      htmlFor="usr-nama"
-                      className="block text-xs font-semibold text-slate-800 mb-1"
-                    >
-                      Nama Lengkap <span className="text-red-600">*</span>
-                    </label>
-                    <input
-                      id="usr-nama"
-                      type="text"
-                      value={formNamaLengkap}
-                      onChange={(e) => setFormNamaLengkap(e.target.value)}
-                      placeholder="Nama pengguna"
-                      className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    />
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{modalError}</span>
                   </div>
+                )}
 
-                  <div>
-                    <label
-                      htmlFor="usr-role"
-                      className="block text-xs font-semibold text-slate-800 mb-1"
-                    >
-                      Role / Hak Akses <span className="text-red-600">*</span>
-                    </label>
-                    <select
-                      id="usr-role"
-                      value={formRole}
-                      onChange={(e) => setFormRole(e.target.value as UserRole)}
-                      className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    >
-                      {ROLE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <p className="mt-1.5 text-[11px] text-slate-500 leading-relaxed">
-                      {selectedRoleOption.description}
-                    </p>
-                  </div>
+                {/* Profil Akun Dasar */}
+                {(modal.type === 'create' || modal.type === 'edit') && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {modal.type === 'create' && (
+                      <div>
+                        <label
+                          htmlFor="usr-username"
+                          className="block text-xs font-semibold text-slate-800 mb-1"
+                        >
+                          Username <span className="text-red-600">*</span>
+                        </label>
+                        <input
+                          id="usr-username"
+                          type="text"
+                          value={formUsername}
+                          onChange={(e) => setFormUsername(e.target.value)}
+                          placeholder="Contoh: admin_poso atau kasir_mw"
+                          autoFocus
+                          className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                    )}
 
-                  <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={formAktif}
-                      onChange={(e) => setFormAktif(e.target.checked)}
-                      className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600"
-                    />
-                    Akun Aktif (diizinkan login ke sistem)
-                  </label>
-                </>
-              )}
-
-              {(modal.type === 'create' || modal.type === 'password') && (
-                <>
-                  <div>
-                    <label
-                      htmlFor="usr-pwd"
-                      className="block text-xs font-semibold text-slate-800 mb-1"
-                    >
-                      {modal.type === 'password' ? 'Password Baru' : 'Password'}{' '}
-                      <span className="text-red-600">*</span>
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="usr-pwd"
-                        type={showPwd ? 'text' : 'password'}
-                        value={formPassword}
-                        onChange={(e) => setFormPassword(e.target.value)}
-                        placeholder="Minimal 4 karakter"
-                        autoFocus={modal.type === 'password'}
-                        className="w-full pl-3 pr-9 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPwd((p) => !p)}
-                        aria-label={showPwd ? 'Sembunyikan password' : 'Tampilkan password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    <div>
+                      <label
+                        htmlFor="usr-nama"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
                       >
-                        {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
+                        Nama Lengkap <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="usr-nama"
+                        type="text"
+                        value={formNamaLengkap}
+                        onChange={(e) => setFormNamaLengkap(e.target.value)}
+                        placeholder="Nama pengguna"
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="usr-role"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Role Utama <span className="text-red-600">*</span>
+                      </label>
+                      <select
+                        id="usr-role"
+                        value={formRole}
+                        onChange={(e) => handleRoleChange(e.target.value as UserRole)}
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      >
+                        {ROLE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="mt-1 text-[11px] text-slate-500 leading-relaxed">
+                        {selectedRoleOption.description}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center pt-5">
+                      <label className="flex items-center gap-2 text-xs font-medium text-slate-800 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={formAktif}
+                          onChange={(e) => setFormAktif(e.target.checked)}
+                          className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600"
+                        />
+                        Akun Aktif (diizinkan login ke sistem)
+                      </label>
                     </div>
                   </div>
+                )}
 
-                  <div>
-                    <label
-                      htmlFor="usr-pwd-confirm"
-                      className="block text-xs font-semibold text-slate-800 mb-1"
-                    >
-                      Konfirmasi Password <span className="text-red-600">*</span>
-                    </label>
-                    <input
-                      id="usr-pwd-confirm"
-                      type={showPwd ? 'text' : 'password'}
-                      value={formConfirmPassword}
-                      onChange={(e) => setFormConfirmPassword(e.target.value)}
-                      placeholder="Ulangi password"
-                      className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    />
+                {/* Password Fields */}
+                {(modal.type === 'create' || modal.type === 'password') && (
+                  <div
+                    className={`grid grid-cols-1 ${
+                      modal.type === 'create' ? 'md:grid-cols-2' : ''
+                    } gap-4`}
+                  >
+                    <div>
+                      <label
+                        htmlFor="usr-pwd"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        {modal.type === 'password' ? 'Password Baru' : 'Password'}{' '}
+                        <span className="text-red-600">*</span>
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="usr-pwd"
+                          type={showPwd ? 'text' : 'password'}
+                          value={formPassword}
+                          onChange={(e) => setFormPassword(e.target.value)}
+                          placeholder="Minimal 4 karakter"
+                          autoFocus={modal.type === 'password'}
+                          className="w-full pl-3 pr-9 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPwd((p) => !p)}
+                          aria-label={showPwd ? 'Sembunyikan password' : 'Tampilkan password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        >
+                          {showPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="usr-pwd-confirm"
+                        className="block text-xs font-semibold text-slate-800 mb-1"
+                      >
+                        Konfirmasi Password <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        id="usr-pwd-confirm"
+                        type={showPwd ? 'text' : 'password'}
+                        value={formConfirmPassword}
+                        onChange={(e) => setFormConfirmPassword(e.target.value)}
+                        placeholder="Ulangi password"
+                        className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
                   </div>
-                </>
-              )}
+                )}
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+                {/* Preset & Access Matrix (Create / Edit only) */}
+                {(modal.type === 'create' || modal.type === 'edit') && (
+                  <>
+                    {/* C. Tombol Preset Cepat (1-Klik) */}
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3.5 space-y-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                        <Sparkles className="w-4 h-4 text-blue-700" />
+                        <span>Preset Cepat Hak Akses (1-Klik)</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                        {PRESET_BUTTONS.map((preset) => (
+                          <button
+                            key={preset.key}
+                            type="button"
+                            onClick={() => handleApplyPreset(preset.key)}
+                            className={`text-left px-3 py-2 rounded-md border transition-colors cursor-pointer ${preset.badgeClass}`}
+                          >
+                            <div className="text-xs font-bold">{preset.label}</div>
+                            <div className="text-[10px] opacity-85 mt-0.5 leading-snug">
+                              {preset.desc}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {isAdminSelected ? (
+                      <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-4 text-xs text-blue-900 leading-relaxed">
+                        <strong>Administrator</strong> otomatis memiliki kontrol penuh pada seluruh cabang (<strong>Poso PS &amp; Morowali MW</strong>), seluruh Buku Kas, Jembatan Lintas Cabang, Setup, Tutup Buku, dan seluruh menu. Ubah Role Utama menjadi <strong>Admin Staf</strong> atau <strong>Viewer</strong> untuk menyesuaikan centang hak akses secara spesifik.
+                      </div>
+                    ) : (
+                      <>
+                        {/* A. Pengaturan Cabang, Wilayah Kerja & Akses Kas */}
+                        <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-4">
+                          <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-200 pb-2">
+                            A. Cabang Homebase, Wilayah Kerja &amp; Akses Buku Kas
+                          </h4>
+
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            <div>
+                              <label
+                                htmlFor="usr-homebase"
+                                className="block text-xs font-semibold text-slate-800 mb-1"
+                              >
+                                Homebase Cabang
+                              </label>
+                              <select
+                                id="usr-homebase"
+                                value={formAccess.homebaseCabang}
+                                onChange={(e) =>
+                                  handleHomebaseChange(e.target.value as HomebaseCabang)
+                                }
+                                className="w-full px-2.5 py-2 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                              >
+                                <option value="PS">Poso (PS)</option>
+                                <option value="MW">Morowali (MW)</option>
+                                <option value="ALL">Semua Cabang (PS &amp; MW)</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <div className="text-xs font-semibold text-slate-800 mb-1.5">
+                                Akses Import Penjualan
+                              </div>
+                              <div className="flex flex-wrap gap-3 pt-1">
+                                <label className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={formAccess.aksesImportWilayah.includes('PS')}
+                                    onChange={() => toggleBranchList('aksesImportWilayah', 'PS')}
+                                    className="w-4 h-4 rounded border-slate-400 text-indigo-700 focus:ring-indigo-600"
+                                  />
+                                  Poso (PS)
+                                </label>
+                                <label className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={formAccess.aksesImportWilayah.includes('MW')}
+                                    onChange={() => toggleBranchList('aksesImportWilayah', 'MW')}
+                                    className="w-4 h-4 rounded border-slate-400 text-teal-700 focus:ring-teal-600"
+                                  />
+                                  Morowali (MW)
+                                </label>
+                              </div>
+                              <p className="text-[10px] text-slate-500 mt-1">
+                                Centang PS &amp; MW jika Admin Poso membantu import penjualan Morowali.
+                              </p>
+                            </div>
+
+                            <div>
+                              <div className="text-xs font-semibold text-slate-800 mb-1.5">
+                                Akses Operasional (TT, Delivery, Setoran)
+                              </div>
+                              <div className="flex flex-wrap gap-3 pt-1">
+                                <label className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={formAccess.aksesOperasionalWilayah.includes('PS')}
+                                    onChange={() =>
+                                      toggleBranchList('aksesOperasionalWilayah', 'PS')
+                                    }
+                                    className="w-4 h-4 rounded border-slate-400 text-indigo-700 focus:ring-indigo-600"
+                                  />
+                                  Poso (PS)
+                                </label>
+                                <label className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={formAccess.aksesOperasionalWilayah.includes('MW')}
+                                    onChange={() =>
+                                      toggleBranchList('aksesOperasionalWilayah', 'MW')
+                                    }
+                                    className="w-4 h-4 rounded border-slate-400 text-teal-700 focus:ring-teal-600"
+                                  />
+                                  Morowali (MW)
+                                </label>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Akses Pilihan Buku Kas */}
+                          <div className="pt-2 border-t border-slate-200 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-slate-800">
+                                Akses Pilihan Buku Kas
+                              </span>
+                              <div className="flex items-center gap-1.5 text-[11px]">
+                                <button
+                                  type="button"
+                                  onClick={() => selectKasSeries('PS')}
+                                  className="px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                                >
+                                  Pilih Seri 1 (Poso)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => selectKasSeries('MW')}
+                                  className="px-2 py-0.5 rounded border border-teal-200 bg-teal-50 text-teal-800 hover:bg-teal-100 cursor-pointer"
+                                >
+                                  Pilih Seri 2 (Morowali)
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => selectKasSeries('ALL')}
+                                  className="px-2 py-0.5 rounded border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 cursor-pointer"
+                                >
+                                  Semua Kas
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div className="p-2.5 rounded-md border border-indigo-200 bg-indigo-50/40">
+                                <div className="text-[11px] font-semibold text-indigo-900 mb-1.5">
+                                  Seri 1 — Poso (PS)
+                                </div>
+                                <div className="flex flex-wrap gap-2.5">
+                                  {kasByWilayah.ps.map((kas) => (
+                                    <label
+                                      key={kas}
+                                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 cursor-pointer select-none"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={formAccess.aksesKas.includes(kas)}
+                                        onChange={() => toggleKasSelection(kas)}
+                                        className="w-4 h-4 rounded border-slate-400 text-indigo-700 focus:ring-indigo-600"
+                                      />
+                                      {kas}
+                                    </label>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="p-2.5 rounded-md border border-teal-200 bg-teal-50/40">
+                                <div className="text-[11px] font-semibold text-teal-900 mb-1.5">
+                                  Seri 2 — Morowali (MW)
+                                </div>
+                                <div className="flex flex-wrap gap-2.5">
+                                  {kasByWilayah.mw.map((kas) => (
+                                    <label
+                                      key={kas}
+                                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-800 cursor-pointer select-none"
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={formAccess.aksesKas.includes(kas)}
+                                        onChange={() => toggleKasSelection(kas)}
+                                        className="w-4 h-4 rounded border-slate-400 text-teal-700 focus:ring-teal-600"
+                                      />
+                                      {kas}
+                                    </label>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Izin Jembatan Lintas Cabang */}
+                          <div className="pt-2 border-t border-slate-200">
+                            <label className="flex items-start gap-2.5 p-2.5 rounded-md border border-violet-200 bg-violet-50/50 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={formAccess.izinLintasCabangSetoran}
+                                onChange={(e) =>
+                                  setFormAccess((prev) => ({
+                                    ...prev,
+                                    izinLintasCabangSetoran: e.target.checked,
+                                  }))
+                                }
+                                className="w-4 h-4 mt-0.5 rounded border-slate-400 text-violet-700 focus:ring-violet-600"
+                              />
+                              <div>
+                                <div className="text-xs font-semibold text-violet-950 flex items-center gap-1.5">
+                                  <ArrowLeftRight className="w-3.5 h-3.5 text-violet-700" />
+                                  Boleh Tarik Faktur Lintas Cabang (PS ↔ MW)
+                                </div>
+                                <p className="text-[11px] text-violet-800/90 mt-0.5 leading-relaxed">
+                                  Mengaktifkan jembatan lintas cabang secara konsisten untuk{' '}
+                                  <strong>Tanda Terima Manual / Pecah Nota</strong>,{' '}
+                                  <strong>Setoran Pengantaran &amp; Setoran Penagihan</strong>, serta{' '}
+                                  <strong>List Kredit / Pengakuan Kredit</strong> (faktur cabang lain yang dipecah atau dilunasi otomatis menyinkronkan saldo piutang asalnya).
+                                </p>
+                              </div>
+                            </label>
+                          </div>
+                        </div>
+
+                        {/* B. Matriks Hak Akses per Menu */}
+                        <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                              B. Matriks Hak Akses per Menu
+                            </h4>
+                            <span className="text-[11px] text-slate-500">
+                              Klik nama menu untuk centang / kosongkan seluruh baris
+                            </span>
+                          </div>
+
+                          <div className="border border-slate-200 rounded-md overflow-x-auto">
+                            <table className="w-full text-xs border-collapse min-w-[600px]">
+                              <thead className="bg-slate-100 border-b border-slate-200">
+                                <tr className="font-semibold text-slate-700">
+                                  <th className="px-3 py-2 text-left border-r border-slate-200">
+                                    Menu / Modul
+                                  </th>
+                                  {PERMISSION_ACTION_COLUMNS.map((col) => (
+                                    <th
+                                      key={col.key}
+                                      className="px-2.5 py-2 text-center border-r last:border-r-0 border-slate-200 w-24"
+                                    >
+                                      {col.label}
+                                    </th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200">
+                                {PERMISSION_MENU_ROWS.map((row, rIdx) => {
+                                  const flags = formAccess.menuPermissions[row.key];
+                                  return (
+                                    <tr
+                                      key={row.key}
+                                      className={rIdx % 2 === 1 ? 'bg-slate-50/50' : 'bg-white'}
+                                    >
+                                      <td className="px-3 py-2 border-r border-slate-200">
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleMatrixRowAll(row.key)}
+                                          className="text-left hover:text-blue-700 transition-colors cursor-pointer"
+                                        >
+                                          <div className="font-semibold text-slate-900">
+                                            {row.label}
+                                          </div>
+                                          <div className="text-[10px] text-slate-500">
+                                            {row.hint}
+                                          </div>
+                                        </button>
+                                      </td>
+                                      {PERMISSION_ACTION_COLUMNS.map((col) => (
+                                        <td
+                                          key={col.key}
+                                          className="px-2.5 py-2 text-center border-r last:border-r-0 border-slate-200"
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            aria-label={`${row.label} - ${col.label}`}
+                                            checked={Boolean(flags?.[col.key])}
+                                            onChange={() => toggleMatrixCell(row.key, col.key)}
+                                            className="w-4 h-4 rounded border-slate-400 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                                          />
+                                        </td>
+                                      ))}
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
                 <button
                   type="button"
                   onClick={closeModal}
@@ -772,10 +1441,10 @@ export function UserManagementModule() {
                 >
                   {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   {modal.type === 'create'
-                    ? 'Simpan User'
+                    ? 'Simpan User & Hak Akses'
                     : modal.type === 'edit'
                       ? 'Simpan Perubahan'
-                      : 'Update Password'}
+                      : 'Simpan Reset Password'}
                 </button>
               </div>
             </form>

@@ -282,6 +282,8 @@ export function computeFirebaseUsageSnapshot(): FirebaseUsageSnapshot {
   const otherMeta = combineMeasuredKeys([
     'skppf_master_divisi',
     'skppf_master_kas',
+    'skppf_master_kas_wilayah',
+    'skppf_master_divisi_default_kas',
     IMPORT_HISTORY_STORAGE_KEY,
     AUDIT_NOMOR_NOTES_STORAGE_KEY,
     CUTOFF_AUDIT_DATE_STORAGE_KEY,

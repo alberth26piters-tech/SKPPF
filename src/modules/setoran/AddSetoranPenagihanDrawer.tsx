@@ -1,18 +1,51 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Check, Plus, RotateCcw, Save, Search, Trash2, X, Zap } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeftRight,
+  Check,
+  Plus,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   SelectedBulkMoveTarget,
   SelectedRowsBulkBar,
 } from '../../components/SelectedRowsBulkBar';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
-import { loadMasterKas } from '../../data/masterDataStorage';
-import { getGroupedCreditCandidatesForPenagihan } from '../../data/setoranPenagihanStorage';
+import { useAuth } from '../../context/AuthContext';
+import {
+  CabangWilayah,
+  DIVISI_DEFAULT_KAS_STORAGE_KEY,
+  DivisiDefaultKasMap,
+  loadDivisiDefaultKasMap,
+  loadMasterKas,
+  MASTER_KAS_STORAGE_KEY,
+  resolveAutoKasValue,
+} from '../../data/masterDataStorage';
+import {
+  getGroupedCreditCandidatesForPenagihan,
+  loadSetoranPenagihanFromStorage,
+  SETORAN_PENAGIHAN_STORAGE_KEY,
+} from '../../data/setoranPenagihanStorage';
+import { SETORAN_PENGANTARAN_STORAGE_KEY } from '../../data/setoranPengantaranStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import {
   computePelunasanTotal,
   CreditInvoiceCandidate,
   PenagihanSettlementField,
   SetoranPenagihanItem,
 } from '../../types/setoranPenagihan';
+import {
+  filterAllowedKasOptions,
+  formatCabangShortLabel,
+  resolveActiveSettlementWilayah,
+  resolveRecordCabang,
+} from '../../utils/branchAccess';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
 import { distributeSetoranPenagihanToMembers } from '../../utils/tandaTerimaRekapSetoran';
 
@@ -27,6 +60,9 @@ interface StagedPenagihanRow {
   tempId: string;
   deliveryId: string;
   divisi: string;
+  cabang?: CabangWilayah;
+  isLintasCabang?: boolean;
+  cabangAsal?: CabangWilayah;
   noRekap: string;
   noFaktur: string;
   noTandaTerima?: string;
@@ -66,8 +102,24 @@ export function AddSetoranPenagihanDrawer({
   onClose,
   onSave,
 }: AddSetoranPenagihanDrawerProps) {
+  const {
+    homebaseCabang,
+    allowedOperationalBranches,
+    allowedKasList,
+    canCrossBranchSetoran,
+  } = useAuth();
   const [masterKas, setMasterKas] = useState<string[]>([]);
+  const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>({});
   const [creditCandidates, setCreditCandidates] = useState<CreditInvoiceCandidate[]>([]);
+  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(false);
+
+  const canToggleCrossBranch =
+    canCrossBranchSetoran && allowedOperationalBranches.length === 1;
+
+  const availableKasOptions = useMemo(
+    () => filterAllowedKasOptions(masterKas, allowedKasList),
+    [masterKas, allowedKasList]
+  );
 
   // Header Setoran fields
   const [tglSetor, setTglSetor] = useState<string>(getTodayISO());
@@ -84,6 +136,7 @@ export function AddSetoranPenagihanDrawer({
   // Staged collection rows & bulk checkbox selection
   const [stagedRows, setStagedRows] = useState<StagedPenagihanRow[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+  const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
   const [selectedTempIds, setSelectedTempIds] = useState<Set<string>>(() => new Set());
   const [feedback, setFeedback] = useState<InlineFeedback | null>(null);
   const [formError, setFormError] = useState<string>('');
@@ -92,14 +145,30 @@ export function AddSetoranPenagihanDrawer({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
 
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: open,
+    watchKeys: [
+      SETORAN_PENAGIHAN_STORAGE_KEY,
+      SETORAN_PENGANTARAN_STORAGE_KEY,
+      MASTER_KAS_STORAGE_KEY,
+      DIVISI_DEFAULT_KAS_STORAGE_KEY,
+    ],
+    onSilentRefresh: () => {},
+  });
+
+  // CRITICAL: Hanya inisialisasi saat drawer baru dibuka (`[open]`), jangan pernah mereset draft saat `existingItems` berubah di latar belakang!
   useEffect(() => {
     if (!open) return;
     const kasList = loadMasterKas();
     setMasterKas(kasList);
-    setCreditCandidates(getGroupedCreditCandidatesForPenagihan(existingItems));
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    setCreditCandidates(
+      getGroupedCreditCandidatesForPenagihan(loadSetoranPenagihanFromStorage())
+    );
+    setAllowCrossBranch(false);
     setTglSetor(getTodayISO());
     setPic('');
-    setKas(kasList[0] ?? '');
+    setKas('');
     setDefaultKeterangan('');
     setSearchText('');
     setSelectedCandidate(null);
@@ -107,10 +176,42 @@ export function AddSetoranPenagihanDrawer({
     setHighlightedIdx(0);
     setStagedRows([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedTempIds(new Set());
     setFeedback(null);
     setFormError('');
-  }, [open, existingItems]);
+    markSynced();
+  }, [open, markSynced]);
+
+  const handleManualRefreshCandidates = () => {
+    const freshMasterKas = loadMasterKas();
+    const freshDivMap = loadDivisiDefaultKasMap();
+    const freshCandidates = getGroupedCreditCandidatesForPenagihan(
+      loadSetoranPenagihanFromStorage()
+    );
+    setMasterKas(freshMasterKas);
+    setDivisiDefaultKasMap(freshDivMap);
+    setCreditCandidates(freshCandidates);
+
+    const candByDeliveryId = new Map(freshCandidates.map((c) => [c.deliveryId, c]));
+    setStagedRows((prev) =>
+      prev.map((row) => {
+        const latest = candByDeliveryId.get(row.deliveryId);
+        if (!latest) return row;
+        return {
+          ...row,
+          sisaKredit: latest.sisaKredit,
+          memberCredits: latest.memberCredits,
+        };
+      })
+    );
+    setFormError('');
+    setFeedback({
+      tone: 'success',
+      message: 'Daftar faktur kredit & sisa saldo terbaru berhasil dimuat ulang tanpa menghapus inputan Anda.',
+    });
+    markSynced();
+  };
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -137,10 +238,17 @@ export function AddSetoranPenagihanDrawer({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'id'));
   }, [existingItems, creditCandidates]);
 
-  // ONLY credit invoices with Sisa Kredit > 0 are eligible
+  // ONLY credit invoices with Sisa Kredit > 0 are eligible + isolasi cabang (kecuali Lintas Cabang aktif)
   const unpaidCreditInvoices = useMemo(
-    () => creditCandidates.filter((c) => c.sisaKredit > 0),
-    [creditCandidates]
+    () =>
+      creditCandidates.filter((c) => {
+        if (c.sisaKredit <= 0) return false;
+        if (allowCrossBranch || allowedOperationalBranches.length >= 2) return true;
+        const candCabang =
+          c.cabang || resolveRecordCabang({ divisi: c.divisi });
+        return allowedOperationalBranches.includes(candCabang);
+      }),
+    [creditCandidates, allowCrossBranch, allowedOperationalBranches]
   );
 
   const formatSuggestionLabel = (c: CreditInvoiceCandidate): string =>
@@ -227,9 +335,33 @@ export function AddSetoranPenagihanDrawer({
     const prevKas = kas;
     setKas(nextKas);
     setStagedRows((prev) =>
-      prev.map((row) =>
-        !row.kas.trim() || row.kas === prevKas ? { ...row, kas: nextKas } : row
-      )
+      prev.map((row) => {
+        const hasCash =
+          (Number(row.tunai) || 0) > 0 ||
+          (Number(row.transfer) || 0) > 0 ||
+          (Number(row.cek) || 0) > 0;
+        if (!hasCash) return row;
+        if (manualKasIds.has(row.tempId)) return row;
+        if (!row.kas.trim() || (prevKas && row.kas === prevKas)) {
+          return {
+            ...row,
+            kas:
+              nextKas.trim() ||
+              resolveAutoKasValue({
+                divisi: row.divisi,
+                tunai: row.tunai,
+                transfer: row.transfer,
+                cek: row.cek,
+                currentKas: '',
+                isManualKas: false,
+                defaultKasMap: divisiDefaultKasMap,
+                wilayah: resolveActiveSettlementWilayah(homebaseCabang, row.cabang),
+                allowedKas: allowedKasList,
+              }),
+          };
+        }
+        return row;
+      })
     );
     if (formError) setFormError('');
   };
@@ -251,6 +383,13 @@ export function AddSetoranPenagihanDrawer({
       tempId: generateId('stg-p'),
       deliveryId: candidate.deliveryId,
       divisi: candidate.divisi,
+      cabang: candidate.cabang || resolveRecordCabang({ divisi: candidate.divisi }),
+      ...(candidate.isLintasCabang
+        ? {
+            isLintasCabang: true,
+            cabangAsal: candidate.cabangAsal,
+          }
+        : {}),
       noRekap: candidate.noRekap,
       noFaktur: candidate.noFaktur,
       noTandaTerima: candidate.noTandaTerima,
@@ -263,7 +402,7 @@ export function AddSetoranPenagihanDrawer({
       transfer: 0,
       cek: 0,
       aje: 0,
-      kas: kas.trim(),
+      kas: '',
       keterangan: defaultKeterangan.trim(),
       isTTRekap: candidate.isTTRekap,
       fakturCount: candidate.fakturCount,
@@ -408,6 +547,19 @@ export function AddSetoranPenagihanDrawer({
           }
         }
 
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(tempId),
+          defaultKasMap: divisiDefaultKasMap,
+          fallbackKas: kas.trim(),
+          wilayah: resolveActiveSettlementWilayah(homebaseCabang, nextRow.cabang),
+          allowedKas: allowedKasList,
+        });
+
         return nextRow;
       })
     );
@@ -416,7 +568,6 @@ export function AddSetoranPenagihanDrawer({
 
   // Double-click shortcut on Tunai or Transfer to fill remaining Saldo automatically
   const handleAutoFillSaldo = (tempId: string, field: 'tunai' | 'transfer') => {
-    const defaultKas = kas.trim() || masterKas[0] || '';
     if (field === 'tunai') {
       setSmartTunaiIds((prev) => {
         const next = new Set(prev);
@@ -429,11 +580,23 @@ export function AddSetoranPenagihanDrawer({
         if (row.tempId !== tempId) return row;
         const saldo = row.sisaKredit - computePelunasanTotal(row);
         const nextVal = Math.max(0, row[field] + saldo);
-        return {
+        const nextRow: StagedPenagihanRow = {
           ...row,
           [field]: nextVal,
-          kas: row.kas.trim() || defaultKas,
         };
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(tempId),
+          defaultKasMap: divisiDefaultKasMap,
+          fallbackKas: kas.trim(),
+          wilayah: resolveActiveSettlementWilayah(homebaseCabang, nextRow.cabang),
+          allowedKas: allowedKasList,
+        });
+        return nextRow;
       })
     );
     if (formError) setFormError('');
@@ -441,7 +604,6 @@ export function AddSetoranPenagihanDrawer({
 
   const handleBulkSetAllTunai = () => {
     if (stagedRows.length === 0) return;
-    const defaultKas = kas.trim() || masterKas[0] || '';
     if (!tglSetor) setTglSetor(getTodayISO());
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
@@ -451,10 +613,22 @@ export function AddSetoranPenagihanDrawer({
       if (currentSaldo > 0) {
         filledCount += 1;
         nextSmart.add(row.tempId);
+        const nextTunai = Math.max(0, (Number(row.tunai) || 0) + currentSaldo);
         return {
           ...row,
-          tunai: Math.max(0, (Number(row.tunai) || 0) + currentSaldo),
-          kas: row.kas.trim() || defaultKas,
+          tunai: nextTunai,
+          kas: resolveAutoKasValue({
+            divisi: row.divisi,
+            tunai: nextTunai,
+            transfer: Number(row.transfer) || 0,
+            cek: Number(row.cek) || 0,
+            currentKas: row.kas,
+            isManualKas: manualKasIds.has(row.tempId),
+            defaultKasMap: divisiDefaultKasMap,
+            fallbackKas: kas.trim(),
+            wilayah: resolveActiveSettlementWilayah(homebaseCabang, row.cabang),
+            allowedKas: allowedKasList,
+          }),
         };
       }
       if ((Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
@@ -486,6 +660,7 @@ export function AddSetoranPenagihanDrawer({
         transfer: 0,
         cek: 0,
         aje: 0,
+        kas: manualKasIds.has(row.tempId) ? row.kas : '',
       }))
     );
     if (formError) setFormError('');
@@ -499,13 +674,13 @@ export function AddSetoranPenagihanDrawer({
     if (selectedTempIds.size === 0) return;
     if (target === 'kredit' || target === 'pending') return;
 
-    const defaultKas = kas.trim() || masterKas[0] || '';
     if (target !== 'reset' && !tglSetor) {
       setTglSetor(getTodayISO());
     }
 
     let affectedCount = 0;
     const nextSmart = new Set(smartTunaiIds);
+    const nextManual = new Set(manualKasIds);
 
     const updated = stagedRows.map((row) => {
       if (!selectedTempIds.has(row.tempId)) return row;
@@ -513,6 +688,7 @@ export function AddSetoranPenagihanDrawer({
 
       if (target === 'reset') {
         nextSmart.delete(row.tempId);
+        nextManual.delete(row.tempId);
         return {
           ...row,
           retur: 0,
@@ -520,6 +696,7 @@ export function AddSetoranPenagihanDrawer({
           transfer: 0,
           cek: 0,
           aje: 0,
+          kas: '',
         };
       }
 
@@ -532,7 +709,7 @@ export function AddSetoranPenagihanDrawer({
       if (target === 'tunai') nextSmart.add(row.tempId);
       else nextSmart.delete(row.tempId);
 
-      return {
+      const nextRow: StagedPenagihanRow = {
         ...row,
         retur: existingRetur,
         tunai: 0,
@@ -540,11 +717,26 @@ export function AddSetoranPenagihanDrawer({
         cek: 0,
         aje: 0,
         [target]: moveAmount,
-        kas: row.kas.trim() || defaultKas,
       };
+
+      nextRow.kas = resolveAutoKasValue({
+        divisi: nextRow.divisi,
+        tunai: Number(nextRow.tunai) || 0,
+        transfer: Number(nextRow.transfer) || 0,
+        cek: Number(nextRow.cek) || 0,
+        currentKas: nextRow.kas,
+        isManualKas: nextManual.has(row.tempId),
+        defaultKasMap: divisiDefaultKasMap,
+        fallbackKas: kas.trim(),
+        wilayah: resolveActiveSettlementWilayah(homebaseCabang, nextRow.cabang),
+        allowedKas: allowedKasList,
+      });
+
+      return nextRow;
     });
 
     setSmartTunaiIds(nextSmart);
+    setManualKasIds(nextManual);
     setStagedRows(updated);
     if (formError) setFormError('');
 
@@ -568,13 +760,23 @@ export function AddSetoranPenagihanDrawer({
   const handleSetKasSelectedRows = (kasValue: string) => {
     if (selectedTempIds.size === 0) return;
     let affectedCount = 0;
+    const updatedIds: string[] = [];
     setStagedRows((prev) =>
       prev.map((row) => {
         if (!selectedTempIds.has(row.tempId)) return row;
         affectedCount += 1;
+        updatedIds.push(row.tempId);
         return { ...row, kas: kasValue };
       })
     );
+    setManualKasIds((prev) => {
+      const next = new Set(prev);
+      updatedIds.forEach((id) => {
+        if (kasValue.trim()) next.add(id);
+        else next.delete(id);
+      });
+      return next;
+    });
     if (formError) setFormError('');
     setFeedback({
       tone: 'success',
@@ -585,6 +787,12 @@ export function AddSetoranPenagihanDrawer({
   };
 
   const handleRowKasChange = (tempId: string, kasValue: string) => {
+    setManualKasIds((prev) => {
+      const next = new Set(prev);
+      if (kasValue.trim()) next.add(tempId);
+      else next.delete(tempId);
+      return next;
+    });
     setStagedRows((prev) =>
       prev.map((row) => (row.tempId === tempId ? { ...row, kas: kasValue } : row))
     );
@@ -600,6 +808,12 @@ export function AddSetoranPenagihanDrawer({
   const handleRemoveRow = (tempId: string) => {
     setStagedRows((prev) => prev.filter((row) => row.tempId !== tempId));
     setSmartTunaiIds((prev) => {
+      if (!prev.has(tempId)) return prev;
+      const next = new Set(prev);
+      next.delete(tempId);
+      return next;
+    });
+    setManualKasIds((prev) => {
       if (!prev.has(tempId)) return prev;
       const next = new Set(prev);
       next.delete(tempId);
@@ -654,6 +868,12 @@ export function AddSetoranPenagihanDrawer({
       return;
     }
 
+    // Validasi sisa saldo terbaru dari storage sebelum menyimpan (anti double-setor antar PC/cabang)
+    const latestCandidates = getGroupedCreditCandidatesForPenagihan(
+      loadSetoranPenagihanFromStorage()
+    );
+    const latestByDeliveryId = new Map(latestCandidates.map((c) => [c.deliveryId, c]));
+
     for (const row of stagedRows) {
       const totalPaid = computePelunasanTotal(row);
       if (totalPaid <= 0) {
@@ -662,9 +882,26 @@ export function AddSetoranPenagihanDrawer({
         );
         return;
       }
-      if (totalPaid > row.sisaKredit) {
+      const latestCand = latestByDeliveryId.get(row.deliveryId);
+      const latestRemaining = latestCand ? latestCand.sisaKredit : 0;
+      if (!latestCand || latestRemaining <= 0) {
+        setCreditCandidates(latestCandidates);
         setFormError(
-          `Total pelunasan pada faktur ${row.noFaktur} (Rp ${formatNominal(totalPaid)}) melebihi Sisa Kredit (Rp ${formatNominal(row.sisaKredit)}).`
+          `Faktur ${row.noFaktur} sudah lunas atau berubah oleh komputer/cabang lain (Sisa terbaru: Rp 0). Hapus baris tersebut atau muat ulang form.`
+        );
+        return;
+      }
+      if (totalPaid > latestRemaining) {
+        setCreditCandidates(latestCandidates);
+        setStagedRows((prev) =>
+          prev.map((r) =>
+            r.tempId === row.tempId
+              ? { ...r, sisaKredit: latestRemaining, memberCredits: latestCand.memberCredits }
+              : r
+          )
+        );
+        setFormError(
+          `Total pelunasan pada faktur ${row.noFaktur} (Rp ${formatNominal(totalPaid)}) melebihi Sisa Kredit terbaru (Rp ${formatNominal(latestRemaining)}). Silakan sesuaikan nominalnya.`
         );
         return;
       }
@@ -672,9 +909,26 @@ export function AddSetoranPenagihanDrawer({
 
     const created: SetoranPenagihanItem[] = [];
     stagedRows.forEach((row) => {
-      if (row.isTTRekap && row.memberCredits && row.memberCredits.length > 0) {
+      const latestCand = latestByDeliveryId.get(row.deliveryId);
+      const effectiveSisa = latestCand ? latestCand.sisaKredit : row.sisaKredit;
+      const effectiveMemberCredits = latestCand?.memberCredits || row.memberCredits;
+      const operationalBranch: CabangWilayah =
+        row.cabang ||
+        latestCand?.cabang ||
+        resolveRecordCabang({ divisi: row.divisi });
+      const isDirectCrossBranch =
+        homebaseCabang !== 'ALL' && operationalBranch !== homebaseCabang;
+      const isCrossBranch = Boolean(
+        isDirectCrossBranch || row.isLintasCabang || latestCand?.isLintasCabang
+      );
+      const originBranch: CabangWilayah =
+        row.cabangAsal || latestCand?.cabangAsal || operationalBranch;
+      const penyetorBranch: CabangWilayah =
+        homebaseCabang !== 'ALL' ? homebaseCabang : operationalBranch;
+
+      if (row.isTTRekap && effectiveMemberCredits && effectiveMemberCredits.length > 0) {
         const distributed = distributeSetoranPenagihanToMembers({
-          members: row.memberCredits.map((mc) => ({
+          members: effectiveMemberCredits.map((mc) => ({
             deliveryId: mc.deliveryId,
             divisi: mc.divisi,
             noRekap: mc.noRekap,
@@ -683,6 +937,7 @@ export function AddSetoranPenagihanDrawer({
             namaToko: mc.namaToko,
             kreditAwal: mc.nominalKredit,
             sisaSebelumSetor: mc.sisaKredit,
+            cabang: mc.cabang || operationalBranch,
           })),
           rekapGroupId: generateId('spg-grp'),
           noTandaTerima: (row.noTandaTerima || row.noFaktur).trim(),
@@ -695,6 +950,14 @@ export function AddSetoranPenagihanDrawer({
           transfer: row.transfer,
           cek: row.cek,
           aje: row.aje,
+          cabang: operationalBranch,
+          ...(isCrossBranch
+            ? {
+                isLintasCabang: true,
+                cabangAsal: originBranch,
+                cabangPenyetor: penyetorBranch,
+              }
+            : {}),
         });
         created.push(...distributed);
         return;
@@ -714,15 +977,23 @@ export function AddSetoranPenagihanDrawer({
         noTandaTerima: row.noTandaTerima,
         namaToko: row.namaToko,
         kreditAwal: row.kreditAwal,
-        sisaSebelumSetor: row.sisaKredit,
+        sisaSebelumSetor: effectiveSisa,
         retur: row.retur,
         tunai: row.tunai,
         transfer: row.transfer,
         cek: row.cek,
         aje: row.aje,
         jumlahDisetor,
-        saldoAkhir: row.sisaKredit - jumlahDisetor,
+        saldoAkhir: effectiveSisa - jumlahDisetor,
         keterangan: (row.keterangan || defaultKeterangan).trim(),
+        cabang: operationalBranch,
+        ...(isCrossBranch
+          ? {
+              isLintasCabang: true,
+              cabangAsal: originBranch,
+              cabangPenyetor: penyetorBranch,
+            }
+          : {}),
       });
     });
 
@@ -772,6 +1043,12 @@ export function AddSetoranPenagihanDrawer({
           </datalist>
 
           <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            <BackgroundSyncBanner
+              show={hasBackgroundUpdate}
+              onReload={handleManualRefreshCandidates}
+              onDismiss={markSynced}
+            />
+
             {formError && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
                 {formError}
@@ -820,13 +1097,13 @@ export function AddSetoranPenagihanDrawer({
                   />
                 </div>
 
-                {/* 3. Kas Default (dari Master Data Setup skppf_master_kas) */}
+                {/* 3. Kas Default Opsional (otomatis mengikuti Master Divisi jika kosong) */}
                 <div>
                   <label
                     htmlFor="pg-kas"
                     className="block text-xs font-semibold text-slate-800 mb-1"
                   >
-                    Kas Default
+                    Kas Cadangan (Opsional)
                   </label>
                   <select
                     id="pg-kas"
@@ -834,8 +1111,8 @@ export function AddSetoranPenagihanDrawer({
                     onChange={(e) => handleHeaderKasChange(e.target.value)}
                     className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                   >
-                    <option value="">-- Pilih Kas --</option>
-                    {masterKas.map((opt) => (
+                    <option value="">-- Otomatis per Divisi --</option>
+                    {availableKasOptions.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
                       </option>
@@ -865,9 +1142,23 @@ export function AddSetoranPenagihanDrawer({
 
             {/* Pencarian & Penambahan Faktur Khusus Kredit */}
             <div className="space-y-2">
-              <label htmlFor="pg-no-faktur" className="block text-xs font-semibold text-slate-800">
-                No Faktur (Daftar Kredit Belum Lunas)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="pg-no-faktur" className="block text-xs font-semibold text-slate-800">
+                  No Faktur (Daftar Kredit Belum Lunas)
+                </label>
+                {canToggleCrossBranch && (
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-indigo-200 bg-indigo-50/80 text-xs font-semibold text-indigo-900 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allowCrossBranch}
+                      onChange={(e) => setAllowCrossBranch(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded border-indigo-300 text-indigo-700 focus:ring-indigo-600 cursor-pointer"
+                    />
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-indigo-700" />
+                    <span>Tarik Faktur Lintas Cabang (PS / MW)</span>
+                  </label>
+                )}
+              </div>
 
               <div ref={searchContainerRef} className="relative">
                 <div className="flex items-center gap-2">
@@ -949,6 +1240,37 @@ export function AddSetoranPenagihanDrawer({
                                 {label}
                               </div>
                               <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums flex flex-wrap items-center gap-1">
+                                {(() => {
+                                  const candCabang =
+                                    candidate.cabang ||
+                                    resolveRecordCabang({ divisi: candidate.divisi });
+                                  const isCross =
+                                    homebaseCabang !== 'ALL' && candCabang !== homebaseCabang;
+                                  return (
+                                    <>
+                                      <span
+                                        className={`inline-block px-1 py-0.2 text-[9px] font-sans font-bold uppercase rounded border ${
+                                          candCabang === 'MW'
+                                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                            : 'bg-sky-50 text-sky-800 border-sky-200'
+                                        }`}
+                                      >
+                                        {candCabang}
+                                      </span>
+                                      {isCross ? (
+                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 text-[9px] font-sans font-bold uppercase rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                          <ArrowLeftRight className="w-2.5 h-2.5" />
+                                          Lintas Cabang ({formatCabangShortLabel(candCabang)})
+                                        </span>
+                                      ) : candidate.isLintasCabang ? (
+                                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 text-[9px] font-sans font-bold rounded bg-violet-50 text-violet-800 border border-violet-200">
+                                          <ArrowLeftRight className="w-2.5 h-2.5" />
+                                          Lintas Cabang (Faktur {candidate.cabangAsal || (candCabang === 'PS' ? 'MW' : 'PS')})
+                                        </span>
+                                      ) : null}
+                                    </>
+                                  );
+                                })()}
                                 {candidate.isTTRekap ? (
                                   <span className="inline-block px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
                                     {candidate.fakturCount || candidate.memberFakturs?.length || 1} Faktur Rekap
@@ -1042,7 +1364,7 @@ export function AddSetoranPenagihanDrawer({
                   mode="penagihan"
                   selectedCount={selectedCount}
                   selectedTotalNominal={selectedTotalNominal}
-                  masterKas={masterKas}
+                  masterKas={availableKasOptions}
                   onMoveSelected={handleMoveSelectedRows}
                   onSetKasSelected={handleSetKasSelectedRows}
                   onClearSelection={handleClearSelection}
@@ -1150,6 +1472,19 @@ export function AddSetoranPenagihanDrawer({
                                     {row.fakturCount || row.memberFakturs?.length || 1} Faktur Rekap
                                   </span>
                                 )}
+                                {row.cabang &&
+                                homebaseCabang !== 'ALL' &&
+                                row.cabang !== homebaseCabang ? (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-indigo-50 text-indigo-800 border border-indigo-200 whitespace-nowrap">
+                                    <ArrowLeftRight className="w-2.5 h-2.5" />
+                                    Setoran Lintas Cabang ({row.cabang}→{homebaseCabang})
+                                  </span>
+                                ) : row.isLintasCabang ? (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-sans font-bold rounded bg-violet-50 text-violet-800 border border-violet-200 whitespace-nowrap">
+                                    <ArrowLeftRight className="w-2.5 h-2.5" />
+                                    Lintas Cabang (Faktur {row.cabangAsal || (row.cabang === 'PS' ? 'MW' : 'PS')})
+                                  </span>
+                                ) : null}
                               </div>
                               <div className="text-[11px] text-slate-500 truncate max-w-[220px]">
                                 {!row.isTTRekap && row.noTandaTerima ? `TT: ${row.noTandaTerima} · ` : ''}
@@ -1243,14 +1578,13 @@ export function AddSetoranPenagihanDrawer({
                                 className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                               >
                                 <option value="">-- Kas --</option>
-                                {row.kas && !masterKas.includes(row.kas) && (
-                                  <option value={row.kas}>{row.kas}</option>
+                                {filterAllowedKasOptions(masterKas, allowedKasList, row.kas).map(
+                                  (kasOpt) => (
+                                    <option key={kasOpt} value={kasOpt}>
+                                      {kasOpt}
+                                    </option>
+                                  )
                                 )}
-                                {masterKas.map((kasOpt) => (
-                                  <option key={kasOpt} value={kasOpt}>
-                                    {kasOpt}
-                                  </option>
-                                ))}
                               </select>
                             </td>
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   Check,
   FileSpreadsheet,
   Lock,
@@ -11,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   BulkSetTargetDropdown,
   BulkSettlementTarget,
@@ -29,14 +31,24 @@ import {
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
-import { loadMasterKas } from '../../data/masterDataStorage';
+import {
+  DIVISI_DEFAULT_KAS_STORAGE_KEY,
+  DivisiDefaultKasMap,
+  getDefaultKasForDivisi,
+  loadDivisiDefaultKasMap,
+  loadMasterKas,
+  MASTER_KAS_STORAGE_KEY,
+  resolveAutoKasValue,
+} from '../../data/masterDataStorage';
 import { loadOpeningKreditItems } from '../../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadSetoranPenagihanFromStorage,
   saveSetoranPenagihanToStorage,
+  SETORAN_PENAGIHAN_STORAGE_KEY,
 } from '../../data/setoranPenagihanStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import {
   diffAndLogRecordList,
   recordAuditLog,
@@ -49,6 +61,11 @@ import {
   PenagihanSettlementField,
   SetoranPenagihanItem,
 } from '../../types/setoranPenagihan';
+import {
+  filterAllowedKasOptions,
+  resolveActiveSettlementWilayah,
+  resolveRecordCabang,
+} from '../../utils/branchAccess';
 import { exportSetoranPenagihanToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
@@ -80,11 +97,24 @@ const SETORAN_PENAGIHAN_AUDIT_FIELDS: AuditFieldDef<SetoranPenagihanItem>[] = [
 ];
 
 export function SetoranPenagihanModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const {
+    canEditOperational,
+    canDeleteData,
+    homebaseCabang,
+    allowedOperationalBranches,
+    allowedKasList,
+  } = useAuth();
   const [items, setItems] = useState<SetoranPenagihanItem[]>(() =>
     loadSetoranPenagihanFromStorage()
   );
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
+  const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
+    loadDivisiDefaultKasMap()
+  );
+  const availableKasOptions = useMemo(
+    () => filterAllowedKasOptions(masterKas, allowedKasList),
+    [masterKas, allowedKasList]
+  );
 
   // Lookup Tgl Faktur untuk menampilkan sub-teks Tgl Faktur pada kolom No Faktur
   const tglFakturLookup = useMemo(() => {
@@ -122,12 +152,28 @@ export function SetoranPenagihanModule() {
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<DisplaySetoranPenagihanRow[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+  const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(() => new Set());
   const [bulkKasValue, setBulkKasValue] = useState('');
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
+  const editScopeStorageIdsRef = useRef<Set<string>>(new Set());
 
   // Modal Form Add Setoran Tagihan
   const [showAddDrawer, setShowAddDrawer] = useState(false);
+
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: isEditing || showAddDrawer,
+    watchKeys: [
+      SETORAN_PENAGIHAN_STORAGE_KEY,
+      MASTER_KAS_STORAGE_KEY,
+      DIVISI_DEFAULT_KAS_STORAGE_KEY,
+    ],
+    onSilentRefresh: () => {
+      setItems(loadSetoranPenagihanFromStorage());
+      setMasterKas(loadMasterKas());
+      setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    },
+  });
 
   // Pagination (default 10 rows per page)
   const [currentPage, setCurrentPage] = useState(1);
@@ -143,10 +189,25 @@ export function SetoranPenagihanModule() {
     }, 3400);
   };
 
-  const displayItems = useMemo(
+  const allDisplayItems = useMemo(
     () => buildDisplaySetoranPenagihanRows(items, loadTandaTerimaFromStorage()),
     [items]
   );
+
+  // Filter visibilitas cabang (Poso PS vs Morowali MW) sambil tetap menampilkan Setoran Lintas Cabang yang masuk ke Kas cabang ini
+  const displayItems = useMemo(() => {
+    if (allowedOperationalBranches.length >= 2) return allDisplayItems;
+    return allDisplayItems.filter((row) => {
+      const rowCabang =
+        row.cabang || resolveRecordCabang({ divisi: row.divisi, kas: row.kas });
+      if (allowedOperationalBranches.includes(rowCabang)) return true;
+      if (row.cabangPenyetor && allowedOperationalBranches.includes(row.cabangPenyetor)) {
+        return true;
+      }
+      if (row.kas && allowedKasList.includes(row.kas)) return true;
+      return false;
+    });
+  }, [allDisplayItems, allowedOperationalBranches, allowedKasList]);
 
   const activeSource = isEditing ? draftItems : displayItems;
 
@@ -357,21 +418,51 @@ export function SetoranPenagihanModule() {
     triggerNotice(`${filteredItems.length} data Setoran Penagihan berhasil diexport ke Excel.`);
   };
 
+  const collectDisplayMemberStorageIds = (rows: DisplaySetoranPenagihanRow[]): Set<string> => {
+    const set = new Set<string>();
+    rows.forEach((r) => {
+      if (r.isTTRekapGroup && r.memberRowIds?.length) {
+        r.memberRowIds.forEach((id) => set.add(id));
+      } else {
+        set.add(r.id);
+      }
+    });
+    return set;
+  };
+
   const handleStartEdit = () => {
     setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    editScopeStorageIdsRef.current = collectDisplayMemberStorageIds(displayItems);
     setDraftItems(displayItems.map((row) => ({ ...row })));
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedRowIds(new Set());
     setBulkKasValue('');
+    markSynced();
     setIsEditing(true);
   };
 
   const handleCancelEdit = () => {
     setDraftItems([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedRowIds(new Set());
     setBulkKasValue('');
+    markSynced();
     setIsEditing(false);
+  };
+
+  const handleReloadFromBackground = () => {
+    const freshItems = loadSetoranPenagihanFromStorage();
+    setItems(freshItems);
+    setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    setIsEditing(false);
+    setDraftItems([]);
+    setSelectedRowIds(new Set());
+    markSynced();
+    triggerNotice('Data Setoran Penagihan terbaru berhasil dimuat ulang.');
   };
 
   const handleSaveEdit = () => {
@@ -403,26 +494,39 @@ export function SetoranPenagihanModule() {
       expandDisplaySetoranPenagihanRow(row)
     );
 
+    // Gabungkan secara aman dengan data cabang lain / entri baru dari PC lain agar tidak pernah saling menimpa
+    const latestStorageItems = loadSetoranPenagihanFromStorage();
+    const untouchedFromOtherScopeOrPC = latestStorageItems.filter(
+      (item) => !editScopeStorageIdsRef.current.has(item.id)
+    );
+    const mergedStorageItems = [...expandedStorageItems, ...untouchedFromOtherScopeOrPC];
+
     const deletedDisplayCount = Math.max(0, displayItems.length - sanitizedDisplayDrafts.length);
-    setItems(expandedStorageItems);
-    saveSetoranPenagihanToStorage(expandedStorageItems);
+    setItems(mergedStorageItems);
+    saveSetoranPenagihanToStorage(mergedStorageItems);
     diffAndLogRecordList({
       modul: 'Setoran Penagihan',
       beforeItems: displayItems,
       afterItems: sanitizedDisplayDrafts,
       getId: (r) => r.id,
-      getReferensi: (r) =>
-        r.isTTRekapGroup
-          ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount || r.memberFakturs?.length || 1} Faktur Rekap · ${r.namaToko})`
-          : `${r.noFaktur} (${r.namaToko})`,
+      getReferensi: (r) => {
+        const crossTag = r.isLintasCabang
+          ? ` [Setoran Lintas Cabang ${r.cabangAsal || r.cabang || ''}→${r.cabangPenyetor || ''}]`
+          : '';
+        return r.isTTRekapGroup
+          ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount || r.memberFakturs?.length || 1} Faktur Rekap · ${r.namaToko})${crossTag}`
+          : `${r.noFaktur} (${r.namaToko})${crossTag}`;
+      },
       fields: SETORAN_PENAGIHAN_AUDIT_FIELDS,
       formatDeletedSummary: (r) =>
         `Setoran penagihan dihapus (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic}; Disetor: ${formatNominal(computePelunasanTotal(r))})`,
     });
     setDraftItems([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedRowIds(new Set());
     setBulkKasValue('');
+    markSynced();
     setIsEditing(false);
     triggerNotice(
       deletedDisplayCount > 0
@@ -445,7 +549,23 @@ export function SetoranPenagihanModule() {
       });
     }
 
+    if (field === 'kas') {
+      const kasStr = String(value ?? '').trim();
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        if (kasStr) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    }
+
     const isExceptionField = field === 'retur' || field === 'transfer' || field === 'cek';
+    const isSettlementField =
+      field === 'retur' ||
+      field === 'tunai' ||
+      field === 'transfer' ||
+      field === 'cek' ||
+      field === 'aje';
     const isSmartRow = smartTunaiIds.has(id);
 
     setDraftItems((prev) =>
@@ -470,6 +590,20 @@ export function SetoranPenagihanModule() {
           } else if (oldSaldo === 0 && oldTunai > 0 && num > oldVal) {
             next.tunai = Math.max(0, oldTunai - (num - oldVal));
           }
+        }
+
+        if (isSettlementField) {
+          next.kas = resolveAutoKasValue({
+            divisi: next.divisi,
+            tunai: Number(next.tunai) || 0,
+            transfer: Number(next.transfer) || 0,
+            cek: Number(next.cek) || 0,
+            currentKas: next.kas,
+            isManualKas: manualKasIds.has(id),
+            defaultKasMap: divisiDefaultKasMap,
+            wilayah: resolveActiveSettlementWilayah(homebaseCabang, next.cabang),
+            allowedKas: allowedKasList,
+          });
         }
 
         const jumlahDisetor = computePelunasanTotal(next);
@@ -498,7 +632,18 @@ export function SetoranPenagihanModule() {
         const targetTotal = getPenagihanTagihanNominal(row);
         const currentSaldo = targetTotal - computePelunasanTotal(row);
         const nextVal = Math.max(0, (Number(row[field]) || 0) + currentSaldo);
-        const nextRow = { ...row, [field]: nextVal };
+        const nextRow: DisplaySetoranPenagihanRow = { ...row, [field]: nextVal };
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(id),
+          defaultKasMap: divisiDefaultKasMap,
+          wilayah: resolveActiveSettlementWilayah(homebaseCabang, nextRow.cabang),
+          allowedKas: allowedKasList,
+        });
         const jumlahDisetor = computePelunasanTotal(nextRow);
         return {
           ...nextRow,
@@ -512,6 +657,7 @@ export function SetoranPenagihanModule() {
   const getBulkAllocationPreview = () => {
     let eligibleCount = 0;
     let totalSaldo = 0;
+    const defaultKasSet = new Set<string>();
 
     filteredItems.forEach((row) => {
       const targetTotal = getPenagihanTagihanNominal(row);
@@ -519,11 +665,25 @@ export function SetoranPenagihanModule() {
       if (sisa > 0) {
         eligibleCount += 1;
         totalSaldo += sisa;
+        const mapped = getDefaultKasForDivisi(
+          row.divisi,
+          divisiDefaultKasMap,
+          resolveActiveSettlementWilayah(homebaseCabang, row.cabang)
+        );
+        if (mapped && (allowedKasList.length === 0 || allowedKasList.includes(mapped))) {
+          defaultKasSet.add(mapped);
+        }
       }
     });
 
     const todayIso = getTodayISO();
-    const defaultKas = bulkKasValue || masterKas[0] || '';
+    const defaultKas =
+      bulkKasValue ||
+      (defaultKasSet.size === 1
+        ? Array.from(defaultKasSet)[0]
+        : defaultKasSet.size > 1
+          ? 'Otomatis per Divisi'
+          : '');
     return {
       eligibleCount,
       totalSaldo,
@@ -539,9 +699,7 @@ export function SetoranPenagihanModule() {
     }
 
     const targetField: PenagihanSettlementField = target;
-    const isCashTarget = target === 'tunai' || target === 'transfer' || target === 'cek';
     const fallbackDate = getTodayISO();
-    const defaultKas = bulkKasValue || masterKas[0] || '';
     const visibleIds = new Set(filteredItems.map((row) => row.id));
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
@@ -570,12 +728,21 @@ export function SetoranPenagihanModule() {
       const nextRow: DisplaySetoranPenagihanRow = {
         ...row,
         [targetField]: nextTargetVal,
+        tglSetor: row.tglSetor?.trim() || fallbackDate,
       };
 
-      if (isCashTarget) {
-        nextRow.tglSetor = row.tglSetor?.trim() || fallbackDate;
-        nextRow.kas = row.kas?.trim() || defaultKas;
-      }
+      nextRow.kas = resolveAutoKasValue({
+        divisi: nextRow.divisi,
+        tunai: Number(nextRow.tunai) || 0,
+        transfer: Number(nextRow.transfer) || 0,
+        cek: Number(nextRow.cek) || 0,
+        currentKas: nextRow.kas,
+        isManualKas: manualKasIds.has(row.id),
+        defaultKasMap: divisiDefaultKasMap,
+        fallbackKas: bulkKasValue,
+        wilayah: resolveActiveSettlementWilayah(homebaseCabang, nextRow.cabang),
+        allowedKas: allowedKasList,
+      });
 
       const jumlahDisetor = computePelunasanTotal(nextRow);
       return {
@@ -617,6 +784,7 @@ export function SetoranPenagihanModule() {
           transfer: 0,
           cek: 0,
           aje: 0,
+          kas: manualKasIds.has(row.id) ? row.kas : '',
           jumlahDisetor: 0,
           saldoAkhir: targetTotal,
         };
@@ -629,6 +797,11 @@ export function SetoranPenagihanModule() {
     setBulkKasValue(kasValue);
     if (!isEditing || !kasValue || filteredItems.length === 0) return;
     const visibleIds = new Set(filteredItems.map((row) => row.id));
+    setManualKasIds((prev) => {
+      const next = new Set(prev);
+      visibleIds.forEach((id) => next.add(id));
+      return next;
+    });
     setDraftItems((prev) =>
       prev.map((row) => (visibleIds.has(row.id) ? { ...row, kas: kasValue } : row))
     );
@@ -640,9 +813,9 @@ export function SetoranPenagihanModule() {
     if (target === 'kredit' || target === 'pending') return;
 
     const fallbackDate = getTodayISO();
-    const defaultKas = bulkKasValue || masterKas[0] || '';
     let affectedCount = 0;
     const nextSmart = new Set(smartTunaiIds);
+    const nextManual = new Set(manualKasIds);
 
     const updated = draftItems.map((row) => {
       if (!selectedRowIds.has(row.id)) return row;
@@ -651,6 +824,7 @@ export function SetoranPenagihanModule() {
 
       if (target === 'reset') {
         nextSmart.delete(row.id);
+        nextManual.delete(row.id);
         return {
           ...row,
           retur: 0,
@@ -680,8 +854,19 @@ export function SetoranPenagihanModule() {
         aje: 0,
         [target]: moveAmount,
         tglSetor: row.tglSetor?.trim() || fallbackDate,
-        kas: row.kas?.trim() || defaultKas,
       };
+      nextRow.kas = resolveAutoKasValue({
+        divisi: nextRow.divisi,
+        tunai: Number(nextRow.tunai) || 0,
+        transfer: Number(nextRow.transfer) || 0,
+        cek: Number(nextRow.cek) || 0,
+        currentKas: nextRow.kas,
+        isManualKas: nextManual.has(row.id),
+        defaultKasMap: divisiDefaultKasMap,
+        fallbackKas: bulkKasValue,
+        wilayah: resolveActiveSettlementWilayah(homebaseCabang, nextRow.cabang),
+        allowedKas: allowedKasList,
+      });
       const jumlahDisetor = computePelunasanTotal(nextRow);
       return {
         ...nextRow,
@@ -691,6 +876,7 @@ export function SetoranPenagihanModule() {
     });
 
     setSmartTunaiIds(nextSmart);
+    setManualKasIds(nextManual);
     setDraftItems(updated);
 
     const labelMap: Record<string, string> = {
@@ -711,13 +897,23 @@ export function SetoranPenagihanModule() {
     if (!isEditing || selectedRowIds.size === 0) return;
 
     let affectedCount = 0;
+    const updatedIds: string[] = [];
     setDraftItems((prev) =>
       prev.map((row) => {
         if (!selectedRowIds.has(row.id)) return row;
         affectedCount += 1;
+        updatedIds.push(row.id);
         return { ...row, kas: kasValue };
       })
     );
+    setManualKasIds((prev) => {
+      const next = new Set(prev);
+      updatedIds.forEach((id) => {
+        if (kasValue.trim()) next.add(id);
+        else next.delete(id);
+      });
+      return next;
+    });
 
     triggerNotice(
       kasValue
@@ -735,6 +931,12 @@ export function SetoranPenagihanModule() {
       next.delete(id);
       return next;
     });
+    setManualKasIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
     setSelectedRowIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
@@ -744,7 +946,8 @@ export function SetoranPenagihanModule() {
   };
 
   const handleSaveNewPenagihan = (newEntries: SetoranPenagihanItem[]) => {
-    const updated = [...newEntries, ...items];
+    const latestExisting = loadSetoranPenagihanFromStorage();
+    const updated = [...newEntries, ...latestExisting];
     setItems(updated);
     saveSetoranPenagihanToStorage(updated);
     if (newEntries.length > 0) {
@@ -760,22 +963,26 @@ export function SetoranPenagihanModule() {
               entry.cek ? `Cek: ${formatNominal(entry.cek)}` : '',
               entry.aje ? `Aje: ${formatNominal(entry.aje)}` : '',
               entry.kas ? `Kas: ${entry.kas}` : '',
+              entry.isLintasCabang
+                ? `Setoran Lintas Cabang (${entry.cabangAsal || entry.cabang || ''}→${entry.cabangPenyetor || ''})`
+                : '',
             ].filter(Boolean);
             return {
               modul: 'Setoran Penagihan',
               aksi: 'TAMBAH',
-              referensi: `${entry.noFaktur} (${entry.namaToko})`,
+              referensi: `${entry.noFaktur} (${entry.namaToko})${entry.isLintasCabang ? ' [Setoran Lintas Cabang]' : ''}`,
               ringkasanPerubahan: parts.join('; '),
             };
           })
         );
       } else {
         const totalDisetor = newEntries.reduce((s, r) => s + computePelunasanTotal(r), 0);
+        const crossCount = newEntries.filter((e) => e.isLintasCabang).length;
         void recordAuditLog({
           modul: 'Setoran Penagihan',
           aksi: 'TAMBAH',
           referensi: `${newEntries[0]?.pic ?? '-'} (${newEntries.length} faktur)`,
-          ringkasanPerubahan: `Tgl Setor: ${formatDateDDMMYYYY(newEntries[0]?.tglSetor ?? '')}; Jumlah Faktur: ${newEntries.length}; Total Disetor: ${formatNominal(totalDisetor)}`,
+          ringkasanPerubahan: `Tgl Setor: ${formatDateDDMMYYYY(newEntries[0]?.tglSetor ?? '')}; Jumlah Faktur: ${newEntries.length}; Total Disetor: ${formatNominal(totalDisetor)}${crossCount > 0 ? `; Termasuk ${crossCount} Setoran Lintas Cabang` : ''}`,
         });
       }
     }
@@ -786,6 +993,7 @@ export function SetoranPenagihanModule() {
         }))
       );
     }
+    markSynced();
     setCurrentPage(1);
     const hasGroupedNew = newEntries.some((e) => e.isTTRekapGrouped === true);
     triggerNotice(
@@ -836,6 +1044,12 @@ export function SetoranPenagihanModule() {
 
       {/* Workspace Body */}
       <div className="flex-1 flex flex-col min-h-0 min-w-0 w-full max-w-full px-5 sm:px-6 py-4 space-y-3.5 overflow-x-hidden">
+        <BackgroundSyncBanner
+          show={isEditing && hasBackgroundUpdate}
+          onReload={handleReloadFromBackground}
+          onDismiss={markSynced}
+        />
+
         {/* Tombol Utama Add Setoran Tagihan & Export */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex flex-wrap items-center gap-3">
@@ -1024,7 +1238,7 @@ export function SetoranPenagihanModule() {
                       className="px-2 py-0.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
                     >
                       <option value="">-- Pilih Kas --</option>
-                      {masterKas.map((kasOpt) => (
+                      {availableKasOptions.map((kasOpt) => (
                         <option key={kasOpt} value={kasOpt}>
                           {kasOpt}
                         </option>
@@ -1077,7 +1291,7 @@ export function SetoranPenagihanModule() {
             mode="penagihan"
             selectedCount={selectedCount}
             selectedTotalNominal={selectedTotalNominal}
-            masterKas={masterKas}
+            masterKas={availableKasOptions}
             onMoveSelected={handleMoveSelectedRows}
             onSetKasSelected={handleSetKasSelectedRows}
             onClearSelection={handleClearSelection}
@@ -1330,7 +1544,18 @@ export function SetoranPenagihanModule() {
                             : undefined
                         }
                       >
-                        {row.namaToko}
+                        <div>{row.namaToko}</div>
+                        {row.isLintasCabang && (
+                          <div className="mt-0.5">
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 text-[9px] font-bold uppercase tracking-wide rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                              <ArrowLeftRight className="w-2.5 h-2.5" />
+                              Setoran Lintas Cabang
+                              {row.cabangAsal && row.cabangPenyetor
+                                ? ` (${row.cabangAsal}→${row.cabangPenyetor})`
+                                : ''}
+                            </span>
+                          </div>
+                        )}
                       </td>
 
                       {/* 6. Jumlah Faktur (Nilai Tagihan/Kredit) */}
@@ -1444,14 +1669,13 @@ export function SetoranPenagihanModule() {
                             className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                           >
                             <option value="">-- Kas --</option>
-                            {row.kas && !masterKas.includes(row.kas) && (
-                              <option value={row.kas}>{row.kas}</option>
+                            {filterAllowedKasOptions(masterKas, allowedKasList, row.kas).map(
+                              (kasOpt) => (
+                                <option key={kasOpt} value={kasOpt}>
+                                  {kasOpt}
+                                </option>
+                              )
                             )}
-                            {masterKas.map((kasOpt) => (
-                              <option key={kasOpt} value={kasOpt}>
-                                {kasOpt}
-                              </option>
-                            ))}
                           </select>
                         ) : (
                           <span className="px-0.5 text-slate-700">{row.kas || '-'}</span>

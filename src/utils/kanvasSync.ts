@@ -1,6 +1,11 @@
 import { DeliveryItem, isKanvasParentDelivery } from '../types/delivery';
 import { PenjualanItem } from '../types/penjualan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
+import {
+  cabangToPosoMwLabel,
+  inferStrictDivisiCabang,
+  resolveExactRecordCabang,
+} from './branchAccess';
 
 export function normalizeKanvasCode(code?: string | null): string {
   return (code ?? '').trim().toLowerCase();
@@ -79,17 +84,30 @@ export function buildVirtualKanvasDeliveryRow(
   parent: DeliveryItem,
   inv: PenjualanItem
 ): DeliveryItem {
+  const resolvedDivisi = (parent.divisi && parent.divisi !== '-' ? parent.divisi : inv.divisi) || '-';
+  const strictDivCabang = inferStrictDivisiCabang(resolvedDivisi);
+  const resolvedCabang =
+    strictDivCabang ??
+    resolveExactRecordCabang({
+      posoMw: inv.posoMw,
+      cabang: parent.cabang,
+      linkedPosoMw: parent.posoMw,
+      divisi: resolvedDivisi,
+    });
   return {
     id: makeKanvasVirtualDeliveryId(parent.id, inv),
     tipePengantaran: 'kanvas',
     is_kanvas: true,
-    posoMw: inv.posoMw?.trim() || parent.posoMw?.trim() || 'Poso',
+    ...(resolvedCabang ? { cabang: resolvedCabang } : {}),
+    posoMw: resolvedCabang
+      ? cabangToPosoMwLabel(resolvedCabang)
+      : inv.posoMw?.trim() || parent.posoMw?.trim() || '',
     tglMuat: parent.tglMuat,
     rit: parent.rit || 'Kanvas',
     tglFaktur: inv.tglFaktur || parent.tglMuat,
     pic: parent.pic,
     dTeam: parent.dTeam,
-    divisi: (parent.divisi && parent.divisi !== '-' ? parent.divisi : inv.divisi) || '-',
+    divisi: resolvedDivisi,
     noRekap: parent.noRekap,
     noFaktur: inv.noFaktur,
     namaToko: inv.namaToko,

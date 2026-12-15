@@ -1,6 +1,8 @@
 import { DELIVERY_STORAGE_KEY, DeliveryItem } from '../types/delivery';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
+export { DELIVERY_STORAGE_KEY };
+
 export function loadDeliveryFromStorage(): DeliveryItem[] {
   try {
     const raw = localStorage.getItem(DELIVERY_STORAGE_KEY);

@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   limit,
@@ -11,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import {
   db,
+  firebaseApp,
   isOfflineNetworkError,
   isPermissionDeniedError,
   SKPPF_USERS_COLLECTION,
@@ -18,8 +20,10 @@ import {
 import {
   AuthSession,
   normalizeRole,
+  normalizeUserAccessConfig,
   ROLE_PRIORITY,
   SkppfUserRecord,
+  UserAccessConfig,
   UserRole,
 } from '../types/auth';
 import { trackFirestoreRead, trackFirestoreWrite } from './firebaseUsageTracker';
@@ -31,6 +35,7 @@ interface RawFirestoreUserDoc {
   namaLengkap: string;
   role: UserRole;
   aktif: boolean;
+  accessConfig?: UserAccessConfig;
 }
 
 function parseFirestoreUser(docId: string, data: Record<string, unknown>): RawFirestoreUserDoc {
@@ -46,14 +51,20 @@ function parseFirestoreUser(docId: string, data: Record<string, unknown>): RawFi
       ? data.namaLengkap.trim()
       : rawUsername || docId;
   const aktif = typeof data.aktif === 'boolean' ? data.aktif : true;
+  const role = normalizeRole(data.role);
+  const accessConfig =
+    data.accessConfig && typeof data.accessConfig === 'object' && !Array.isArray(data.accessConfig)
+      ? normalizeUserAccessConfig(data.accessConfig, role)
+      : undefined;
 
   return {
     id: docId,
     username: rawUsername || docId,
     password: rawPassword,
     namaLengkap: rawNama,
-    role: normalizeRole(data.role),
+    role,
     aktif,
+    accessConfig,
   };
 }
 
@@ -64,6 +75,7 @@ function toPublicUserRecord(raw: RawFirestoreUserDoc): SkppfUserRecord {
     namaLengkap: raw.namaLengkap,
     role: raw.role,
     aktif: raw.aktif,
+    ...(raw.accessConfig ? { accessConfig: raw.accessConfig } : {}),
   };
 }
 
@@ -186,6 +198,7 @@ export async function authenticateUser(
       namaLengkap: matched.namaLengkap,
       role: matched.role,
       loggedInAt: new Date().toISOString(),
+      ...(matched.accessConfig ? { accessConfig: matched.accessConfig } : {}),
     };
 
     return { ok: true, session };
@@ -246,7 +259,7 @@ export function subscribeAllUsers(
 
 /**
  * Subscribe to the active logged-in user's Firestore document so deactivation
- * or role changes performed by an Admin take effect immediately.
+ * or role/permission changes performed by an Admin take effect immediately.
  */
 export function subscribeActiveSessionUser(
   session: AuthSession,
@@ -293,6 +306,7 @@ export interface CreateUserInput {
   namaLengkap: string;
   role: UserRole;
   aktif: boolean;
+  accessConfig?: UserAccessConfig;
 }
 
 export async function createUserAccount(input: CreateUserInput): Promise<void> {
@@ -324,17 +338,18 @@ export async function createUserAccount(input: CreateUserInput): Promise<void> {
   }
 
   const docId = makeDocIdForUsername(username);
-  await setDoc(
-    doc(db, SKPPF_USERS_COLLECTION, docId),
-    {
-      username,
-      password,
-      namaLengkap,
-      role,
-      aktif,
-    },
-    { merge: true }
-  );
+  const payload: Record<string, unknown> = {
+    username,
+    password,
+    namaLengkap,
+    role,
+    aktif,
+  };
+  if (input.accessConfig) {
+    payload.accessConfig = normalizeUserAccessConfig(input.accessConfig, role);
+  }
+
+  await setDoc(doc(db, SKPPF_USERS_COLLECTION, docId), payload, { merge: true });
   trackFirestoreWrite(1);
 }
 
@@ -342,6 +357,7 @@ export interface UpdateUserProfileInput {
   namaLengkap: string;
   role: UserRole;
   aktif: boolean;
+  accessConfig?: UserAccessConfig;
 }
 
 export async function updateUserAccount(
@@ -356,15 +372,16 @@ export async function updateUserAccount(
     throw new Error('Nama lengkap wajib diisi.');
   }
 
-  await setDoc(
-    doc(db, SKPPF_USERS_COLLECTION, docId),
-    {
-      namaLengkap,
-      role,
-      aktif,
-    },
-    { merge: true }
-  );
+  const payload: Record<string, unknown> = {
+    namaLengkap,
+    role,
+    aktif,
+  };
+  if (input.accessConfig) {
+    payload.accessConfig = normalizeUserAccessConfig(input.accessConfig, role);
+  }
+
+  await setDoc(doc(db, SKPPF_USERS_COLLECTION, docId), payload, { merge: true });
   trackFirestoreWrite(1);
 }
 
@@ -377,10 +394,125 @@ export async function updateUserPassword(docId: string, newPassword: string): Pr
     doc(db, SKPPF_USERS_COLLECTION, docId),
     {
       password: newPassword,
+      passwordUpdatedAt: new Date().toISOString(),
     },
     { merge: true }
   );
   trackFirestoreWrite(1);
+}
+
+async function syncFirebaseAuthPasswordIfActive(
+  oldPassword: string,
+  newPassword: string
+): Promise<void> {
+  try {
+    const authMod = await import('firebase/auth');
+    const auth = authMod.getAuth(firebaseApp);
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.email) {
+      return;
+    }
+    const usesPasswordProvider = currentUser.providerData.some(
+      (provider) => provider.providerId === 'password'
+    );
+    if (!usesPasswordProvider) {
+      return;
+    }
+    const credential = authMod.EmailAuthProvider.credential(currentUser.email, oldPassword);
+    await authMod.reauthenticateWithCredential(currentUser, credential);
+    await authMod.updatePassword(currentUser, newPassword);
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    // Only fail if an active Firebase Auth password session explicitly rejected credentials/policy
+    if (
+      code === 'auth/wrong-password' ||
+      code === 'auth/invalid-credential' ||
+      code === 'auth/weak-password' ||
+      code === 'auth/requires-recent-login'
+    ) {
+      if (code === 'auth/weak-password') {
+        throw new Error('Password baru terlalu lemah. Gunakan minimal 6 karakter.');
+      }
+      throw new Error('Password lama tidak sesuai dengan akun Firebase Authentication.');
+    }
+  }
+}
+
+export async function changeOwnPassword(
+  userId: string,
+  oldPassword: string,
+  newPassword: string
+): Promise<void> {
+  const cleanId = userId.trim();
+  if (!cleanId) {
+    throw new Error('Sesi pengguna tidak valid. Silakan login ulang.');
+  }
+  if (!oldPassword) {
+    throw new Error('Password lama wajib diisi.');
+  }
+  if (!newPassword || newPassword.length < 6) {
+    throw new Error('Password baru minimal 6 karakter.');
+  }
+  if (newPassword === oldPassword) {
+    throw new Error('Password baru tidak boleh sama dengan password lama.');
+  }
+
+  const userRef = doc(db, SKPPF_USERS_COLLECTION, cleanId);
+  let snap;
+  try {
+    snap = await getDocFromServer(userRef);
+    trackFirestoreRead(1);
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      throw new Error(
+        'Akses ke koleksi skppf_users ditolak oleh Security Rules Firebase (skppf-18448).'
+      );
+    }
+    if (isOfflineNetworkError(error)) {
+      throw new Error(
+        'Tidak dapat terhubung ke server Firebase. Periksa koneksi internet Anda lalu coba lagi.'
+      );
+    }
+    throw new Error('Gagal memverifikasi akun pada server Firebase.');
+  }
+
+  if (!snap.exists()) {
+    throw new Error('Data akun Anda tidak ditemukan di server. Hubungi Administrator.');
+  }
+
+  const parsed = parseFirestoreUser(snap.id, (snap.data() ?? {}) as Record<string, unknown>);
+  if (!parsed.aktif) {
+    throw new Error('Akun Anda sedang dinonaktifkan. Hubungi Administrator.');
+  }
+  if (parsed.password !== oldPassword) {
+    throw new Error('Password lama tidak sesuai.');
+  }
+
+  // Synchronize with Firebase Auth if an active email/password Firebase Auth session exists
+  await syncFirebaseAuthPasswordIfActive(oldPassword, newPassword);
+
+  try {
+    await setDoc(
+      userRef,
+      {
+        password: newPassword,
+        passwordUpdatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+    trackFirestoreWrite(1);
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Tidak memiliki izin menyimpan perubahan password ke Firestore.');
+    }
+    if (isOfflineNetworkError(error)) {
+      throw new Error('Koneksi terputus saat menyimpan password baru. Silakan coba lagi.');
+    }
+    throw new Error('Gagal menyimpan password baru ke Firebase.');
+  }
 }
 
 export async function toggleUserActiveStatus(docId: string, aktif: boolean): Promise<void> {

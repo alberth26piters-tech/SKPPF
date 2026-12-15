@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -19,6 +19,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   PageSizeOption,
   paginateItems,
@@ -29,11 +30,18 @@ import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { executeVerifiedPenjualanImport } from '../../data/importHistoryStorage';
 import {
   addMissingDivisiToMaster,
+  CabangWilayah,
   findUnregisteredDivisi,
   loadMasterDivisi,
+  MASTER_DIVISI_STORAGE_KEY,
 } from '../../data/masterDataStorage';
-import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
+import {
+  loadPenjualanFromStorage,
+  PENJUALAN_STORAGE_KEY,
+  savePenjualanToStorage,
+} from '../../data/penjualanStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import { DeliveryItem, isLinkedFromFakturMenyusul } from '../../types/delivery';
@@ -42,6 +50,16 @@ import {
   PenjualanItem,
   WILAYAH_OPTIONS,
 } from '../../types/penjualan';
+import {
+  cascadeUpdateCabangFromPenjualan,
+  PenjualanCabangChangeItem,
+} from '../../services/branchSyncService';
+import {
+  cabangToPosoMwLabel,
+  inferCabangFromDivisi,
+  isExactBranchMatch,
+  resolveExactRecordCabang,
+} from '../../utils/branchAccess';
 import { exportPenjualanToExcel } from '../../utils/excelExports';
 import {
   downloadPenjualanTemplate,
@@ -111,16 +129,23 @@ function comparePenjualanDefault(a: PenjualanItem, b: PenjualanItem): number {
 }
 
 export function PenjualanModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const {
+    canEditOperational,
+    canDeleteData,
+    allowedOperationalBranches,
+    allowedImportBranches,
+  } = useAuth();
   const [items, setItems] = useState<PenjualanItem[]>(() => loadPenjualanFromStorage());
   const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
   const [searchQuery, setSearchQuery] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [branchFilter, setBranchFilter] = useState<'DEFAULT' | 'ALL' | CabangWilayah>('DEFAULT');
 
   // Edit / Save mode state
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<PenjualanItem[]>([]);
+  const editScopeIdsRef = useRef<Set<string>>(new Set());
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
@@ -147,6 +172,20 @@ export function PenjualanModule() {
   // Subtle transient inline notice
   const [notice, setNotice] = useState<string | null>(null);
 
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked:
+      isEditing ||
+      showAddModal ||
+      showImportModal ||
+      Boolean(quarantineSession) ||
+      autoLinkMatches.length > 0,
+    watchKeys: [PENJUALAN_STORAGE_KEY, MASTER_DIVISI_STORAGE_KEY],
+    onSilentRefresh: () => {
+      setItems(loadPenjualanFromStorage());
+      setMasterDivisi(loadMasterDivisi());
+    },
+  });
+
   const triggerNotice = (message: string) => {
     setNotice(message);
     window.setTimeout(() => {
@@ -154,7 +193,27 @@ export function PenjualanModule() {
     }, 3200);
   };
 
-  const activeSource = isEditing ? draftItems : items;
+  // Isolasi cabang: user operasional 1 cabang melihat cabangnya; jika juga punya izin import lintas cabang (misal Admin Poso import MW), boleh pilih filter cabang
+  const canSwitchBranchView =
+    allowedOperationalBranches.length >= 2 || allowedImportBranches.length >= 2;
+
+  const scopedItems = useMemo(() => {
+    if (branchFilter === 'ALL' && canSwitchBranchView) return items;
+    if ((branchFilter === 'PS' || branchFilter === 'MW') && canSwitchBranchView) {
+      return items.filter(
+        (row) => resolveExactRecordCabang({ posoMw: row.posoMw, divisi: row.divisi }) === branchFilter
+      );
+    }
+    if (allowedOperationalBranches.length >= 2) return items;
+    return items.filter((row) =>
+      isExactBranchMatch(
+        resolveExactRecordCabang({ posoMw: row.posoMw, divisi: row.divisi }),
+        allowedOperationalBranches
+      )
+    );
+  }, [items, branchFilter, canSwitchBranchView, allowedOperationalBranches]);
+
+  const activeSource = isEditing ? draftItems : scopedItems;
 
   const tandaTerimaList = useMemo(() => loadTandaTerimaFromStorage(), [items]);
   const deliveryList = useMemo(() => loadDeliveryFromStorage(), [items]);
@@ -306,31 +365,105 @@ export function PenjualanModule() {
   };
 
   const handleStartEdit = () => {
-    setDraftItems([...items].sort(comparePenjualanDefault).map((row) => ({ ...row })));
+    editScopeIdsRef.current = new Set(scopedItems.map((row) => row.id));
+    setDraftItems([...scopedItems].sort(comparePenjualanDefault).map((row) => ({ ...row })));
+    markSynced();
     setIsEditing(true);
   };
 
   const handleCancelEdit = () => {
     setDraftItems([]);
+    markSynced();
     setIsEditing(false);
   };
 
+  const handleReloadFromBackground = () => {
+    setItems(loadPenjualanFromStorage());
+    setMasterDivisi(loadMasterDivisi());
+    setDraftItems([]);
+    setIsEditing(false);
+    markSynced();
+    triggerNotice('Data Penjualan terbaru berhasil dimuat ulang.');
+  };
+
   const handleSaveEdit = () => {
-    const sanitized = draftItems.map((row) => ({
-      ...row,
-      posoMw: row.posoMw.trim() || 'Poso',
-      divisi: row.divisi.trim() || '-',
-      noRekap: row.noRekap.trim() || '-',
-      noFaktur: row.noFaktur.trim() || '-',
-      namaToko: row.namaToko.trim() || '-',
-      area: row.area.trim() || '-',
-      jumlah: Number.isFinite(Number(row.jumlah)) ? Math.max(0, Math.round(Number(row.jumlah))) : 0,
-    }));
-    setItems(sanitized);
-    savePenjualanToStorage(sanitized);
+    const sanitized = draftItems.map((row) => {
+      const cleanDivisi = row.divisi.trim() || '-';
+      const cleanPosoRaw = row.posoMw.trim();
+      const inferredFromDiv = inferCabangFromDivisi(cleanDivisi);
+      const cleanPoso =
+        cleanPosoRaw || (inferredFromDiv ? cabangToPosoMwLabel(inferredFromDiv) : '');
+      return {
+        ...row,
+        posoMw: cleanPoso,
+        divisi: cleanDivisi,
+        noRekap: row.noRekap.trim() || '-',
+        noFaktur: row.noFaktur.trim() || '-',
+        namaToko: row.namaToko.trim() || '-',
+        area: row.area.trim() || '-',
+        jumlah: Number.isFinite(Number(row.jumlah)) ? Math.max(0, Math.round(Number(row.jumlah))) : 0,
+      };
+    });
+
+    // Deteksi perubahan Cabang / Wilayah (PS <-> MW) untuk pembaruan berantai (Cascade Update)
+    const beforeById = new Map<string, PenjualanItem>();
+    scopedItems.forEach((row) => beforeById.set(row.id, row));
+    const cabangChanges: PenjualanCabangChangeItem[] = [];
+    sanitized.forEach((afterRow) => {
+      const beforeRow = beforeById.get(afterRow.id);
+      if (!beforeRow) return;
+      const beforeCabang = resolveExactRecordCabang({
+        posoMw: beforeRow.posoMw,
+        divisi: beforeRow.divisi,
+      });
+      const afterCabang = resolveExactRecordCabang({
+        posoMw: afterRow.posoMw,
+        divisi: afterRow.divisi,
+      });
+      if (afterCabang && beforeCabang !== afterCabang) {
+        cabangChanges.push({
+          id: afterRow.id,
+          noFaktur: afterRow.noFaktur,
+          noRekap: afterRow.noRekap,
+          divisi: afterRow.divisi,
+          newCabang: afterCabang,
+        });
+      }
+    });
+
+    // Gabungkan secara aman dengan data cabang lain / entri baru dari PC lain agar tidak saling menimpa
+    const latestAll = loadPenjualanFromStorage();
+    const untouchedOthers = latestAll.filter((row) => !editScopeIdsRef.current.has(row.id));
+    const mergedAll = [...sanitized, ...untouchedOthers];
+
+    setItems(mergedAll);
+    savePenjualanToStorage(mergedAll);
+
+    // Jalankan Cascade Update ke Tanda Terima, Delivery/Kanvas, Setoran, Pending, & Kredit secara otomatis
+    let cascadeSummary = '';
+    if (cabangChanges.length > 0) {
+      const cascadeRes = cascadeUpdateCabangFromPenjualan(cabangChanges, mergedAll);
+      const parts: string[] = [];
+      if (cascadeRes.updatedTandaTerima > 0) {
+        parts.push(`${cascadeRes.updatedTandaTerima} Tanda Terima`);
+      }
+      if (cascadeRes.updatedDelivery > 0) {
+        parts.push(`${cascadeRes.updatedDelivery} Delivery`);
+      }
+      if (cascadeRes.updatedKanvas > 0) {
+        parts.push(`${cascadeRes.updatedKanvas} Kanvas`);
+      }
+      if (cascadeRes.updatedPending + cascadeRes.updatedKredit > 0) {
+        parts.push(`${cascadeRes.updatedPending + cascadeRes.updatedKredit} Pending/Kredit`);
+      }
+      if (parts.length > 0) {
+        cascadeSummary = ` Cabang otomatis disinkronkan ke ${parts.join(', ')}.`;
+      }
+    }
+
     diffAndLogRecordList({
       modul: 'Penjualan',
-      beforeItems: items,
+      beforeItems: scopedItems,
       afterItems: sanitized,
       getId: (r) => r.id,
       getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
@@ -339,8 +472,9 @@ export function PenjualanModule() {
         `Faktur dihapus (Divisi: ${r.divisi}; Tgl: ${formatDateDDMMYYYY(r.tglFaktur)}; Jumlah: ${formatNominal(r.jumlah)})`,
     });
     setDraftItems([]);
+    markSynced();
     setIsEditing(false);
-    triggerNotice('Perubahan data penjualan berhasil disimpan.');
+    triggerNotice(`Perubahan data penjualan berhasil disimpan.${cascadeSummary}`);
   };
 
   const handleDraftChange = <K extends keyof PenjualanItem>(
@@ -409,7 +543,8 @@ export function PenjualanModule() {
       setDraftItems((prev) => [newItem, ...prev]);
       triggerNotice('Faktur ditambahkan ke draft. Klik Save untuk menyimpan permanen.');
     } else {
-      const updated = [newItem, ...items];
+      const latestAll = loadPenjualanFromStorage();
+      const updated = [newItem, ...latestAll];
       setItems(updated);
       savePenjualanToStorage(updated);
       void recordAuditLog({
@@ -716,6 +851,12 @@ export function PenjualanModule() {
 
       {/* Workspace Body */}
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
+        <BackgroundSyncBanner
+          show={isEditing && hasBackgroundUpdate}
+          onReload={handleReloadFromBackground}
+          onDismiss={markSynced}
+        />
+
         {/* 2. Baris Tombol Aksi Utama */}
         <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
           {canEditOperational ? (
@@ -824,6 +965,29 @@ export function PenjualanModule() {
               aria-label="Tanggal Akhir"
               className="px-2.5 py-1.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-md tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
             />
+
+            {canSwitchBranchView && (
+              <select
+                value={branchFilter}
+                onChange={(e) => {
+                  setBranchFilter(e.target.value as 'DEFAULT' | 'ALL' | CabangWilayah);
+                  setCurrentPage(1);
+                }}
+                aria-label="Filter Cabang Penjualan"
+                className="px-2.5 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+              >
+                <option value="DEFAULT">
+                  {allowedOperationalBranches.length >= 2
+                    ? 'Semua Cabang (PS + MW)'
+                    : `Default (${allowedOperationalBranches[0]})`}
+                </option>
+                {allowedOperationalBranches.length === 1 && (
+                  <option value="ALL">Semua Cabang (PS + MW)</option>
+                )}
+                <option value="PS">Poso (PS)</option>
+                <option value="MW">Morowali (MW)</option>
+              </select>
+            )}
 
             <button
               type="button"

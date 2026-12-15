@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import { PenjualanItem } from '../types/penjualan';
 import { TandaTerimaItem } from '../types/tandaTerima';
+import { resolveExactRecordCabang } from './branchAccess';
 import { exportStyledExcel } from './excelStyled';
 import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
 import { generateId } from './format';
@@ -226,10 +227,19 @@ export async function parseTandaTerimaFile(file: File): Promise<TandaTerimaParse
       ? penjualanByFaktur.get(noFaktur.toLowerCase())
       : undefined;
 
+    const posoMwRaw = String(getVal('posomw', 'wilayah', 'cabang', 'poso', 'mw') ?? '').trim();
+    const resolvedDivisi = divisi || matchedPenjualan?.divisi || '-';
+    const resolvedCabang = resolveExactRecordCabang({
+      posoMw: posoMwRaw || undefined,
+      linkedPosoMw: matchedPenjualan?.posoMw,
+      divisi: resolvedDivisi,
+    });
+
     items.push({
       id: generateId('ttimp'),
       tglTandaTerima,
-      divisi: divisi || matchedPenjualan?.divisi || '-',
+      divisi: resolvedDivisi,
+      ...(resolvedCabang ? { cabang: resolvedCabang } : {}),
       noTandaTerima,
       noRekap: noRekap || matchedPenjualan?.noRekap || '-',
       noFaktur: noFaktur || '-',

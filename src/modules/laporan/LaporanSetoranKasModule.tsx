@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Calendar, Download, Printer, RefreshCw } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import {
   loadPenerimaanLainnyaFromStorage,
   loadPengeluaranFromStorage,
@@ -7,10 +8,12 @@ import {
 import { loadMasterKas } from '../../data/masterDataStorage';
 import { loadSetoranPenagihanFromStorage } from '../../data/setoranPenagihanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { PenerimaanLainnyaItem, PengeluaranItem } from '../../types/kasTransaksi';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { SetoranPenagihanItem } from '../../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { filterAllowedKasOptions } from '../../utils/branchAccess';
 import { exportLaporanSetoranKasToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import {
@@ -21,6 +24,7 @@ import {
 type DetailTabKey = 'pengantaran' | 'penagihan' | 'penerimaan-lainnya' | 'pengeluaran';
 
 export function LaporanSetoranKasModule() {
+  const { allowedKasList, allowedOperationalBranches } = useAuth();
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
   const [setoranPengantaran, setSetoranPengantaran] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
@@ -49,6 +53,38 @@ export function LaporanSetoranKasModule() {
     }
   }, []);
 
+  const isKasRestricted = useMemo(
+    () =>
+      allowedOperationalBranches.length < 2 ||
+      (allowedKasList.length > 0 && allowedKasList.length < masterKas.length),
+    [allowedOperationalBranches, allowedKasList, masterKas]
+  );
+
+  const allowedKasSet = useMemo(
+    () => new Set(allowedKasList.map((k) => k.trim().toLowerCase()).filter(Boolean)),
+    [allowedKasList]
+  );
+
+  const scopedSetoranPengantaran = useMemo(() => {
+    if (!isKasRestricted || allowedKasSet.size === 0) return setoranPengantaran;
+    return setoranPengantaran.filter((r) => allowedKasSet.has((r.kas || '').trim().toLowerCase()));
+  }, [setoranPengantaran, isKasRestricted, allowedKasSet]);
+
+  const scopedSetoranPenagihan = useMemo(() => {
+    if (!isKasRestricted || allowedKasSet.size === 0) return setoranPenagihan;
+    return setoranPenagihan.filter((r) => allowedKasSet.has((r.kas || '').trim().toLowerCase()));
+  }, [setoranPenagihan, isKasRestricted, allowedKasSet]);
+
+  const scopedPenerimaanLainnya = useMemo(() => {
+    if (!isKasRestricted || allowedKasSet.size === 0) return penerimaanLainnya;
+    return penerimaanLainnya.filter((r) => allowedKasSet.has((r.kas || '').trim().toLowerCase()));
+  }, [penerimaanLainnya, isKasRestricted, allowedKasSet]);
+
+  const scopedPengeluaranList = useMemo(() => {
+    if (!isKasRestricted || allowedKasSet.size === 0) return pengeluaranList;
+    return pengeluaranList.filter((r) => allowedKasSet.has((r.kas || '').trim().toLowerCase()));
+  }, [pengeluaranList, isKasRestricted, allowedKasSet]);
+
   // Merge master Kas from Setup with any Kas strings present in saved transactions
   const kasOptions = useMemo(() => {
     const seenLower = new Set<string>();
@@ -56,7 +92,7 @@ export function LaporanSetoranKasModule() {
 
     const addOption = (val: string) => {
       const trimmed = val.trim();
-      if (!trimmed) return;
+      if (!trimmed || trimmed === '-') return;
       const lower = trimmed.toLowerCase();
       if (!seenLower.has(lower)) {
         seenLower.add(lower);
@@ -65,13 +101,21 @@ export function LaporanSetoranKasModule() {
     };
 
     masterKas.forEach(addOption);
-    setoranPengantaran.forEach((r) => addOption(r.kas || ''));
-    setoranPenagihan.forEach((r) => addOption(r.kas || ''));
-    penerimaanLainnya.forEach((r) => addOption(r.kas || ''));
-    pengeluaranList.forEach((r) => addOption(r.kas || ''));
+    scopedSetoranPengantaran.forEach((r) => addOption(r.kas || ''));
+    scopedSetoranPenagihan.forEach((r) => addOption(r.kas || ''));
+    scopedPenerimaanLainnya.forEach((r) => addOption(r.kas || ''));
+    scopedPengeluaranList.forEach((r) => addOption(r.kas || ''));
 
-    return merged;
-  }, [masterKas, setoranPengantaran, setoranPenagihan, penerimaanLainnya, pengeluaranList]);
+    return isKasRestricted ? filterAllowedKasOptions(merged, allowedKasList) : merged;
+  }, [
+    masterKas,
+    scopedSetoranPengantaran,
+    scopedSetoranPenagihan,
+    scopedPenerimaanLainnya,
+    scopedPengeluaranList,
+    isKasRestricted,
+    allowedKasList,
+  ]);
 
   // Real-time automatic recalculation whenever filters or storage data change
   const summary = useMemo(
@@ -79,18 +123,18 @@ export function LaporanSetoranKasModule() {
       computeLaporanSetoranKas({
         kas: selectedKas,
         tglSetor,
-        setoranPengantaran,
-        setoranPenagihan,
-        penerimaanLainnya,
-        pengeluaranList,
+        setoranPengantaran: scopedSetoranPengantaran,
+        setoranPenagihan: scopedSetoranPenagihan,
+        penerimaanLainnya: scopedPenerimaanLainnya,
+        pengeluaranList: scopedPengeluaranList,
       }),
     [
       selectedKas,
       tglSetor,
-      setoranPengantaran,
-      setoranPenagihan,
-      penerimaanLainnya,
-      pengeluaranList,
+      scopedSetoranPengantaran,
+      scopedSetoranPenagihan,
+      scopedPenerimaanLainnya,
+      scopedPengeluaranList,
     ]
   );
 
@@ -104,21 +148,32 @@ export function LaporanSetoranKasModule() {
     () =>
       findLatestTransactionDate({
         kas: selectedKas,
-        setoranPengantaran,
-        setoranPenagihan,
-        penerimaanLainnya,
-        pengeluaranList,
+        setoranPengantaran: scopedSetoranPengantaran,
+        setoranPenagihan: scopedSetoranPenagihan,
+        penerimaanLainnya: scopedPenerimaanLainnya,
+        pengeluaranList: scopedPengeluaranList,
       }),
-    [selectedKas, setoranPengantaran, setoranPenagihan, penerimaanLainnya, pengeluaranList]
+    [
+      selectedKas,
+      scopedSetoranPengantaran,
+      scopedSetoranPenagihan,
+      scopedPenerimaanLainnya,
+      scopedPengeluaranList,
+    ]
   );
 
-  const handleRefreshData = () => {
+  const handleRefreshData = useCallback(() => {
     setMasterKas(loadMasterKas());
     setSetoranPengantaran(loadSetoranPengantaranFromStorage());
     setSetoranPenagihan(loadSetoranPenagihanFromStorage());
     setPenerimaanLainnya(loadPenerimaanLainnyaFromStorage());
     setPengeluaranList(loadPengeluaranFromStorage());
-  };
+  }, []);
+
+  useBackgroundSync({
+    isLocked: false,
+    onSilentRefresh: handleRefreshData,
+  });
 
   const handleExportExcel = () => {
     exportLaporanSetoranKasToExcel(summary, {
@@ -178,7 +233,9 @@ export function LaporanSetoranKasModule() {
           ? ('pengantaran' as DetailTabKey)
           : summary.penagihanCek > 0
             ? ('penagihan' as DetailTabKey)
-            : ('pengantaran' as DetailTabKey),
+            : summary.penerimaanLainnyaCek > 0
+              ? ('penerimaan-lainnya' as DetailTabKey)
+              : ('pengantaran' as DetailTabKey),
     },
   ];
 
@@ -331,50 +388,170 @@ export function LaporanSetoranKasModule() {
           </div>
         </section>
 
-        {/* 3. Ringkasan Rekapitulasi Setoran Kas (5 Baris Komponen + Baris Total Netto) */}
-        <section className="max-w-xl print:max-w-none border border-slate-300 rounded-md bg-white overflow-hidden print:border-slate-400">
-          <div className="px-4 sm:px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 print:bg-slate-100">
-            <h3 className="text-sm font-bold text-slate-900">
-              Rekapitulasi Setoran Kas — {kasDisplayLabel}
-            </h3>
-            <span className="text-xs text-slate-600 font-mono tabular-nums">
-              {tglDisplayLabel}
-            </span>
-          </div>
+        {/* 3. Ringkasan Rekapitulasi Setoran Kas + Ringkasan Mutasi Masuk per Buku Kas */}
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <section className="xl:col-span-5 print:max-w-none border border-slate-300 rounded-md bg-white overflow-hidden print:border-slate-400">
+            <div className="px-4 sm:px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 print:bg-slate-100">
+              <h3 className="text-sm font-bold text-slate-900">
+                Rekapitulasi Setoran Kas — {kasDisplayLabel}
+              </h3>
+              <span className="text-xs text-slate-600 font-mono tabular-nums">
+                {tglDisplayLabel}
+              </span>
+            </div>
 
-          <div className="divide-y divide-slate-200">
-            {summaryComponents.map((row) => (
-              <div
-                key={row.key}
-                onClick={() => setActiveTab(row.targetTab)}
-                className="px-4 sm:px-5 py-3 flex items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors cursor-pointer print:cursor-default print:py-2.5"
-              >
-                <span className="text-sm font-bold text-slate-900 tracking-tight">
-                  {row.label}
+            <div className="divide-y divide-slate-200">
+              {summaryComponents.map((row) => (
+                <div
+                  key={row.key}
+                  onClick={() => setActiveTab(row.targetTab)}
+                  className="px-4 sm:px-5 py-3 flex items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors cursor-pointer print:cursor-default print:py-2.5"
+                >
+                  <span className="text-sm font-bold text-slate-900 tracking-tight">
+                    {row.label}
+                  </span>
+
+                  <div className="text-right font-mono tabular-nums text-sm sm:text-base font-semibold text-slate-900 whitespace-nowrap shrink-0">
+                    {formatNominal(row.amount)}
+                  </div>
+                </div>
+              ))}
+
+              {/* Baris Akhir: Total (Netto Setoran Kas) */}
+              <div className="px-4 sm:px-5 py-4 bg-slate-100/90 border-t-2 border-slate-300 flex items-center justify-between gap-4 print:bg-slate-100">
+                <span className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
+                  Total
                 </span>
 
-                <div className="text-right font-mono tabular-nums text-sm sm:text-base font-semibold text-slate-900 whitespace-nowrap shrink-0">
-                  {formatNominal(row.amount)}
+                <div
+                  className={`text-right font-mono tabular-nums text-xl sm:text-2xl font-bold whitespace-nowrap shrink-0 ${
+                    summary.totalNetto < 0 ? 'text-red-700' : 'text-slate-950'
+                  }`}
+                >
+                  {formatNominal(summary.totalNetto)}
                 </div>
               </div>
-            ))}
-
-            {/* Baris Akhir: Total (Netto Setoran Kas) */}
-            <div className="px-4 sm:px-5 py-4 bg-slate-100/90 border-t-2 border-slate-300 flex items-center justify-between gap-4 print:bg-slate-100">
-              <span className="text-base sm:text-lg font-bold text-slate-900 tracking-tight">
-                Total
-              </span>
-
-              <div
-                className={`text-right font-mono tabular-nums text-xl sm:text-2xl font-bold whitespace-nowrap shrink-0 ${
-                  summary.totalNetto < 0 ? 'text-red-700' : 'text-slate-950'
-                }`}
-              >
-                {formatNominal(summary.totalNetto)}
-              </div>
             </div>
-          </div>
-        </section>
+          </section>
+
+          {/* Ringkasan Mutasi Masuk per Buku Kas (hanya menghitung Tunai + Transfer + Cek pada baris yang kolom Kas terisi) */}
+          <section className="xl:col-span-7 border border-slate-300 rounded-md bg-white overflow-hidden print:border-slate-400">
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 print:bg-slate-100">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Rekap Mutasi Masuk per Buku Kas
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Hanya menjumlahkan Tunai + Transfer + Cek dari transaksi yang kolom Kas-nya terisi
+                </p>
+              </div>
+              {selectedKas && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedKas('')}
+                  className="text-xs font-semibold text-blue-700 hover:text-blue-900 underline underline-offset-2 cursor-pointer no-print"
+                >
+                  Lihat Semua Kas
+                </button>
+              )}
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs border-collapse">
+                <thead className="bg-slate-100 text-slate-700 border-b border-slate-300">
+                  <tr className="font-semibold">
+                    <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
+                      Buku Kas
+                    </th>
+                    <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap">
+                      Tunai
+                    </th>
+                    <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap">
+                      Transfer
+                    </th>
+                    <th className="px-3 py-2.5 text-right border-r border-slate-200 whitespace-nowrap">
+                      Cek
+                    </th>
+                    <th className="px-3 py-2.5 text-right whitespace-nowrap">
+                      Total Masuk
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {summary.kasBookBreakdowns.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                        Belum ada mutasi kas masuk pada {tglDisplayLabel}.
+                      </td>
+                    </tr>
+                  ) : (
+                    summary.kasBookBreakdowns.map((book) => {
+                      const isSelectedBook =
+                        selectedKas.trim().toLowerCase() === book.kas.trim().toLowerCase();
+                      return (
+                        <tr
+                          key={book.kas}
+                          onClick={() => setSelectedKas(isSelectedBook ? '' : book.kas)}
+                          title="Klik untuk memfilter laporan ke Buku Kas ini"
+                          className={`transition-colors cursor-pointer print:cursor-default ${
+                            isSelectedBook
+                              ? 'bg-blue-50/80 font-semibold'
+                              : 'bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-semibold text-slate-900">
+                            {book.kas}
+                          </td>
+                          <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                            {formatNominal(book.tunai)}
+                          </td>
+                          <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                            {formatNominal(book.transfer)}
+                          </td>
+                          <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                            {formatNominal(book.cek)}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono tabular-nums font-bold text-slate-950 whitespace-nowrap">
+                            {formatNominal(book.totalMasuk)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+                {summary.kasBookBreakdowns.length > 0 && (
+                  <tfoot className="bg-slate-100 border-t-2 border-slate-300 font-bold text-slate-900">
+                    <tr>
+                      <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
+                        Total ({summary.kasBookBreakdowns.length} Kas)
+                      </td>
+                      <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                        {formatNominal(
+                          summary.kasBookBreakdowns.reduce((s, b) => s + b.tunai, 0)
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                        {formatNominal(
+                          summary.kasBookBreakdowns.reduce((s, b) => s + b.transfer, 0)
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">
+                        {formatNominal(
+                          summary.kasBookBreakdowns.reduce((s, b) => s + b.cek, 0)
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
+                        {formatNominal(
+                          summary.kasBookBreakdowns.reduce((s, b) => s + b.totalMasuk, 0)
+                        )}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+          </section>
+        </div>
 
         {/* Print-only Signature Block for Bukti Setoran Kas Harian */}
         <section className="hidden print:grid grid-cols-3 gap-8 pt-6 text-center text-xs text-slate-800">
@@ -516,7 +693,15 @@ export function LaporanSetoranKasModule() {
                             {row.noRekap}
                           </td>
                           <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono font-medium text-slate-900">
-                            {row.noFaktur}
+                            <div>{row.noFaktur}</div>
+                            {row.isLintasCabang && (
+                              <span className="mt-0.5 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                                Setoran Lintas Cabang
+                                {row.cabangAsal && row.cabangPenyetor
+                                  ? ` (${row.cabangAsal}→${row.cabangPenyetor})`
+                                  : ''}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2 border-r border-slate-200 font-medium text-slate-900">
                             {row.namaToko}
@@ -645,7 +830,15 @@ export function LaporanSetoranKasModule() {
                             {row.pic}
                           </td>
                           <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap font-mono font-medium text-slate-900">
-                            {row.noFaktur}
+                            <div>{row.noFaktur}</div>
+                            {row.isLintasCabang && (
+                              <span className="mt-0.5 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-100 text-amber-900 border border-amber-300">
+                                Setoran Lintas Cabang
+                                {row.cabangAsal && row.cabangPenyetor
+                                  ? ` (${row.cabangAsal}→${row.cabangPenyetor})`
+                                  : ''}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2 border-r border-slate-200 font-medium text-slate-900">
                             {row.namaToko}

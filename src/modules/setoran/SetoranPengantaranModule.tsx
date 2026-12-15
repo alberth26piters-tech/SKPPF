@@ -1,5 +1,6 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeftRight,
   Check,
   ChevronDown,
   ChevronUp,
@@ -17,16 +18,19 @@ import {
   TablePagination,
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
-import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
-import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import { DELIVERY_STORAGE_KEY, loadDeliveryFromStorage } from '../../data/deliveryStorage';
+import { loadPenjualanFromStorage, PENJUALAN_STORAGE_KEY } from '../../data/penjualanStorage';
 import {
   deleteSetoranPengantaranByMuatanGroup,
   loadSetoranPengantaranFromStorage,
+  SETORAN_PENGANTARAN_STORAGE_KEY,
 } from '../../data/setoranPengantaranStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { recordAuditLog } from '../../services/auditLogService';
 import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { formatCabangShortLabel } from '../../utils/branchAccess';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { exportSetoranMuatanPreviewToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
@@ -65,7 +69,16 @@ interface SetoranPengantaranModuleProps {
 export function SetoranPengantaranModule({
   initialSelectedGroupKey,
 }: SetoranPengantaranModuleProps = {}) {
-  const { canDeleteData } = useAuth();
+  const {
+    canDeleteData,
+    homebaseCabang,
+    allowedOperationalBranches,
+    allowedKasList,
+    canCrossBranchSetoran,
+  } = useAuth();
+  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(false);
+  const canToggleCrossBranch =
+    canCrossBranchSetoran && allowedOperationalBranches.length === 1;
   // Live Delivery, Penjualan (for dynamic Kanvas linking) & saved Setoran data
   const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>(() =>
     loadDeliveryFromStorage()
@@ -118,15 +131,60 @@ export function SetoranPengantaranModule({
     }, 3500);
   };
 
+  const refreshBackgroundData = useCallback(() => {
+    setDeliveryList(loadDeliveryFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
+    const freshMap = new Map<string, SetoranPengantaranItem>();
+    loadSetoranPengantaranFromStorage().forEach((item) => {
+      freshMap.set(item.deliveryId, item);
+    });
+    setSavedSetoranMap(freshMap);
+  }, []);
+
+  // Silent background refresh agar update dari PC/cabang lain tidak pernah mereset panel atau form aktif
+  useBackgroundSync({
+    isLocked: false,
+    watchKeys: [
+      DELIVERY_STORAGE_KEY,
+      PENJUALAN_STORAGE_KEY,
+      SETORAN_PENGANTARAN_STORAGE_KEY,
+    ],
+    onSilentRefresh: refreshBackgroundData,
+  });
+
   // All grouped muatan summaries — recalculated in real time whenever savedSetoranMap or penjualanList changes
   const allMuatanSummaries = useMemo(
     () => buildSetoranMuatanSummaries(deliveryList, savedSetoranMap, divisiLookup, penjualanList),
     [deliveryList, savedSetoranMap, divisiLookup, penjualanList]
   );
 
+  // Isolasi cabang (Poso PS vs Morowali MW) + Jembatan Lintas Cabang opsional
+  const scopedMuatanSummaries = useMemo(() => {
+    if (allowCrossBranch || allowedOperationalBranches.length >= 2) {
+      return allMuatanSummaries;
+    }
+    return allMuatanSummaries.filter((row) => {
+      if (allowedOperationalBranches.includes(row.cabang)) return true;
+      return row.deliveryIds.some((id) => {
+        const sp = savedSetoranMap.get(id);
+        if (!sp) return false;
+        if (sp.cabangPenyetor && allowedOperationalBranches.includes(sp.cabangPenyetor)) {
+          return true;
+        }
+        return Boolean(sp.kas && allowedKasList.includes(sp.kas));
+      });
+    });
+  }, [
+    allMuatanSummaries,
+    allowCrossBranch,
+    allowedOperationalBranches,
+    savedSetoranMap,
+    allowedKasList,
+  ]);
+
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Muat & pilihan induk (PIC -> D Team -> Rit -> Divisi)
   const filterOptions = useMemo(() => {
-    const dateMatched = allMuatanSummaries.filter((row) => {
+    const dateMatched = scopedMuatanSummaries.filter((row) => {
       if (draftFilters.startDate && row.tglMuat < draftFilters.startDate) return false;
       if (draftFilters.endDate && row.tglMuat > draftFilters.endDate) return false;
       return true;
@@ -188,7 +246,7 @@ export function SetoranPengantaranModule({
 
     return { pics, dTeams, rits, divisis };
   }, [
-    allMuatanSummaries,
+    scopedMuatanSummaries,
     draftFilters.startDate,
     draftFilters.endDate,
     draftFilters.pic,
@@ -237,7 +295,7 @@ export function SetoranPengantaranModule({
 
   // Filtered muatan list based on appliedFilters
   const filteredMuatan = useMemo(() => {
-    return allMuatanSummaries.filter((row) => {
+    return scopedMuatanSummaries.filter((row) => {
       if (appliedFilters.startDate && row.tglMuat < appliedFilters.startDate) {
         return false;
       }
@@ -273,7 +331,7 @@ export function SetoranPengantaranModule({
       }
       return true;
     });
-  }, [allMuatanSummaries, appliedFilters]);
+  }, [scopedMuatanSummaries, appliedFilters]);
 
   const paginatedMuatan = useMemo(
     () => paginateItems(filteredMuatan, currentPage, pageSize),
@@ -509,16 +567,32 @@ export function SetoranPengantaranModule({
           <div className="flex-1 flex flex-col min-h-0 p-3.5 sm:p-4 space-y-2.5 overflow-y-auto">
             {/* Form Filter (Ringkas — Grid 2/3 Kolom agar tabel di bawah tetap lega) */}
             <div className="relative z-20 border border-slate-200 rounded-md bg-slate-50/60 shrink-0">
-              <div className="px-3 py-1.5 border-b border-slate-200 bg-slate-100/70 rounded-t-md flex items-center justify-between gap-2">
+              <div className="px-3 py-1.5 border-b border-slate-200 bg-slate-100/70 rounded-t-md flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
                   <Filter className="w-3.5 h-3.5 text-slate-600" />
                   Filter Muatan Delivery
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setShowFilters((prev) => !prev)}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
-                >
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {canToggleCrossBranch && (
+                    <label className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-indigo-200 bg-indigo-50/80 text-[11px] font-semibold text-indigo-900 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={allowCrossBranch}
+                        onChange={(e) => {
+                          setAllowCrossBranch(e.target.checked);
+                          setCurrentPage(1);
+                        }}
+                        className="w-3.5 h-3.5 rounded border-indigo-300 text-indigo-700 focus:ring-indigo-600 cursor-pointer"
+                      />
+                      <ArrowLeftRight className="w-3 h-3 text-indigo-700" />
+                      <span>Tarik Faktur Lintas Cabang (PS / MW)</span>
+                    </label>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowFilters((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
                   {showFilters ? (
                     <>
                       Sembunyikan
@@ -530,7 +604,8 @@ export function SetoranPengantaranModule({
                       <ChevronDown className="w-3.5 h-3.5" />
                     </>
                   )}
-                </button>
+                  </button>
+                </div>
               </div>
 
               {showFilters && (
@@ -865,7 +940,28 @@ export function SetoranPengantaranModule({
                               <span className="text-[11px] text-slate-400 font-mono tabular-nums">
                                 ({row.invoiceCount})
                               </span>
+                              <span
+                                className={`inline-block px-1 py-0.2 text-[9px] font-bold uppercase tracking-wide rounded border ${
+                                  row.cabang === 'MW'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-sky-50 text-sky-800 border-sky-200'
+                                }`}
+                                title={`Cabang asal muatan: ${formatCabangShortLabel(row.cabang)}`}
+                              >
+                                {row.cabang}
+                              </span>
                             </div>
+                            {(row.hasLintasCabang ||
+                              (homebaseCabang !== 'ALL' && row.cabang !== homebaseCabang)) && (
+                              <div className="mt-0.5 flex items-center gap-1">
+                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 text-[9px] font-bold uppercase tracking-wide rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                  <ArrowLeftRight className="w-2.5 h-2.5" />
+                                  {row.hasLintasCabang
+                                    ? 'Setoran Lintas Cabang'
+                                    : `Lintas Cabang (Asal ${row.cabang})`}
+                                </span>
+                              </div>
+                            )}
                             {row.isKanvas && row.kanvasCode && (
                               <div className="mt-0.5 flex items-center gap-1">
                                 <span className="inline-block px-1 py-0.2 text-[9px] font-bold uppercase tracking-wide rounded bg-indigo-50 text-indigo-800 border border-indigo-200">

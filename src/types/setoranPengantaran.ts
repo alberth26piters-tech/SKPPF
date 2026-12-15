@@ -1,3 +1,5 @@
+import { CabangWilayah } from '../data/masterDataStorage';
+
 export interface SetoranPengantaranItem {
   id: string;
   deliveryId: string;
@@ -24,6 +26,14 @@ export interface SetoranPengantaranItem {
   isTTRekapGrouped?: boolean;
   /** Nomor Tanda Terima induk apabila baris ini berasal dari Tanda Terima */
   noTandaTerima?: string;
+  /** Cabang asal transaksi ('PS' = Poso, 'MW' = Morowali) */
+  cabang?: CabangWilayah;
+  /** Penanda apabila setoran dilakukan lintas cabang melalui Jembatan Setoran (PS <-> MW) */
+  isLintasCabang?: boolean;
+  /** Cabang asal muatan / faktur (misal 'MW') */
+  cabangAsal?: CabangWilayah;
+  /** Cabang kasir / penerima setoran (misal 'PS') */
+  cabangPenyetor?: CabangWilayah;
   /** ID batch sesi import (khususnya Kanvas / cascade Delivery) untuk pelacakan & rollback */
   import_batch_id?: string;
   /** Penanda otomatis apabila riwayat setoran dibawa sebagai Saldo Awal setelah Tutup Buku */

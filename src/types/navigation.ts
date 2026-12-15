@@ -1,4 +1,11 @@
-import { canRoleEditOperational, canRoleManageUsers, UserRole } from './auth';
+import {
+  canRoleEditOperational,
+  canRoleManageUsers,
+  PermissionMenuGroup,
+  resolveUserAccessConfig,
+  UserAccessConfig,
+  UserRole,
+} from './auth';
 
 export type MenuKey =
   | 'beranda'
@@ -53,14 +60,57 @@ export const ADMINISTRATOR_ONLY_MENUS: ReadonlySet<MenuKey> = new Set<MenuKey>([
   'tutup-buku',
 ]);
 
-export function canAccessMenu(menu: MenuKey, role: UserRole | null | undefined): boolean {
+export const MENU_TO_PERMISSION_GROUP: Record<MenuKey, PermissionMenuGroup> = {
+  beranda: 'beranda',
+  penjualan: 'penjualan',
+  'retur-full': 'retur-full',
+  'tanda-terima': 'tanda-terima',
+  delivery: 'delivery',
+  'setoran-pengantaran': 'setoran-pengantaran',
+  'setoran-penagihan': 'setoran-penagihan',
+  'faktur-pending': 'faktur-pending',
+  'list-kredit': 'list-kredit',
+  'penerimaan-lainnya': 'kas-transaksi',
+  pengeluaran: 'kas-transaksi',
+  'laporan-pemuatan': 'laporan',
+  'laporan-setoran-pengantaran': 'laporan',
+  'laporan-setoran-penagihan': 'laporan',
+  'laporan-lk': 'laporan',
+  'laporan-setoran-kas': 'laporan',
+  import: 'penjualan',
+  setup: 'setup-tutup-buku',
+  'manajemen-user': 'setup-tutup-buku',
+  'history-edit': 'setup-tutup-buku',
+  'tutup-buku': 'setup-tutup-buku',
+};
+
+export function canAccessMenu(
+  menu: MenuKey,
+  role: UserRole | null | undefined,
+  accessConfig?: UserAccessConfig
+): boolean {
+  if (!role) return false;
+  if (role === 'Administrator') return true;
   if (ADMINISTRATOR_ONLY_MENUS.has(menu)) {
     return canRoleManageUsers(role);
   }
+
+  if (accessConfig) {
+    const resolved = resolveUserAccessConfig({ role, accessConfig });
+    if (menu === 'import') {
+      return (
+        resolved.menuPermissions.penjualan.importExport ||
+        resolved.menuPermissions['setup-tutup-buku'].importExport
+      );
+    }
+    const group = MENU_TO_PERMISSION_GROUP[menu];
+    return Boolean(resolved.menuPermissions[group]?.lihat);
+  }
+
   if (OPERATIONAL_ONLY_MENUS.has(menu)) {
     return canRoleEditOperational(role);
   }
-  return Boolean(role);
+  return true;
 }
 
 export const NAVIGATION_ITEMS: NavItem[] = [

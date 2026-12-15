@@ -5,6 +5,8 @@ import {
 } from '../types/setoranPengantaran';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
+export { SETORAN_PENGANTARAN_STORAGE_KEY };
+
 export function loadSetoranPengantaranFromStorage(): SetoranPengantaranItem[] {
   try {
     const raw = localStorage.getItem(SETORAN_PENGANTARAN_STORAGE_KEY);

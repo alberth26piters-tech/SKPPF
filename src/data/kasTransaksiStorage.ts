@@ -11,6 +11,7 @@ function normalizePenerimaanRecord(raw: unknown, index: number): PenerimaanLainn
   const obj = raw as Record<string, unknown>;
 
   const tglRaw = obj.tglSetor ?? obj.tanggal ?? obj.tglTransaksi ?? obj.tgl ?? '';
+  const divisiRaw = obj.divisi ?? '';
   const ketRaw = obj.keterangan ?? obj.deskripsi ?? obj.uraian ?? obj.kategori ?? '';
   const kasRaw = obj.kas ?? obj.posKas ?? '';
 
@@ -26,9 +27,12 @@ function normalizePenerimaanRecord(raw: unknown, index: number): PenerimaanLainn
     }
   }
 
+  const divisi = typeof divisiRaw === 'string' ? divisiRaw.trim() : '';
+
   return {
     id: typeof obj.id === 'string' && obj.id.trim() ? obj.id : `pl-${index}`,
     tglSetor: typeof tglRaw === 'string' ? tglRaw.trim() : '',
+    ...(divisi ? { divisi } : {}),
     keterangan: typeof ketRaw === 'string' ? ketRaw.trim() : '',
     tunai,
     transfer,

@@ -1238,9 +1238,10 @@ export function exportPenerimaanLainnyaToExcel(
     ['DATA PENERIMAAN LAINNYA (SKPPF)'],
     [filterInfo],
     [],
-    ['Tgl Setor', 'Keterangan', 'Tunai', 'Transfer', 'Cek', 'Kas'],
+    ['Tgl Setor', 'Divisi', 'Keterangan', 'Tunai', 'Transfer', 'Cek', 'Kas'],
     ...rows.map((r) => [
       formatDateDDMMYYYY(r.tglSetor),
+      r.divisi || '',
       r.keterangan,
       toCleanNumber(r.tunai),
       toCleanNumber(r.transfer),
@@ -1248,6 +1249,7 @@ export function exportPenerimaanLainnyaToExcel(
       r.kas || '',
     ]),
     [
+      '',
       '',
       `Total (${rows.length} Transaksi)`,
       toCleanNumber(totals.tunai),
@@ -1265,6 +1267,7 @@ export function exportPenerimaanLainnyaToExcel(
         data: sheetData,
         baseCols: [
           { wch: 14 },
+          { wch: 16 },
           { wch: 38 },
           { wch: 16 },
           { wch: 16 },

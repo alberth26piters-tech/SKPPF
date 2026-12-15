@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowLeftRight,
   Check,
   FileSpreadsheet,
   Link2,
@@ -15,6 +17,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   BulkSetTargetDropdown,
   BulkSettlementTarget,
@@ -26,15 +29,25 @@ import {
 } from '../../components/SelectedRowsBulkBar';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import { useAuth } from '../../context/AuthContext';
-import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
-import { loadMasterKas } from '../../data/masterDataStorage';
-import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import { DELIVERY_STORAGE_KEY, loadDeliveryFromStorage } from '../../data/deliveryStorage';
+import {
+  DIVISI_DEFAULT_KAS_STORAGE_KEY,
+  DivisiDefaultKasMap,
+  getDefaultKasForDivisi,
+  loadDivisiDefaultKasMap,
+  loadMasterKas,
+  MASTER_KAS_STORAGE_KEY,
+  resolveAutoKasValue,
+} from '../../data/masterDataStorage';
+import { loadPenjualanFromStorage, PENJUALAN_STORAGE_KEY } from '../../data/penjualanStorage';
 import {
   deleteSetoranPengantaranByDeliveryIds,
   loadSetoranPengantaranFromStorage,
+  SETORAN_PENGANTARAN_STORAGE_KEY,
   upsertSetoranPengantaranRows,
 } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import {
@@ -49,6 +62,11 @@ import {
   SetoranNumericField,
   SetoranPengantaranItem,
 } from '../../types/setoranPengantaran';
+import {
+  filterAllowedKasOptions,
+  formatCabangShortLabel,
+  resolveActiveSettlementWilayah,
+} from '../../utils/branchAccess';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { exportSetoranPengantaranToExcel } from '../../utils/excelExports';
 import {
@@ -132,8 +150,22 @@ export function SetoranDetailPanel({
   onPenjualanUpdated,
   onDeliveryLinked,
 }: SetoranDetailPanelProps) {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData, homebaseCabang, allowedKasList } = useAuth();
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
+  const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
+    loadDivisiDefaultKasMap()
+  );
+  const availableKasOptions = useMemo(
+    () => filterAllowedKasOptions(masterKas, allowedKasList),
+    [masterKas, allowedKasList]
+  );
+  const activeWilayah = useMemo(
+    () => resolveActiveSettlementWilayah(homebaseCabang, selectedMuatan.cabang),
+    [homebaseCabang, selectedMuatan.cabang]
+  );
+  const isCrossBranchMuatan =
+    homebaseCabang !== 'ALL' && selectedMuatan.cabang !== homebaseCabang;
+
   const [tglSetor, setTglSetor] = useState<string>(() =>
     selectedMuatan.isKanvas ? getTodayISO() : selectedMuatan.latestTglSetor || getTodayISO()
   );
@@ -149,12 +181,53 @@ export function SetoranDetailPanel({
   const [draftRows, setDraftRows] = useState<DisplaySetoranPengantaranRow[]>([]);
   const [resetDeliveryIds, setResetDeliveryIds] = useState<Set<string>>(() => new Set());
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+  const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
   const [localNotice, setLocalNotice] = useState<string | null>(null);
+  const [saveConflictMsg, setSaveConflictMsg] = useState<string | null>(null);
   const [showAddKanvasModal, setShowAddKanvasModal] = useState<boolean>(false);
   const [showImportKanvasModal, setShowImportKanvasModal] = useState<boolean>(false);
   const [filterSearch, setFilterSearch] = useState<string>('');
   const [selectedDeliveryIds, setSelectedDeliveryIds] = useState<Set<string>>(() => new Set());
   const selectAllCheckboxRef = useRef<HTMLInputElement>(null);
+  const editBaselineRef = useRef<Map<string, string>>(new Map());
+
+  const fingerprintSetoranItem = (item?: SetoranPengantaranItem): string => {
+    if (!item) return 'NONE';
+    return [
+      item.tglSetor || '',
+      Number(item.pending) || 0,
+      Number(item.retur) || 0,
+      Number(item.kredit) || 0,
+      Number(item.tunai) || 0,
+      Number(item.transfer) || 0,
+      Number(item.cek) || 0,
+      Number(item.aje) || 0,
+      item.kas || '',
+      item.ketPending || '',
+    ].join('|');
+  };
+
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked:
+      isEditing ||
+      showAddKanvasModal ||
+      showImportKanvasModal ||
+      Boolean(linkTargetDelivery),
+    watchKeys: [
+      SETORAN_PENGANTARAN_STORAGE_KEY,
+      DELIVERY_STORAGE_KEY,
+      PENJUALAN_STORAGE_KEY,
+      MASTER_KAS_STORAGE_KEY,
+      DIVISI_DEFAULT_KAS_STORAGE_KEY,
+    ],
+    onSilentRefresh: () => {
+      setMasterKas(loadMasterKas());
+      setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+      if (hasSearched && !isEditing) {
+        handleSearchInvoices();
+      }
+    },
+  });
 
   // Reset right panel cleanly ONLY when a different muatan / PIC is clicked on the left
   useEffect(() => {
@@ -171,12 +244,16 @@ export function SetoranDetailPanel({
     setDraftRows([]);
     setResetDeliveryIds(new Set());
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
     setLocalNotice(null);
+    setSaveConflictMsg(null);
     setShowAddKanvasModal(false);
     setShowImportKanvasModal(false);
     setFilterSearch('');
     setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    markSynced();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedMuatan.groupKey]);
 
@@ -351,8 +428,12 @@ export function SetoranDetailPanel({
     setDraftRows([]);
     setResetDeliveryIds(new Set());
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
+    setSaveConflictMsg(null);
     setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    markSynced();
 
     const savedList = loadSetoranPengantaranFromStorage();
     const latestSaved = new Map<string, SetoranPengantaranItem>();
@@ -602,9 +683,18 @@ export function SetoranDetailPanel({
   const handleStartEdit = () => {
     if (!hasSearched || rows.length === 0) return;
     setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    const latestMap = new Map<string, string>();
+    loadSetoranPengantaranFromStorage().forEach((item) => {
+      latestMap.set(item.deliveryId, fingerprintSetoranItem(item));
+    });
+    editBaselineRef.current = latestMap;
+    setSaveConflictMsg(null);
+    markSynced();
     setDraftRows(sortByNoRekapAndNoFaktur(rows.map((r) => ({ ...r }))));
     setResetDeliveryIds(new Set());
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
     setIsEditing(true);
   };
@@ -613,7 +703,10 @@ export function SetoranDetailPanel({
     setDraftRows([]);
     setResetDeliveryIds(new Set());
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
+    setSaveConflictMsg(null);
+    markSynced();
     setIsEditing(false);
   };
 
@@ -631,14 +724,30 @@ export function SetoranDetailPanel({
       const transfer = Math.max(0, Math.round(Number(row.transfer) || 0));
       const cek = Math.max(0, Math.round(Number(row.cek) || 0));
       const aje = Math.round(Number(row.aje) || 0);
-      const hasCashDeposit = tunai > 0 || transfer > 0 || cek > 0;
       const cleanKas = row.kas.trim();
       const cleanKetPending = row.ketPending.trim();
 
+      const dlvMeta = deliveryMetaById[row.deliveryId];
+      const memberCrossMeta = row.memberDeliveryIds
+        ?.map((id) => deliveryMetaById[id])
+        .find((m) => m?.isLintasCabang);
+      const effectiveDlvCross = dlvMeta?.isLintasCabang ? dlvMeta : memberCrossMeta;
+      const isRowLintas = Boolean(
+        isCrossBranchMuatan || row.isLintasCabang || effectiveDlvCross?.isLintasCabang
+      );
+      const effectiveCabangAsal =
+        row.cabangAsal ||
+        effectiveDlvCross?.cabangAsal ||
+        (isCrossBranchMuatan ? selectedMuatan.cabang : undefined);
+      const effectiveCabangPenyetor =
+        homebaseCabang !== 'ALL'
+          ? homebaseCabang
+          : row.cabangPenyetor || effectiveDlvCross?.cabang || selectedMuatan.cabang;
+
       const sanitizedRow: DisplaySetoranPengantaranRow = {
         ...row,
-        // Preserve individual Tgl Setor; keep empty (-) for non-cash Kredit/Pending rows if intentionally blank
-        tglSetor: row.tglSetor?.trim() || (hasCashDeposit ? fallbackDate : ''),
+        // Preserve Tgl Setor on all persisted rows (including pure Pending/Kredit without Kas) so Laporan Setoran always pulls them
+        tglSetor: row.tglSetor?.trim() || fallbackDate,
         tglMuat: row.tglMuat || selectedMuatan.tglMuat,
         pic: row.pic || selectedMuatan.pic,
         dTeam: row.dTeam || selectedMuatan.dTeam,
@@ -652,6 +761,14 @@ export function SetoranDetailPanel({
         aje,
         kas: cleanKas,
         ketPending: cleanKetPending,
+        cabang: row.cabang || effectiveDlvCross?.cabang || selectedMuatan.cabang,
+        ...(isRowLintas
+          ? {
+              isLintasCabang: true,
+              ...(effectiveCabangAsal ? { cabangAsal: effectiveCabangAsal } : {}),
+              ...(effectiveCabangPenyetor ? { cabangPenyetor: effectiveCabangPenyetor } : {}),
+            }
+          : {}),
       };
 
       const hasAnyValue =
@@ -713,6 +830,10 @@ export function SetoranDetailPanel({
           ...(sanitizedRow.noTandaTerima ? { noTandaTerima: sanitizedRow.noTandaTerima } : {}),
           ...(sanitizedRow.isTTRekapGrouped ? { isTTRekapGrouped: true } : {}),
           ...(sanitizedRow.import_batch_id ? { import_batch_id: sanitizedRow.import_batch_id } : {}),
+          ...(sanitizedRow.cabang ? { cabang: sanitizedRow.cabang } : {}),
+          ...(sanitizedRow.isLintasCabang ? { isLintasCabang: true } : {}),
+          ...(sanitizedRow.cabangAsal ? { cabangAsal: sanitizedRow.cabangAsal } : {}),
+          ...(sanitizedRow.cabangPenyetor ? { cabangPenyetor: sanitizedRow.cabangPenyetor } : {}),
         };
         rowsToPersist.push(storageRow);
         persistedDisplayIds.add(row.deliveryId);
@@ -721,6 +842,31 @@ export function SetoranDetailPanel({
 
       return sanitizedRow;
     });
+
+    // Validasi sisa saldo / konflik terbaru sebelum menyimpan (anti double-setor antar PC/cabang)
+    if (rowsToPersist.length > 0) {
+      const latestSavedMap = new Map<string, SetoranPengantaranItem>();
+      loadSetoranPengantaranFromStorage().forEach((item) => {
+        latestSavedMap.set(item.deliveryId, item);
+      });
+      const conflictedFakturs: string[] = [];
+      for (const candidate of rowsToPersist) {
+        if (resetDeliveryIds.has(candidate.deliveryId)) continue;
+        const baselineFp = editBaselineRef.current.get(candidate.deliveryId) ?? 'NONE';
+        const latestFp = fingerprintSetoranItem(latestSavedMap.get(candidate.deliveryId));
+        if (baselineFp !== latestFp) {
+          conflictedFakturs.push(candidate.noFaktur || candidate.deliveryId);
+        }
+      }
+      if (conflictedFakturs.length > 0) {
+        const preview = conflictedFakturs.slice(0, 3).join(', ');
+        const more = conflictedFakturs.length > 3 ? ` (+${conflictedFakturs.length - 3} lainnya)` : '';
+        setSaveConflictMsg(
+          `Penyimpanan dibatalkan otomatis: ${conflictedFakturs.length} faktur (${preview}${more}) baru saja diperbarui oleh komputer/cabang lain. Klik "Muat Ulang Data Form" untuk menarik sisa saldo terbaru agar tidak terjadi pelunasan ganda.`
+        );
+        return;
+      }
+    }
 
     const allSaved =
       rowsToPersist.length > 0
@@ -733,10 +879,14 @@ export function SetoranDetailPanel({
         beforeItems: rows.filter((r) => persistedDisplayIds.has(r.deliveryId)),
         afterItems: persistedDisplayRows,
         getId: (r) => r.deliveryId,
-        getReferensi: (r) =>
-          r.isTTRekapGroup
-            ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount || r.memberFakturs?.length || 1} Faktur Rekap · ${r.namaToko})`
-            : `${r.noFaktur} (${r.namaToko})`,
+        getReferensi: (r) => {
+          const crossTag = r.isLintasCabang
+            ? ` [Setoran Lintas Cabang ${r.cabangAsal || selectedMuatan.cabang}→${r.cabangPenyetor || homebaseCabang}]`
+            : '';
+          return r.isTTRekapGroup
+            ? `${r.noTandaTerima || r.noFaktur} (${r.fakturCount || r.memberFakturs?.length || 1} Faktur Rekap · ${r.namaToko})${crossTag}`
+            : `${r.noFaktur} (${r.namaToko})${crossTag}`;
+        },
         fields: SETORAN_PENGANTARAN_AUDIT_FIELDS,
       });
     }
@@ -753,7 +903,10 @@ export function SetoranDetailPanel({
     setDraftRows([]);
     setResetDeliveryIds(new Set());
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
+    setSaveConflictMsg(null);
+    markSynced();
     setIsEditing(false);
     onSaved(allSaved, rowsToPersist.length);
     const hasGroupedPersisted = persistedDisplayRows.some((r) => r.isTTRekapGroup);
@@ -817,6 +970,12 @@ export function SetoranDetailPanel({
       return next;
     });
     setSmartTunaiIds((prev) => {
+      if (!prev.has(targetRow.deliveryId)) return prev;
+      const next = new Set(prev);
+      next.delete(targetRow.deliveryId);
+      return next;
+    });
+    setManualKasIds((prev) => {
       if (!prev.has(targetRow.deliveryId)) return prev;
       const next = new Set(prev);
       next.delete(targetRow.deliveryId);
@@ -909,6 +1068,18 @@ export function SetoranDetailPanel({
           }
         }
 
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(deliveryId),
+          defaultKasMap: divisiDefaultKasMap,
+          wilayah: activeWilayah,
+          allowedKas: allowedKasList,
+        });
+
         return nextRow;
       })
     );
@@ -930,10 +1101,22 @@ export function SetoranDetailPanel({
         if (row.deliveryId !== deliveryId) return row;
         const currentSaldo = computeSetoranSaldo(row);
         const nextVal = Math.max(0, (Number(row[targetField]) || 0) + currentSaldo);
-        return {
+        const nextRow: DisplaySetoranPengantaranRow = {
           ...row,
           [targetField]: nextVal,
         };
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(deliveryId),
+          defaultKasMap: divisiDefaultKasMap,
+          wilayah: activeWilayah,
+          allowedKas: allowedKasList,
+        });
+        return nextRow;
       })
     );
   };
@@ -941,6 +1124,7 @@ export function SetoranDetailPanel({
   const getBulkAllocationPreview = () => {
     let eligibleCount = 0;
     let totalSaldo = 0;
+    const defaultKasSet = new Set<string>();
 
     visibleRows.forEach((row) => {
       const meta = deliveryMetaById[row.deliveryId];
@@ -949,11 +1133,21 @@ export function SetoranDetailPanel({
       if (sisa > 0) {
         eligibleCount += 1;
         totalSaldo += sisa;
+        const mapped = getDefaultKasForDivisi(row.divisi, divisiDefaultKasMap, activeWilayah);
+        if (mapped && (allowedKasList.length === 0 || allowedKasList.includes(mapped))) {
+          defaultKasSet.add(mapped);
+        }
       }
     });
 
     const resolvedDate = tglSetor || getTodayISO();
-    const defaultKas = bulkKasValue || masterKas[0] || '';
+    const defaultKas =
+      bulkKasValue ||
+      (defaultKasSet.size === 1
+        ? Array.from(defaultKasSet)[0]
+        : defaultKasSet.size > 1
+          ? 'Otomatis per Divisi'
+          : '');
     return {
       eligibleCount,
       totalSaldo,
@@ -965,10 +1159,7 @@ export function SetoranDetailPanel({
   const handleBulkAllocateTarget = (target: BulkSettlementTarget) => {
     if (!isEditing || visibleRows.length === 0) return;
     const targetField = target as SetoranNumericField;
-    const isCashTarget = target === 'tunai' || target === 'transfer' || target === 'cek';
-    const isDeferredTarget = target === 'kredit' || target === 'pending';
     const fallbackDate = tglSetor || getTodayISO();
-    const defaultKas = bulkKasValue || masterKas[0] || '';
 
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
@@ -999,21 +1190,21 @@ export function SetoranDetailPanel({
       const nextRow: DisplaySetoranPengantaranRow = {
         ...row,
         [targetField]: Math.max(0, (Number(row[targetField]) || 0) + currentSaldo),
+        tglSetor: row.tglSetor?.trim() || fallbackDate,
       };
 
-      if (isCashTarget) {
-        nextRow.tglSetor = row.tglSetor?.trim() || fallbackDate;
-        nextRow.kas = row.kas?.trim() || defaultKas;
-      } else if (isDeferredTarget) {
-        const hasCashPayment =
-          (Number(row.tunai) || 0) > 0 ||
-          (Number(row.transfer) || 0) > 0 ||
-          (Number(row.cek) || 0) > 0;
-        if (!hasCashPayment) {
-          nextRow.tglSetor = '';
-          nextRow.kas = '';
-        }
-      }
+      nextRow.kas = resolveAutoKasValue({
+        divisi: nextRow.divisi,
+        tunai: Number(nextRow.tunai) || 0,
+        transfer: Number(nextRow.transfer) || 0,
+        cek: Number(nextRow.cek) || 0,
+        currentKas: nextRow.kas,
+        isManualKas: manualKasIds.has(row.deliveryId),
+        defaultKasMap: divisiDefaultKasMap,
+        fallbackKas: bulkKasValue,
+        wilayah: activeWilayah,
+        allowedKas: allowedKasList,
+      });
 
       return nextRow;
     });
@@ -1057,6 +1248,7 @@ export function SetoranDetailPanel({
               transfer: 0,
               cek: 0,
               aje: 0,
+              kas: manualKasIds.has(row.deliveryId) ? row.kas : '',
             }
           : row
       )
@@ -1073,6 +1265,14 @@ export function SetoranDetailPanel({
     value: string
   ) => {
     markRowModified(deliveryId);
+    if (field === 'kas') {
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        if (value.trim()) next.add(deliveryId);
+        else next.delete(deliveryId);
+        return next;
+      });
+    }
     setDraftRows((prev) =>
       prev.map((row) => (row.deliveryId === deliveryId ? { ...row, [field]: value } : row))
     );
@@ -1096,6 +1296,7 @@ export function SetoranDetailPanel({
 
     if (hasPreservedSavedKas) {
       let filledCount = 0;
+      const updatedManualIds: string[] = [];
       setDraftRows((prev) =>
         prev.map((row) => {
           if (!visibleDeliveryIdSet.has(row.deliveryId)) return row;
@@ -1103,9 +1304,15 @@ export function SetoranDetailPanel({
             return row;
           }
           filledCount += 1;
+          updatedManualIds.push(row.deliveryId);
           return { ...row, kas: selectedKas };
         })
       );
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        updatedManualIds.forEach((id) => next.add(id));
+        return next;
+      });
       triggerLocalNotice(
         `Kas untuk ${filledCount} faktur baru/kosong diisi "${selectedKas}" (Kas faktur tersimpan sebelumnya tetap utuh).`
       );
@@ -1115,6 +1322,11 @@ export function SetoranDetailPanel({
     setResetDeliveryIds((prev) => {
       const next = new Set(prev);
       visibleDeliveryIdSet.forEach((id) => next.delete(id));
+      return next;
+    });
+    setManualKasIds((prev) => {
+      const next = new Set(prev);
+      visibleDeliveryIdSet.forEach((id) => next.add(id));
       return next;
     });
     setDraftRows((prev) =>
@@ -1132,14 +1344,11 @@ export function SetoranDetailPanel({
     if (!isEditing || selectedDeliveryIds.size === 0) return;
 
     const fallbackDate = tglSetor || getTodayISO();
-    const defaultKas = bulkKasValue || masterKas[0] || '';
-    const isCashOrAje =
-      target === 'tunai' || target === 'transfer' || target === 'cek' || target === 'aje';
-    const isDeferred = target === 'kredit' || target === 'pending';
 
     let affectedCount = 0;
     const modifiedIds = new Set<string>();
     const nextSmart = new Set(smartTunaiIds);
+    const nextManual = new Set(manualKasIds);
 
     const updated = draftRows.map((row) => {
       if (!selectedDeliveryIds.has(row.deliveryId)) return row;
@@ -1151,6 +1360,7 @@ export function SetoranDetailPanel({
 
       if (target === 'reset') {
         nextSmart.delete(row.deliveryId);
+        nextManual.delete(row.deliveryId);
         return {
           ...row,
           pending: 0,
@@ -1182,15 +1392,22 @@ export function SetoranDetailPanel({
         cek: 0,
         aje: 0,
         [target]: moveAmount,
+        tglSetor: row.tglSetor?.trim() || fallbackDate,
       };
 
-      if (isCashOrAje) {
-        nextRow.tglSetor = row.tglSetor?.trim() || fallbackDate;
-        nextRow.kas = row.kas?.trim() || defaultKas;
-      } else if (isDeferred) {
-        nextRow.tglSetor = '';
-        nextRow.kas = '';
-      }
+      // Only real cash targets (Tunai/Transfer/Cek) receive auto Kas; Pending/Kredit/Aje stay empty unless manually set
+      nextRow.kas = resolveAutoKasValue({
+        divisi: nextRow.divisi,
+        tunai: Number(nextRow.tunai) || 0,
+        transfer: Number(nextRow.transfer) || 0,
+        cek: Number(nextRow.cek) || 0,
+        currentKas: nextRow.kas,
+        isManualKas: nextManual.has(row.deliveryId),
+        defaultKasMap: divisiDefaultKasMap,
+        fallbackKas: bulkKasValue,
+        wilayah: activeWilayah,
+        allowedKas: allowedKasList,
+      });
 
       return nextRow;
     });
@@ -1203,6 +1420,7 @@ export function SetoranDetailPanel({
       });
     }
     setSmartTunaiIds(nextSmart);
+    setManualKasIds(nextManual);
     setDraftRows(updated);
 
     const labelMap: Record<SelectedBulkMoveTarget, string> = {
@@ -1244,6 +1462,14 @@ export function SetoranDetailPanel({
         modifiedIds.forEach((id) => next.delete(id));
         return next;
       });
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        modifiedIds.forEach((id) => {
+          if (selectedKas.trim()) next.add(id);
+          else next.delete(id);
+        });
+        return next;
+      });
     }
 
     triggerLocalNotice(
@@ -1278,6 +1504,21 @@ export function SetoranDetailPanel({
             {selectedMuatan.isKanvas && selectedMuatan.kanvasCode && (
               <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 whitespace-nowrap">
                 KANVAS · {selectedMuatan.kanvasCode}
+              </span>
+            )}
+            <span
+              className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold border whitespace-nowrap ${
+                selectedMuatan.cabang === 'MW'
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-sky-50 text-sky-800 border-sky-200'
+              }`}
+            >
+              {formatCabangShortLabel(selectedMuatan.cabang)}
+            </span>
+            {(isCrossBranchMuatan || selectedMuatan.hasLintasCabang) && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 whitespace-nowrap">
+                <ArrowLeftRight className="w-3 h-3" />
+                Setoran Lintas Cabang
               </span>
             )}
             <span
@@ -1350,6 +1591,34 @@ export function SetoranDetailPanel({
 
       {/* Body Panel Kanan */}
       <div className="flex-1 flex flex-col min-h-0 p-3.5 sm:p-4 space-y-3 overflow-y-auto">
+        <BackgroundSyncBanner
+          show={isEditing && hasBackgroundUpdate}
+          onReload={() => {
+            setSaveConflictMsg(null);
+            handleSearchInvoices();
+          }}
+          onDismiss={markSynced}
+        />
+
+        {saveConflictMsg && (
+          <div className="px-3.5 py-2.5 rounded-md border border-red-300 bg-red-50 text-red-900 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-start gap-2 text-xs leading-relaxed">
+              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+              <span>{saveConflictMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSaveConflictMsg(null);
+                handleSearchInvoices();
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md cursor-pointer whitespace-nowrap"
+            >
+              Muat Ulang Data Form
+            </button>
+          </div>
+        )}
+
         {/* 4 Kotak Informasi Otomatis di Panel Kanan */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 shrink-0">
           {/* 1. Tgl Setor (Editable untuk Administrator & Admin Staf) */}
@@ -1542,10 +1811,10 @@ export function SetoranDetailPanel({
                     className="px-2 py-0.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
                   >
                     <option value="">-- Pilih Kas --</option>
-                    {bulkKasValue && !masterKas.includes(bulkKasValue) && (
+                    {bulkKasValue && !availableKasOptions.includes(bulkKasValue) && (
                       <option value={bulkKasValue}>{bulkKasValue}</option>
                     )}
-                    {masterKas.map((kasOpt) => (
+                    {availableKasOptions.map((kasOpt) => (
                       <option key={kasOpt} value={kasOpt}>
                         {kasOpt}
                       </option>
@@ -1613,7 +1882,7 @@ export function SetoranDetailPanel({
             mode="pengantaran"
             selectedCount={selectedCount}
             selectedTotalNominal={selectedTotalNominal}
-            masterKas={masterKas}
+            masterKas={availableKasOptions}
             onMoveSelected={handleMoveSelectedRows}
             onSetKasSelected={handleSetKasSelectedRows}
             onClearSelection={handleClearSelection}
@@ -1915,6 +2184,17 @@ export function SetoranDetailPanel({
                               Ex SJ: {formatDeliverySjWithBarang(meta)}
                             </div>
                           )}
+                          {row.isLintasCabang && (
+                            <div className="mt-0.5">
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 text-[9px] font-bold uppercase tracking-wide rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                <ArrowLeftRight className="w-2.5 h-2.5" />
+                                Setoran Lintas Cabang
+                                {row.cabangAsal && row.cabangPenyetor
+                                  ? ` (${row.cabangAsal}→${row.cabangPenyetor})`
+                                  : ''}
+                              </span>
+                            </div>
+                          )}
                         </td>
 
                         {/* 5. Jumlah */}
@@ -2070,14 +2350,13 @@ export function SetoranDetailPanel({
                               className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                             >
                               <option value="">-- Kas --</option>
-                              {row.kas && !masterKas.includes(row.kas) && (
-                                <option value={row.kas}>{row.kas}</option>
+                              {filterAllowedKasOptions(masterKas, allowedKasList, row.kas).map(
+                                (kasOpt) => (
+                                  <option key={kasOpt} value={kasOpt}>
+                                    {kasOpt}
+                                  </option>
+                                )
                               )}
-                              {masterKas.map((kasOpt) => (
-                                <option key={kasOpt} value={kasOpt}>
-                                  {kasOpt}
-                                </option>
-                              ))}
                             </select>
                           ) : (
                             <span className="text-slate-800">{row.kas || '-'}</span>

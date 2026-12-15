@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -15,6 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
@@ -27,13 +28,12 @@ import {
   deleteOpeningPendingItem,
   loadOpeningPendingItems,
   OpeningPendingItem,
-  saveOpeningPendingItems,
   updateOpeningPendingItem,
 } from '../../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { buildFieldDiffSummary, recordAuditLog } from '../../services/auditLogService';
-import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
 import { AuditFieldDef } from '../../types/auditLog';
 import {
   FakturPendingManualStatus,
@@ -42,6 +42,7 @@ import {
   FakturPendingStatusRecord,
 } from '../../types/fakturPending';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
+import { isExactBranchMatch, resolveExactRecordCabang } from '../../utils/branchAccess';
 import {
   buildResolvedFakturPendingRows,
   loadReturFullLookup,
@@ -103,7 +104,7 @@ function formatPeriodeLabel(startDate: string, endDate: string): string {
 }
 
 export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleProps) {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData, allowedOperationalBranches } = useAuth();
   const [deliveryList, setDeliveryList] = useState(() => loadDeliveryFromStorage());
   const [penjualanList, setPenjualanList] = useState(() => loadPenjualanFromStorage());
   const [setoranList, setSetoranList] = useState(() => loadSetoranPengantaranFromStorage());
@@ -116,6 +117,10 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     loadFakturPendingStatusMap()
   );
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+
+  // Per-row inline Edit / Save state
+  const [editingDrafts, setEditingDrafts] = useState<Record<string, RowEditDraft>>({});
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Filters
   const [selectedDivisi, setSelectedDivisi] = useState<string>('');
@@ -134,26 +139,22 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     }
   }, [initialSearchQuery]);
 
-  // Keep local state synchronized if Firestore cloud sync updates any underlying table
-  useEffect(() => {
-    const handleCloudSync = () => {
-      setDeliveryList(loadDeliveryFromStorage());
-      setPenjualanList(loadPenjualanFromStorage());
-      setSetoranList(loadSetoranPengantaranFromStorage());
-      setOpeningPendingList(loadOpeningPendingItems());
-      setReturFull(loadReturFullLookup());
-      setMasterDivisi(loadMasterDivisi());
-      setStatusMap(loadFakturPendingStatusMap());
-    };
-    window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-    return () => {
-      window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-    };
+  // Keep local state synchronized silently unless inline row edits or import modal are open
+  const handleCloudSync = useCallback(() => {
+    setDeliveryList(loadDeliveryFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
+    setSetoranList(loadSetoranPengantaranFromStorage());
+    setOpeningPendingList(loadOpeningPendingItems());
+    setReturFull(loadReturFullLookup());
+    setMasterDivisi(loadMasterDivisi());
+    setStatusMap(loadFakturPendingStatusMap());
   }, []);
 
-  // Per-row inline Edit / Save state
-  const [editingDrafts, setEditingDrafts] = useState<Record<string, RowEditDraft>>({});
-  const [notice, setNotice] = useState<string | null>(null);
+  const hasActiveInlineEdits = Object.keys(editingDrafts).length > 0;
+  const { hasBackgroundUpdate, clearBackgroundUpdate } = useBackgroundSync({
+    isLocked: isImportModalOpen || hasActiveInlineEdits,
+    onSilentRefresh: handleCloudSync,
+  });
 
   const triggerNotice = (message: string) => {
     setNotice(message);
@@ -162,9 +163,26 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     }, 3400);
   };
 
+  const posoMwByFaktur = useMemo(() => {
+    const map = new Map<string, string>();
+    penjualanList.forEach((p) => {
+      const key = (p.noFaktur || '').trim().toLowerCase();
+      if (key && p.posoMw?.trim()) map.set(key, p.posoMw.trim());
+    });
+    deliveryList.forEach((d) => {
+      const key = (d.noFaktur || '').trim().toLowerCase();
+      if (key && d.posoMw?.trim() && !map.has(key)) map.set(key, d.posoMw.trim());
+    });
+    openingPendingList.forEach((op) => {
+      const key = (op.noFaktur || '').trim().toLowerCase();
+      if (key && op.posoMw?.trim() && !map.has(key)) map.set(key, op.posoMw.trim());
+    });
+    return map;
+  }, [penjualanList, deliveryList, openingPendingList]);
+
   // Build resolved Pending rows with automatic Delivery re-load & Setoran settlement detection
   const allPendingRows = useMemo<FakturPendingRow[]>(() => {
-    return buildResolvedFakturPendingRows({
+    const resolved = buildResolvedFakturPendingRows({
       deliveries: deliveryList,
       setoranList,
       penjualanList,
@@ -172,7 +190,24 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
       pendingStatusMap: statusMap,
       returFull,
     });
-  }, [deliveryList, setoranList, penjualanList, openingPendingList, statusMap, returFull]);
+    if (allowedOperationalBranches.length >= 2) return resolved;
+    return resolved.filter((row) => {
+      const cabang = resolveExactRecordCabang({
+        posoMw: posoMwByFaktur.get((row.noFaktur || '').trim().toLowerCase()),
+        divisi: row.divisi,
+      });
+      return isExactBranchMatch(cabang, allowedOperationalBranches);
+    });
+  }, [
+    deliveryList,
+    setoranList,
+    penjualanList,
+    openingPendingList,
+    statusMap,
+    returFull,
+    allowedOperationalBranches,
+    posoMwByFaktur,
+  ]);
 
   const existingSetoranPendingFakturSet = useMemo(() => {
     const set = new Set<string>();
@@ -570,6 +605,15 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-h-0 min-w-0 w-full px-5 sm:px-6 py-4 space-y-3.5 print:p-0 print:overflow-visible">
+        <BackgroundSyncBanner
+          visible={hasActiveInlineEdits && hasBackgroundUpdate}
+          onReload={() => {
+            handleCloudSync();
+            clearBackgroundUpdate();
+          }}
+          onDismiss={clearBackgroundUpdate}
+          className="no-print"
+        />
         {/* 2. Filter Bagian Atas (Divisi & 4 Tab Status Pengantaran) */}
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pb-3.5 border-b border-slate-200 shrink-0 no-print">
           <div className="flex flex-wrap items-center gap-3.5">

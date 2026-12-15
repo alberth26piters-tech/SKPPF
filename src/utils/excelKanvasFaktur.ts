@@ -1,5 +1,10 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
+import {
+  cabangToPosoMwLabel,
+  inferStrictDivisiCabang,
+  resolveWilayahForImport,
+} from './branchAccess';
 import { exportStyledExcel } from './excelStyled';
 import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
 import { generateId } from './format';
@@ -66,13 +71,15 @@ function normalizeHeader(raw: string): string {
     .trim();
 }
 
-function parseWilayah(raw: unknown, fallback: string): string {
-  const val = String(raw ?? '').trim();
-  if (!val) return fallback || 'Poso';
-  const lower = val.toLowerCase();
-  if (lower === 'mw' || lower.includes('morowali')) return 'MW';
-  if (lower.includes('poso')) return 'Poso';
-  return val;
+function parseWilayah(raw: unknown, divisi: string, fallback: string): string {
+  const strictFromDivisi = inferStrictDivisiCabang(divisi);
+  const resolved = resolveWilayahForImport(
+    raw,
+    divisi,
+    strictFromDivisi ? cabangToPosoMwLabel(strictFromDivisi) : fallback
+  );
+  if (resolved) return resolved;
+  return fallback || '';
 }
 
 function parseExcelDateToISO(raw: unknown): string {
@@ -130,6 +137,8 @@ export async function parseKanvasFakturFile(
     };
 
     const posoMwRaw = getVal('posomw', 'wilayah', 'cabang', 'poso', 'mw');
+    const rowDivisi = String(getVal('divisi', 'division', 'principal', 'brand') ?? '').trim();
+    const resolvedDivisi = rowDivisi || context.divisi || '-';
     const tglFakturRaw = getVal('tglfaktur', 'tanggalfaktur', 'tanggal', 'tgl', 'date');
     const noFaktur = String(
       getVal('nofaktur', 'faktur', 'nomorfaktur', 'invoice', 'noinvoice') ?? ''
@@ -154,8 +163,8 @@ export async function parseKanvasFakturFile(
 
     items.push({
       id: generateId('pj_kvs'),
-      posoMw: parseWilayah(posoMwRaw, context.defaultPosoMw),
-      divisi: context.divisi || '-',
+      posoMw: parseWilayah(posoMwRaw, resolvedDivisi, context.defaultPosoMw),
+      divisi: resolvedDivisi,
       tglFaktur: parseExcelDateToISO(tglFakturRaw),
       noRekap: context.kanvasCode,
       noFaktur,

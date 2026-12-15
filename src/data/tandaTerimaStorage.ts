@@ -1,4 +1,6 @@
 import { TANDA_TERIMA_STORAGE_KEY, TandaTerimaItem } from '../types/tandaTerima';
+
+export { TANDA_TERIMA_STORAGE_KEY };
 import { DELIVERY_STORAGE_KEY, DeliveryItem } from '../types/delivery';
 import { PENJUALAN_STORAGE_KEY, PenjualanItem } from '../types/penjualan';
 import {

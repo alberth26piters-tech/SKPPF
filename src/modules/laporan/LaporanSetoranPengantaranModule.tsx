@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   FileSpreadsheet,
@@ -11,6 +11,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import { SearchableCombobox } from '../../components/SearchableCombobox';
 import { SignedNumberInput } from '../../components/SignedNumberInput';
 import {
@@ -20,12 +21,18 @@ import {
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
-import { loadMasterKas } from '../../data/masterDataStorage';
+import {
+  DivisiDefaultKasMap,
+  loadDivisiDefaultKasMap,
+  loadMasterKas,
+  resolveAutoKasValue,
+} from '../../data/masterDataStorage';
 import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import { DeliveryItem } from '../../types/delivery';
@@ -34,6 +41,12 @@ import {
   SetoranNumericField,
   SetoranPengantaranItem,
 } from '../../types/setoranPengantaran';
+import {
+  filterAllowedKasOptions,
+  isBranchInAllowedList,
+  resolveActiveSettlementWilayah,
+  resolveRecordCabang,
+} from '../../utils/branchAccess';
 import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
@@ -68,11 +81,20 @@ const LAP_SETORAN_PENGANTARAN_AUDIT_FIELDS: AuditFieldDef<SetoranPengantaranItem
 ];
 
 export function LaporanSetoranPengantaranModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const {
+    canEditOperational,
+    canDeleteData,
+    homebaseCabang,
+    allowedOperationalBranches,
+    allowedKasList,
+  } = useAuth();
   const [allStoredItems, setAllStoredItems] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
   );
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
+  const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
+    loadDivisiDefaultKasMap()
+  );
 
   // 6 Filter fields in exact vertical order
   const [tglSetorStart, setTglSetorStart] = useState<string>('');
@@ -91,6 +113,18 @@ export function LaporanSetoranPengantaranModule() {
   const [draftRows, setDraftRows] = useState<DisplaySetoranPengantaranRow[]>([]);
   const [deletedDeliveryIds, setDeletedDeliveryIds] = useState<string[]>([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
+  const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
+
+  const handleSilentRefresh = useCallback(() => {
+    setAllStoredItems(loadSetoranPengantaranFromStorage());
+    setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+  }, []);
+
+  const { hasBackgroundUpdate, clearBackgroundUpdate } = useBackgroundSync({
+    isLocked: isEditing,
+    onSilentRefresh: handleSilentRefresh,
+  });
 
   // Pagination (default 10 rows per page)
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -117,9 +151,42 @@ export function LaporanSetoranPengantaranModule() {
     }, 3400);
   };
 
+  const allowedKasSet = useMemo(
+    () => new Set(allowedKasList.map((k) => k.trim().toLowerCase()).filter(Boolean)),
+    [allowedKasList]
+  );
+
+  const isSetoranInAllowedScope = useCallback(
+    (item: SetoranPengantaranItem) => {
+      if (allowedOperationalBranches.length >= 2) return true;
+      const kasLower = (item.kas || '').trim().toLowerCase();
+      if (kasLower && allowedKasSet.size > 0 && allowedKasSet.has(kasLower)) {
+        return true;
+      }
+      if (
+        item.cabangPenyetor &&
+        isBranchInAllowedList(item.cabangPenyetor, allowedOperationalBranches)
+      ) {
+        return true;
+      }
+      const cabang = resolveRecordCabang({
+        cabang: item.cabang,
+        divisi: item.divisi,
+        kas: item.kas,
+      });
+      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+    },
+    [allowedOperationalBranches, allowedKasSet]
+  );
+
+  const scopedStoredItems = useMemo(
+    () => allStoredItems.filter(isSetoranInAllowedScope),
+    [allStoredItems, isSetoranInAllowedScope]
+  );
+
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor / Tgl Muat & pilihan induk
   const { picOptions, dTeamOptions, ritOptions, divisiOptions } = useMemo(() => {
-    const dateMatched = allStoredItems.filter((item) => {
+    const dateMatched = scopedStoredItems.filter((item) => {
       if (tglSetorStart && item.tglSetor < tglSetorStart) return false;
       if (tglSetorEnd && item.tglSetor > tglSetorEnd) return false;
       if (tglMuatStart && item.tglMuat < tglMuatStart) return false;
@@ -185,7 +252,7 @@ export function LaporanSetoranPengantaranModule() {
       divisiOptions: divisis,
     };
   }, [
-    allStoredItems,
+    scopedStoredItems,
     tglSetorStart,
     tglSetorEnd,
     tglMuatStart,
@@ -259,6 +326,7 @@ export function LaporanSetoranPengantaranModule() {
     setAllStoredItems(latestData);
 
     const filtered = latestData.filter((row) => {
+      if (!isSetoranInAllowedScope(row)) return false;
       if (tglSetorStart && row.tglSetor < tglSetorStart) return false;
       if (tglSetorEnd && row.tglSetor > tglSetorEnd) return false;
       if (tglMuatStart && row.tglMuat < tglMuatStart) return false;
@@ -301,6 +369,7 @@ export function LaporanSetoranPengantaranModule() {
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setRows(displayRows);
     setAppliedMeta({
       tglSetorStart,
@@ -366,9 +435,11 @@ export function LaporanSetoranPengantaranModule() {
   const handleStartEdit = () => {
     if (!canEditOperational || !hasSearched || rows.length === 0) return;
     setMasterKas(loadMasterKas());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
     setDraftRows(rows.map((r) => ({ ...r })));
     setDeletedDeliveryIds([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setIsEditing(true);
   };
 
@@ -376,6 +447,7 @@ export function LaporanSetoranPengantaranModule() {
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setIsEditing(false);
   };
 
@@ -462,6 +534,7 @@ export function LaporanSetoranPengantaranModule() {
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setSmartTunaiIds(new Set());
+    setManualKasIds(new Set());
     setIsEditing(false);
 
     const deletedMsg =
@@ -520,6 +593,27 @@ export function LaporanSetoranPengantaranModule() {
           }
         }
 
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(deliveryId),
+          defaultKasMap: divisiDefaultKasMap,
+          wilayah: resolveActiveSettlementWilayah(
+            homebaseCabang,
+            resolveRecordCabang({
+              cabang: nextRow.cabang,
+              divisi: nextRow.divisi,
+              kas: nextRow.kas,
+            }),
+            undefined,
+            allowedKasList
+          ),
+          allowedKas: allowedKasList,
+        });
+
         return nextRow;
       })
     );
@@ -539,7 +633,28 @@ export function LaporanSetoranPengantaranModule() {
         if (row.deliveryId !== deliveryId) return row;
         const currentSaldo = computeSetoranSaldo(row);
         const nextVal = Math.max(0, (Number(row[targetField]) || 0) + currentSaldo);
-        return { ...row, [targetField]: nextVal };
+        const nextRow: DisplaySetoranPengantaranRow = { ...row, [targetField]: nextVal };
+        nextRow.kas = resolveAutoKasValue({
+          divisi: nextRow.divisi,
+          tunai: Number(nextRow.tunai) || 0,
+          transfer: Number(nextRow.transfer) || 0,
+          cek: Number(nextRow.cek) || 0,
+          currentKas: nextRow.kas,
+          isManualKas: manualKasIds.has(deliveryId),
+          defaultKasMap: divisiDefaultKasMap,
+          wilayah: resolveActiveSettlementWilayah(
+            homebaseCabang,
+            resolveRecordCabang({
+              cabang: nextRow.cabang,
+              divisi: nextRow.divisi,
+              kas: nextRow.kas,
+            }),
+            undefined,
+            allowedKasList
+          ),
+          allowedKas: allowedKasList,
+        });
+        return nextRow;
       })
     );
   };
@@ -554,9 +669,31 @@ export function LaporanSetoranPengantaranModule() {
       if (currentSaldo > 0) {
         filledCount += 1;
         nextSmart.add(row.deliveryId);
+        const nextTunai = Math.max(0, (Number(row.tunai) || 0) + currentSaldo);
         return {
           ...row,
-          tunai: Math.max(0, (Number(row.tunai) || 0) + currentSaldo),
+          tunai: nextTunai,
+          kas: resolveAutoKasValue({
+            divisi: row.divisi,
+            tunai: nextTunai,
+            transfer: Number(row.transfer) || 0,
+            cek: Number(row.cek) || 0,
+            currentKas: row.kas,
+            isManualKas: manualKasIds.has(row.deliveryId),
+            defaultKasMap: divisiDefaultKasMap,
+            fallbackKas: bulkKasValue,
+            wilayah: resolveActiveSettlementWilayah(
+              homebaseCabang,
+              resolveRecordCabang({
+                cabang: row.cabang,
+                divisi: row.divisi,
+                kas: row.kas,
+              }),
+              undefined,
+              allowedKasList
+            ),
+            allowedKas: allowedKasList,
+          }),
         };
       }
       if ((Number(row.tunai) || 0) > 0 && currentSaldo === 0) {
@@ -587,6 +724,7 @@ export function LaporanSetoranPengantaranModule() {
         transfer: 0,
         cek: 0,
         aje: 0,
+        kas: manualKasIds.has(row.deliveryId) ? row.kas : '',
       }))
     );
     triggerNotice(`Seluruh nominal pelunasan (${draftRows.length} faktur) direset ke 0.`);
@@ -597,6 +735,14 @@ export function LaporanSetoranPengantaranModule() {
     field: 'kas' | 'ketPending',
     value: string
   ) => {
+    if (field === 'kas') {
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        if (value.trim()) next.add(deliveryId);
+        else next.delete(deliveryId);
+        return next;
+      });
+    }
     setDraftRows((prev) =>
       prev.map((row) => (row.deliveryId === deliveryId ? { ...row, [field]: value } : row))
     );
@@ -613,6 +759,11 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleBulkSetKas = (selectedKas: string) => {
     if (!isEditing || !selectedKas) return;
+    setManualKasIds((prev) => {
+      const next = new Set(prev);
+      draftRows.forEach((row) => next.add(row.deliveryId));
+      return next;
+    });
     setDraftRows((prev) => prev.map((row) => ({ ...row, kas: selectedKas })));
     triggerNotice(`Kas untuk seluruh ${draftRows.length} faktur diisi menjadi "${selectedKas}".`);
   };
@@ -679,7 +830,7 @@ export function LaporanSetoranPengantaranModule() {
               </>
             ) : (
               <>
-                Sumber: Setoran Pengantaran ({allStoredItems.length} transaksi tersimpan) · Atur filter lalu klik Search
+                Sumber: Setoran Pengantaran ({scopedStoredItems.length} transaksi tersimpan) · Atur filter lalu klik Search
               </>
             )}
           </p>
@@ -937,14 +1088,13 @@ export function LaporanSetoranPengantaranModule() {
                       className="px-2 py-1 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 cursor-pointer"
                     >
                       <option value="">-- Pilih Kas --</option>
-                      {bulkKasValue && !masterKas.includes(bulkKasValue) && (
-                        <option value={bulkKasValue}>{bulkKasValue}</option>
+                      {filterAllowedKasOptions(masterKas, allowedKasList, bulkKasValue).map(
+                        (kasOpt) => (
+                          <option key={kasOpt} value={kasOpt}>
+                            {kasOpt}
+                          </option>
+                        )
                       )}
-                      {masterKas.map((kasOpt) => (
-                        <option key={kasOpt} value={kasOpt}>
-                          {kasOpt}
-                        </option>
-                      ))}
                     </select>
                   </div>
 
@@ -979,6 +1129,15 @@ export function LaporanSetoranPengantaranModule() {
             </div>
           )}
         </div>
+
+        <BackgroundSyncBanner
+          visible={isEditing && hasBackgroundUpdate}
+          onReload={() => {
+            handleSilentRefresh();
+            clearBackgroundUpdate();
+          }}
+          onDismiss={clearBackgroundUpdate}
+        />
 
         {/* 4. Tabel Laporan Setoran Pengantaran (15 Kolom — tidak tampil sebelum Search diklik) */}
         {!hasSearched ? (
@@ -1097,6 +1256,14 @@ export function LaporanSetoranPengantaranModule() {
                                   className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded"
                                 >
                                   {row.fakturCount ?? row.memberFakturs?.length ?? 1} Faktur Rekap
+                                </span>
+                              )}
+                              {row.isLintasCabang && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 rounded">
+                                  Setoran Lintas Cabang
+                                  {row.cabangAsal && row.cabangPenyetor
+                                    ? ` (${row.cabangAsal}→${row.cabangPenyetor})`
+                                    : ''}
                                 </span>
                               )}
                             </div>
@@ -1221,14 +1388,13 @@ export function LaporanSetoranPengantaranModule() {
                                 className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                               >
                                 <option value="">-- Kas --</option>
-                                {row.kas && !masterKas.includes(row.kas) && (
-                                  <option value={row.kas}>{row.kas}</option>
+                                {filterAllowedKasOptions(masterKas, allowedKasList, row.kas).map(
+                                  (kasOpt) => (
+                                    <option key={kasOpt} value={kasOpt}>
+                                      {kasOpt}
+                                    </option>
+                                  )
                                 )}
-                                {masterKas.map((kasOpt) => (
-                                  <option key={kasOpt} value={kasOpt}>
-                                    {kasOpt}
-                                  </option>
-                                ))}
                               </select>
                             ) : (
                               <span className="text-slate-800">{row.kas || '-'}</span>

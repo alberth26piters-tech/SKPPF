@@ -4,6 +4,11 @@ import { loadTandaTerimaFromStorage } from '../data/tandaTerimaStorage';
 import { DeliveryItem } from '../types/delivery';
 import { PenjualanItem } from '../types/penjualan';
 import { TandaTerimaItem } from '../types/tandaTerima';
+import {
+  cabangToPosoMwLabel,
+  normalizeCabangWilayah,
+  resolveExactRecordCabang,
+} from './branchAccess';
 import { exportStyledExcel } from './excelStyled';
 import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
 import { generateId } from './format';
@@ -264,6 +269,17 @@ export async function parseDeliveryFile(file: File): Promise<DeliveryParseResult
       matchedPenjualan?.tglFaktur ||
       tglMuat;
 
+    const posoMwRaw = getVal('posomw', 'wilayah', 'cabang', 'poso', 'mw');
+    const resolvedDivisi = divisi || matchedTT?.divisi || matchedPenjualan?.divisi || '-';
+    const resolvedCabang = resolveExactRecordCabang({
+      posoMw: normalizeCabangWilayah(posoMwRaw)
+        ? cabangToPosoMwLabel(normalizeCabangWilayah(posoMwRaw)!)
+        : undefined,
+      cabang: matchedTT?.cabang,
+      linkedPosoMw: matchedPenjualan?.posoMw,
+      divisi: resolvedDivisi,
+    });
+
     items.push({
       id: generateId('dlvimp'),
       tglMuat,
@@ -277,7 +293,13 @@ export async function parseDeliveryFile(file: File): Promise<DeliveryParseResult
       area: area || matchedTT?.area || matchedPenjualan?.area || '-',
       jumlah: parseNominal(jumlahRaw),
       keterangan: keterangan || 'Dalam Pengantaran',
-      divisi: divisi || matchedTT?.divisi || matchedPenjualan?.divisi || '-',
+      divisi: resolvedDivisi,
+      ...(resolvedCabang
+        ? {
+            cabang: resolvedCabang,
+            posoMw: cabangToPosoMwLabel(resolvedCabang),
+          }
+        : {}),
       penjualanId: matchedTT?.penjualanId ?? matchedPenjualan?.id,
       noTandaTerima: noTandaTerima && noTandaTerima !== '-' ? noTandaTerima : undefined,
       tandaTerimaId: matchedTT?.id,

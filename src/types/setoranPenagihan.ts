@@ -1,3 +1,5 @@
+import { CabangWilayah } from '../data/masterDataStorage';
+
 export interface SetoranPenagihanItem {
   id: string;
   /** Link to source SetoranPengantaran deliveryId */
@@ -32,6 +34,14 @@ export interface SetoranPenagihanItem {
   isTTRekapGrouped?: boolean;
   /** ID sesi pembayaran batch untuk 1 baris Tanda Terima Rekap (mendukung cicilan lintas tanggal) */
   rekapGroupId?: string;
+  /** Cabang asal faktur kredit ('PS' | 'MW') */
+  cabang?: CabangWilayah;
+  /** True apabila pelunasan dilakukan lintas cabang melalui Jembatan Setoran */
+  isLintasCabang?: boolean;
+  /** Cabang asal piutang / faktur */
+  cabangAsal?: CabangWilayah;
+  /** Cabang penerima setoran */
+  cabangPenyetor?: CabangWilayah;
   /** Penanda otomatis apabila riwayat setoran dibawa sebagai Saldo Awal setelah Tutup Buku */
   saldoAwalPeriode?: string;
   /** Timestamp ISO saat Tutup Buku menandai baris ini */
@@ -53,6 +63,12 @@ export interface CreditInvoiceCandidate {
   nominalKredit: number;
   totalDilunasi: number;
   sisaKredit: number;
+  /** Cabang operasional pemilik piutang/kredit ('PS' | 'MW') */
+  cabang?: CabangWilayah;
+  /** True apabila faktur kredit berasal dari Tanda Terima / setoran lintas cabang */
+  isLintasCabang?: boolean;
+  /** Cabang asal faktur asli jika berbeda dari cabang operasional (misal 'MW') */
+  cabangAsal?: CabangWilayah;
   /** True apabila kandidat ini merupakan 1 baris ringkas Tanda Terima Rekap */
   isTTRekap?: boolean;
   /** Jumlah faktur induk di dalam Tanda Terima Rekap */

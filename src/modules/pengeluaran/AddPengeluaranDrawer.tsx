@@ -1,7 +1,14 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Save, Trash2, X } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
+import { useAuth } from '../../context/AuthContext';
 import { loadMasterKas } from '../../data/masterDataStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { PengeluaranItem } from '../../types/kasTransaksi';
+import {
+  filterAllowedKasOptions,
+  resolveActiveSettlementWilayah,
+} from '../../utils/branchAccess';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
 
 interface AddPengeluaranDrawerProps {
@@ -33,21 +40,40 @@ export function AddPengeluaranDrawer({
   onClose,
   onSave,
 }: AddPengeluaranDrawerProps) {
+  const { homebaseCabang, allowedOperationalBranches, allowedKasList } = useAuth();
   const [masterKas, setMasterKas] = useState<string[]>([]);
   const [rows, setRows] = useState<DraftRow[]>([]);
   const [formError, setFormError] = useState<string>('');
   const firstInputRef = useRef<HTMLInputElement>(null);
 
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: open,
+    onBackgroundRefresh: () => {},
+  });
+
   useEffect(() => {
     if (!open) return;
     const kasList = loadMasterKas();
     setMasterKas(kasList);
-    setRows([createEmptyRow(kasList[0] ?? '')]);
+    const allowedOptions = filterAllowedKasOptions(kasList, allowedKasList);
+    setRows([createEmptyRow(allowedOptions[0] ?? '')]);
     setFormError('');
+    markSynced();
     window.setTimeout(() => {
       firstInputRef.current?.focus();
     }, 60);
-  }, [open]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, markSynced]);
+
+  const allowedKasOptions = useMemo(
+    () => filterAllowedKasOptions(masterKas, allowedKasList),
+    [masterKas, allowedKasList]
+  );
+
+  const handleReloadMaster = () => {
+    setMasterKas(loadMasterKas());
+    markSynced();
+  };
 
   const totalJumlah = useMemo(
     () => rows.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0),
@@ -74,7 +100,7 @@ export function AddPengeluaranDrawer({
         tglSetor: lastRow?.tglSetor || getTodayISO(),
         keterangan: '',
         jumlah: 0,
-        kas: lastRow?.kas || masterKas[0] || '',
+        kas: lastRow?.kas || allowedKasOptions[0] || '',
       },
     ]);
   };
@@ -109,13 +135,21 @@ export function AddPengeluaranDrawer({
       }
     }
 
-    const created: PengeluaranItem[] = rows.map((row) => ({
-      id: generateId('pg'),
-      tglSetor: row.tglSetor,
-      keterangan: row.keterangan.trim(),
-      jumlah: Math.max(0, Math.round(Number(row.jumlah) || 0)),
-      kas: row.kas.trim(),
-    }));
+    const created: PengeluaranItem[] = rows.map((row) => {
+      const cleanKas = row.kas.trim();
+      return {
+        id: generateId('pg'),
+        tglSetor: row.tglSetor,
+        keterangan: row.keterangan.trim(),
+        jumlah: Math.max(0, Math.round(Number(row.jumlah) || 0)),
+        kas: cleanKas,
+        cabang: resolveActiveSettlementWilayah(
+          homebaseCabang,
+          allowedOperationalBranches,
+          cleanKas
+        ),
+      };
+    });
 
     onSave(created);
     onClose();
@@ -155,6 +189,13 @@ export function AddPengeluaranDrawer({
 
         <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 overflow-hidden">
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            <BackgroundSyncBanner
+              visible={hasBackgroundUpdate}
+              onReload={handleReloadMaster}
+              onDismiss={markSynced}
+              message="Ada pembaruan data baru dari perangkat lain di latar belakang. Inputan Anda tetap aman."
+            />
+
             {formError && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
                 {formError}
@@ -243,11 +284,13 @@ export function AddPengeluaranDrawer({
                           className="w-full px-2 py-1.5 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 focus:border-blue-600"
                         >
                           <option value="">-- Kas --</option>
-                          {masterKas.map((kasOpt) => (
-                            <option key={kasOpt} value={kasOpt}>
-                              {kasOpt}
-                            </option>
-                          ))}
+                          {filterAllowedKasOptions(allowedKasOptions, allowedKasList, row.kas).map(
+                            (kasOpt) => (
+                              <option key={kasOpt} value={kasOpt}>
+                                {kasOpt}
+                              </option>
+                            )
+                          )}
                         </select>
                       </td>
 

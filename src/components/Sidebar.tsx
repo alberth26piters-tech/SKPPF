@@ -28,10 +28,13 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { MenuKey, NAVIGATION_ITEMS, ParentGroupKey } from '../types/navigation';
+import { UserAccessConfig, UserRole } from '../types/auth';
+import { canAccessMenu, MenuKey, NAVIGATION_ITEMS, ParentGroupKey } from '../types/navigation';
 
 interface SidebarProps {
   activeMenu: MenuKey;
+  userRole?: UserRole;
+  accessConfig?: UserAccessConfig;
   canEditOperational: boolean;
   canManageUsers: boolean;
   onSelectMenu: (menu: MenuKey) => void;
@@ -96,6 +99,8 @@ function getMenuIcon(key: MenuKey | ParentGroupKey, isActive: boolean) {
 
 export function Sidebar({
   activeMenu,
+  userRole,
+  accessConfig,
   canEditOperational,
   canManageUsers,
   onSelectMenu,
@@ -109,6 +114,19 @@ export function Sidebar({
     setoran: true,
     laporan: true,
   });
+
+  const isMenuVisible = (key: MenuKey): boolean => {
+    if (userRole) {
+      return canAccessMenu(key, userRole, accessConfig);
+    }
+    if (key === 'manajemen-user' || key === 'history-edit' || key === 'tutup-buku') {
+      return canManageUsers;
+    }
+    if (key === 'import' || key === 'setup') {
+      return canEditOperational;
+    }
+    return true;
+  };
 
   const toggleGroup = (groupKey: ParentGroupKey) => {
     setExpandedGroups((prev) => ({
@@ -149,14 +167,17 @@ export function Sidebar({
 
       <nav aria-label="Navigasi Utama" className="flex-1 overflow-y-auto p-2.5 space-y-0.5">
         {NAVIGATION_ITEMS.filter((item) => {
-          if (item.access === 'administrator') return canManageUsers;
-          if (item.access === 'operational') return canEditOperational;
-          return true;
+          if (item.isGroup && item.children) {
+            return item.children.some((child) => isMenuVisible(child.key));
+          }
+          return isMenuVisible(item.key as MenuKey);
         }).map((item) => {
           if (item.isGroup && item.children) {
+            const visibleChildren = item.children.filter((child) => isMenuVisible(child.key));
+            if (visibleChildren.length === 0) return null;
             const groupKey = item.key as ParentGroupKey;
             const isExpanded = expandedGroups[groupKey];
-            const hasActiveChild = item.children.some((child) => child.key === activeMenu);
+            const hasActiveChild = visibleChildren.some((child) => child.key === activeMenu);
 
             return (
               <div key={item.key} className="pt-0.5">
@@ -183,7 +204,7 @@ export function Sidebar({
 
                 {isExpanded && (
                   <div className="mt-0.5 ml-4 pl-2.5 border-l border-slate-200 space-y-0.5">
-                    {item.children.map((child) => {
+                    {visibleChildren.map((child) => {
                       const isChildActive = activeMenu === child.key;
                       return (
                         <button

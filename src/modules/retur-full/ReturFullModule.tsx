@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useMemo, useState } from 'react';
 import {
   Check,
   Download,
@@ -11,13 +11,18 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import { useAuth } from '../../context/AuthContext';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
+import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { recordAuditLog } from '../../services/auditLogService';
-import { CLOUD_SYNC_EVENT_NAME, notifySkppfStorageChange } from '../../services/firestoreSync';
+import { notifySkppfStorageChange } from '../../services/firestoreSync';
 import { FakturPendingStatusRecord } from '../../types/fakturPending';
 import { ImportMode } from '../../types/importHistory';
+import { isBranchInAllowedList, resolveRecordCabang } from '../../utils/branchAccess';
 import { exportReturFullToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { RETUR_FULL_STORAGE_KEY } from '../../utils/laporanLK';
@@ -163,7 +168,7 @@ function getSourceBadgeClasses(sumber?: ReturFullSourceType): string {
 }
 
 export function ReturFullModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData, allowedOperationalBranches } = useAuth();
   const [returList, setReturList] = useState<ReturFullRecord[]>(() => loadReturFullList());
   const [masterDivisi, setMasterDivisi] = useState(() => loadMasterDivisi());
   const [syncVersion, setSyncVersion] = useState(0);
@@ -185,15 +190,26 @@ export function ReturFullModule() {
   const [notice, setNotice] = useState<string | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
 
-  useEffect(() => {
-    const handleCloudSync = () => {
-      setReturList(loadReturFullList());
-      setMasterDivisi(loadMasterDivisi());
-      setSyncVersion((v) => v + 1);
-    };
-    window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-    return () => window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+  const handleCloudSync = useCallback(() => {
+    setReturList(loadReturFullList());
+    setMasterDivisi(loadMasterDivisi());
+    setSyncVersion((v) => v + 1);
   }, []);
+
+  const hasFormDraft = Boolean(
+    selectedCandidateKey ||
+      manualNoRekap.trim() ||
+      manualNoFaktur.trim() ||
+      manualNamaToko.trim() ||
+      manualArea.trim() ||
+      manualJumlah.trim() ||
+      keterangan.trim()
+  );
+
+  const { hasBackgroundUpdate, clearBackgroundUpdate } = useBackgroundSync({
+    isLocked: showImportModal || hasFormDraft,
+    onSilentRefresh: handleCloudSync,
+  });
 
   const triggerNotice = (msg: string) => {
     setNotice(msg);
@@ -202,17 +218,38 @@ export function ReturFullModule() {
     }, 4500);
   };
 
+  const posoMwByFaktur = useMemo(() => {
+    const map = new Map<string, string>();
+    loadPenjualanFromStorage().forEach((p) => {
+      const key = (p.noFaktur || '').trim().toLowerCase();
+      if (key && p.posoMw) map.set(key, p.posoMw);
+    });
+    loadDeliveryFromStorage().forEach((d) => {
+      const key = (d.noFaktur || '').trim().toLowerCase();
+      if (key && d.posoMw) map.set(key, d.posoMw);
+    });
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncVersion]);
+
   const existingFakturSet = useMemo(
     () => new Set(returList.map((r) => r.noFaktur.trim().toLowerCase())),
     [returList]
   );
 
   // Gabungkan kandidat aktif dari 3 sumber: List Kredit + Faktur Pending + Gudang / Penjualan / Delivery
-  const allCandidates = useMemo(
-    () => buildReturFullCandidates(existingFakturSet),
+  const allCandidates = useMemo(() => {
+    const raw = buildReturFullCandidates(existingFakturSet);
+    if (allowedOperationalBranches.length >= 2) return raw;
+    return raw.filter((cand) => {
+      const cabang = resolveRecordCabang({
+        posoMw: posoMwByFaktur.get((cand.noFaktur || '').trim().toLowerCase()),
+        divisi: cand.divisi,
+      });
+      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [existingFakturSet, syncVersion]
-  );
+  }, [existingFakturSet, syncVersion, allowedOperationalBranches, posoMwByFaktur]);
 
   const sourceCounts = useMemo(() => {
     let kredit = 0;
@@ -251,10 +288,21 @@ export function ReturFullModule() {
     [allCandidates, selectedCandidateKey]
   );
 
+  const scopedReturList = useMemo(() => {
+    if (allowedOperationalBranches.length >= 2) return returList;
+    return returList.filter((r) => {
+      const cabang = resolveRecordCabang({
+        posoMw: posoMwByFaktur.get((r.noFaktur || '').trim().toLowerCase()),
+        divisi: r.divisi,
+      });
+      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+    });
+  }, [returList, allowedOperationalBranches, posoMwByFaktur]);
+
   const filteredList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return returList;
-    return returList.filter(
+    if (!q) return scopedReturList;
+    return scopedReturList.filter(
       (r) =>
         r.noFaktur.toLowerCase().includes(q) ||
         r.noRekap.toLowerCase().includes(q) ||
@@ -263,7 +311,7 @@ export function ReturFullModule() {
         r.keterangan.toLowerCase().includes(q) ||
         getReturFullSourceLabel(r.sumberAsal).toLowerCase().includes(q)
     );
-  }, [returList, searchQuery]);
+  }, [scopedReturList, searchQuery]);
 
   const totalNominal = useMemo(
     () => filteredList.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0),
@@ -305,10 +353,12 @@ export function ReturFullModule() {
         selectedCandidate
       );
 
-      const nextList = [syncedItem, ...returList];
+      const freshList = loadReturFullList();
+      const nextList = [syncedItem, ...freshList.filter((item) => item.id !== syncedItem.id)];
       setReturList(nextList);
       saveReturFullList(nextList);
       setSyncVersion((v) => v + 1);
+      clearBackgroundUpdate();
 
       const syncSummary = syncNotes.length > 0 ? ` · Sinkron: ${syncNotes.join('; ')}` : '';
       void recordAuditLog({
@@ -352,10 +402,15 @@ export function ReturFullModule() {
     // Jika faktur manual ternyata cocok dengan Penjualan / Pending / Kredit di sistem, ikut sinkronkan
     const { record: syncedManualItem, syncNotes } = applyReturFullSideEffects(baseManualItem);
 
-    const nextList = [syncedManualItem, ...returList];
+    const freshList = loadReturFullList();
+    const nextList = [
+      syncedManualItem,
+      ...freshList.filter((item) => item.id !== syncedManualItem.id),
+    ];
     setReturList(nextList);
     saveReturFullList(nextList);
     setSyncVersion((v) => v + 1);
+    clearBackgroundUpdate();
 
     const syncSummary = syncNotes.length > 0 ? ` · Sinkron: ${syncNotes.join('; ')}` : '';
     void recordAuditLog({
@@ -377,8 +432,9 @@ export function ReturFullModule() {
 
   const handleDelete = (id: string) => {
     if (!canDeleteData) return;
-    const target = returList.find((item) => item.id === id);
-    const nextList = returList.filter((item) => item.id !== id);
+    const freshList = loadReturFullList();
+    const target = freshList.find((item) => item.id === id) ?? returList.find((item) => item.id === id);
+    const nextList = freshList.filter((item) => item.id !== id);
     setReturList(nextList);
     saveReturFullList(nextList);
 
@@ -659,6 +715,16 @@ export function ReturFullModule() {
         {canEditOperational && (
           <aside className="w-full lg:w-[380px] shrink-0 bg-slate-50/70 p-4 sm:p-5 overflow-y-auto">
             <h3 className="text-sm font-bold text-slate-900 mb-3">Catat Faktur Retur Full</h3>
+
+            <BackgroundSyncBanner
+              visible={hasBackgroundUpdate}
+              onReload={() => {
+                handleCloudSync();
+                clearBackgroundUpdate();
+              }}
+              onDismiss={clearBackgroundUpdate}
+              className="mb-3"
+            />
 
             <div className="inline-flex w-full p-1 bg-slate-200/70 rounded-md mb-4">
               <button

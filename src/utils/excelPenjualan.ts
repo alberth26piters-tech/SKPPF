@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
+import { resolveWilayahForImport } from './branchAccess';
 import { exportStyledExcel } from './excelStyled';
 import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
 import { generateId } from './format';
@@ -61,12 +62,10 @@ function normalizeHeader(raw: string): string {
     .trim();
 }
 
-function parseWilayah(raw: unknown): string {
+function parseWilayah(raw: unknown, divisi?: string): string {
+  const resolved = resolveWilayahForImport(raw, divisi);
+  if (resolved) return resolved;
   const val = String(raw ?? '').trim();
-  if (!val) return 'Poso';
-  const lower = val.toLowerCase();
-  if (lower === 'mw' || lower.includes('morowali')) return 'MW';
-  if (lower.includes('poso')) return 'Poso';
   return val;
 }
 
@@ -143,7 +142,7 @@ export async function parsePenjualanFile(file: File): Promise<ParseResult> {
 
     items.push({
       id: generateId('imp'),
-      posoMw: parseWilayah(posoMwRaw),
+      posoMw: parseWilayah(posoMwRaw, divisi),
       divisi: divisi || '-',
       tglFaktur: parseExcelDateToISO(tglFakturRaw),
       noRekap: noRekap || '-',
@@ -422,7 +421,8 @@ export function parsePenjualanPastedText(rawText: string): ParseResult {
       [posoMwRaw, divisi, tglFakturRaw, noRekap, noFaktur, namaToko, area, jumlahRaw] = cells;
     } else if (cells.length === 7) {
       // 7-column order without Poso/MW: Divisi | Tgl Faktur | No Rekap | No Faktur | Nama Toko | Area | Jumlah
-      posoMwRaw = 'Poso';
+      // Leave posoMwRaw empty so parseWilayah auto-infers from Divisi (e.g., M3 MW -> MW, M1 PS -> Poso)
+      posoMwRaw = '';
       [divisi, tglFakturRaw, noRekap, noFaktur, namaToko, area, jumlahRaw] = cells;
     } else {
       skippedRows += 1;
@@ -446,7 +446,7 @@ export function parsePenjualanPastedText(rawText: string): ParseResult {
 
     items.push({
       id: generateId('imp'),
-      posoMw: parseWilayah(posoMwRaw),
+      posoMw: parseWilayah(posoMwRaw, divisi),
       divisi: divisi.trim() || '-',
       tglFaktur: parseExcelDateToISO(tglFakturRaw),
       noRekap: noRekap.trim() || '-',

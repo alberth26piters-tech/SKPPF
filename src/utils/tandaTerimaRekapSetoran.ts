@@ -463,6 +463,14 @@ export function buildDisplaySetoranPengantaranRows(params: {
       aje: totalAje,
       kas: firstKas,
       ketPending: firstKetPending,
+      ...(first.cabang ? { cabang: first.cabang } : {}),
+      ...(sortedMembers.some((m) => m.isLintasCabang)
+        ? {
+            isLintasCabang: true,
+            cabangAsal: sortedMembers.find((m) => m.cabangAsal)?.cabangAsal,
+            cabangPenyetor: sortedMembers.find((m) => m.cabangPenyetor)?.cabangPenyetor,
+          }
+        : {}),
       isTTRekapGrouped: true,
       isTTRekapGroup: true,
       fakturCount: sortedMembers.length,
@@ -589,6 +597,14 @@ export function distributeSetoranPengantaranToMembers(
       aje: a.aje,
       kas: cleanKas,
       ketPending: a.pending > 0 || pending === 0 ? cleanKetPending : '',
+      ...(groupRow.cabang ? { cabang: groupRow.cabang } : member.cabang ? { cabang: member.cabang } : {}),
+      ...(groupRow.isLintasCabang
+        ? {
+            isLintasCabang: true,
+            cabangAsal: groupRow.cabangAsal,
+            cabangPenyetor: groupRow.cabangPenyetor,
+          }
+        : {}),
       isTTRekapGrouped: true,
       noTandaTerima: cleanNoTT || member.noTandaTerima,
     };
@@ -681,6 +697,7 @@ export function buildGroupedPenagihanCreditCandidates(
       .map((m) => m.noFaktur?.trim())
       .filter((f): f is string => Boolean(f));
 
+    const crossMember = sortedMembers.find((m) => m.isLintasCabang);
     groupedCandidates.push({
       deliveryId: `tt-rekap-pg::${docInfo.groupKey}`,
       divisi: cleanStr(first.divisi) || cleanStr(docInfo.divisi) || '-',
@@ -694,6 +711,13 @@ export function buildGroupedPenagihanCreditCandidates(
       nominalKredit,
       totalDilunasi,
       sisaKredit,
+      cabang: first.cabang,
+      ...(crossMember
+        ? {
+            isLintasCabang: true,
+            cabangAsal: crossMember.cabangAsal,
+          }
+        : {}),
       isTTRekap: true,
       fakturCount: sortedMembers.length,
       memberFakturs,
@@ -722,6 +746,7 @@ export function distributeSetoranPenagihanToMembers(params: {
     sisaSebelumSetor: number;
     saldoAwalPeriode?: string;
     tutupBukuAt?: string;
+    cabang?: import('../data/masterDataStorage').CabangWilayah;
   }[];
   rekapGroupId: string;
   noTandaTerima: string;
@@ -734,6 +759,10 @@ export function distributeSetoranPenagihanToMembers(params: {
   transfer: number;
   cek: number;
   aje: number;
+  cabang?: import('../data/masterDataStorage').CabangWilayah;
+  isLintasCabang?: boolean;
+  cabangAsal?: import('../data/masterDataStorage').CabangWilayah;
+  cabangPenyetor?: import('../data/masterDataStorage').CabangWilayah;
 }): SetoranPenagihanItem[] {
   const sortedMembers = sortByNoRekapAndNoFaktur([...params.members]);
   if (sortedMembers.length === 0) return [];
@@ -824,6 +853,14 @@ export function distributeSetoranPenagihanToMembers(params: {
       noTandaTerima: params.noTandaTerima.trim(),
       isTTRekapGrouped: true,
       rekapGroupId: params.rekapGroupId,
+      ...(params.cabang || m.cabang ? { cabang: params.cabang || m.cabang } : {}),
+      ...(params.isLintasCabang
+        ? {
+            isLintasCabang: true,
+            cabangAsal: params.cabangAsal,
+            cabangPenyetor: params.cabangPenyetor,
+          }
+        : {}),
       ...(m.saldoAwalPeriode ? { saldoAwalPeriode: m.saldoAwalPeriode } : {}),
       ...(m.tutupBukuAt ? { tutupBukuAt: m.tutupBukuAt } : {}),
     };
@@ -992,6 +1029,14 @@ export function buildDisplaySetoranPenagihanRows(
       jumlahDisetor,
       saldoAkhir: sisaSebelumSetor - jumlahDisetor,
       keterangan: firstKet,
+      ...(first.cabang ? { cabang: first.cabang } : {}),
+      ...(sortedMembers.some((m) => m.isLintasCabang)
+        ? {
+            isLintasCabang: true,
+            cabangAsal: sortedMembers.find((m) => m.cabangAsal)?.cabangAsal,
+            cabangPenyetor: sortedMembers.find((m) => m.cabangPenyetor)?.cabangPenyetor,
+          }
+        : {}),
       isTTRekapGrouped: true,
       rekapGroupId,
       isTTRekapGroup: true,
@@ -1056,6 +1101,7 @@ export function expandDisplaySetoranPenagihanRow(
       sisaSebelumSetor: getPenagihanTagihanNominal(m),
       saldoAwalPeriode: m.saldoAwalPeriode,
       tutupBukuAt: m.tutupBukuAt,
+      cabang: m.cabang,
     })),
     rekapGroupId: groupId,
     noTandaTerima: (displayRow.noTandaTerima || displayRow.noFaktur).trim(),
@@ -1068,5 +1114,9 @@ export function expandDisplaySetoranPenagihanRow(
     transfer,
     cek,
     aje,
+    cabang: displayRow.cabang,
+    isLintasCabang: displayRow.isLintasCabang,
+    cabangAsal: displayRow.cabangAsal,
+    cabangPenyetor: displayRow.cabangPenyetor,
   });
 }

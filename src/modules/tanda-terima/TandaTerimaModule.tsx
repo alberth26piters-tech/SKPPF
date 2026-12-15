@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Check,
   CheckCircle2,
   Clock,
@@ -24,6 +25,8 @@ import {
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
 import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
+import { CabangWilayah } from '../../data/masterDataStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadTandaTerimaFromStorage,
@@ -47,6 +50,7 @@ import {
   TandaTerimaExcelRow,
 } from '../../utils/excelExports';
 import { downloadTandaTerimaTemplate } from '../../utils/excelTandaTerima';
+import { isExactBranchMatch, resolveExactRecordCabang } from '../../utils/branchAccess';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { buildInvoiceAllocationMap, normInvoiceKey } from '../../utils/partialInvoice';
 import { AddTandaTerimaDrawer } from './AddTandaTerimaDrawer';
@@ -76,10 +80,11 @@ interface TandaTerimaDocumentGroup {
   fakturList: string[];
   areaList: string[];
   keteranganList: string[];
+  lintasCabangOrigins: CabangWilayah[];
 }
 
 export function TandaTerimaModule() {
-  const { session, canEditOperational, canDeleteData } = useAuth();
+  const { session, canEditOperational, canDeleteData, allowedOperationalBranches } = useAuth();
   const [activeViewTab, setActiveViewTab] = useState<TandaTerimaViewTab>('semua');
   const [items, setItems] = useState<TandaTerimaItem[]>(() => loadTandaTerimaFromStorage());
   const [penjualanRefreshTick, setPenjualanRefreshTick] = useState(0);
@@ -101,6 +106,20 @@ export function TandaTerimaModule() {
 
   // Subtle inline confirmation notice
   const [notice, setNotice] = useState<string | null>(null);
+
+  const refreshFromStorage = useCallback(() => {
+    setItems(loadTandaTerimaFromStorage());
+    setPenjualanRefreshTick((t) => t + 1);
+  }, []);
+
+  useBackgroundSync({
+    isLocked:
+      showAddDrawer ||
+      Boolean(editDrawerNoTT) ||
+      showImportModal ||
+      Boolean(deleteTargetGroup),
+    onBackgroundRefresh: refreshFromStorage,
+  });
 
   const triggerNotice = (message: string) => {
     setNotice(message);
@@ -195,10 +214,29 @@ export function TandaTerimaModule() {
     };
   };
 
-  // Master grouped list: 1 row per unique No Tanda Terima across ALL Tanda Terima
+  // Master grouped list: 1 row per unique No Tanda Terima across scoped branch Tanda Terima
   const allGroupedDocs = useMemo<TandaTerimaDocumentGroup[]>(() => {
     const grouped = new Map<string, TandaTerimaItem[]>();
+    const restrictBranch = allowedOperationalBranches.length < 2;
     items.forEach((row) => {
+      if (restrictBranch) {
+        const parent =
+          (row.penjualanId ? penjualanLookup.byId.get(row.penjualanId) : undefined) ??
+          penjualanLookup.byFaktur.get(normInvoiceKey(row.noFaktur));
+        const rowCabang = row.isLintasCabang
+          ? resolveExactRecordCabang({
+              cabang: row.cabang,
+              divisi: row.divisi,
+            })
+          : resolveExactRecordCabang({
+              posoMw: parent?.posoMw,
+              cabang: row.cabang,
+              divisi: row.divisi,
+            });
+        if (!isExactBranchMatch(rowCabang, allowedOperationalBranches)) {
+          return;
+        }
+      }
       const rawNo = (row.noTandaTerima || '').trim();
       const key = normInvoiceKey(rawNo) || `row-${row.id}`;
       const list = grouped.get(key) ?? [];
@@ -219,6 +257,7 @@ export function TandaTerimaModule() {
       const fakturList: string[] = [];
       const areaSet = new Set<string>();
       const ketList: string[] = [];
+      const lintasOriginSet = new Set<CabangWilayah>();
 
       groupRows.forEach((row) => {
         const done = isRowEffectivelySelesai(row);
@@ -247,6 +286,11 @@ export function TandaTerimaModule() {
         if (ar && ar !== '-') areaSet.add(ar);
         const kt = (row.keterangan || '').trim();
         if (kt) ketList.push(kt);
+        if (row.isLintasCabang) {
+          const origin: CabangWilayah =
+            row.cabangAsal ?? (row.cabang === 'MW' ? 'PS' : 'MW');
+          lintasOriginSet.add(origin);
+        }
       });
 
       const belumSelesaiCount = groupRows.length - selesaiCount;
@@ -275,6 +319,7 @@ export function TandaTerimaModule() {
         fakturList,
         areaList: Array.from(areaSet),
         keteranganList: ketList,
+        lintasCabangOrigins: Array.from(lintasOriginSet),
       });
     });
 
@@ -286,7 +331,14 @@ export function TandaTerimaModule() {
         sensitivity: 'base',
       });
     });
-  }, [items, penjualanLookup, penjualanStoreLookup, allocationById, allocationByFaktur]);
+  }, [
+    items,
+    penjualanLookup,
+    penjualanStoreLookup,
+    allocationById,
+    allocationByFaktur,
+    allowedOperationalBranches,
+  ]);
 
   const allUnfinishedGroups = useMemo(
     () => allGroupedDocs.filter((grp) => grp.belumSelesaiCount > 0),
@@ -302,11 +354,16 @@ export function TandaTerimaModule() {
       const jenisText =
         grp.jenisTT === 'REKAP' ? 'tanda terima rekap' : 'tanda terima faktur';
       const statusText = grp.belumSelesaiCount === 0 ? 'selesai' : 'belum selesai';
+      const lintasText =
+        grp.lintasCabangOrigins.length > 0
+          ? `lintas cabang ${grp.lintasCabangOrigins.map((o) => `faktur ${o}`).join(' ')}`
+          : '';
       return (
         grp.noTandaTerima.toLowerCase().includes(q) ||
         grp.divisi.toLowerCase().includes(q) ||
         jenisText.includes(q) ||
         statusText.includes(q) ||
+        lintasText.toLowerCase().includes(q) ||
         grp.rekapList.some((r) => r.toLowerCase().includes(q)) ||
         grp.storeList.some((s) => s.toLowerCase().includes(q)) ||
         grp.originalStoreList.some((s) => s.toLowerCase().includes(q)) ||
@@ -381,7 +438,8 @@ export function TandaTerimaModule() {
   };
 
   const handleSaveNewTandaTerima = (newEntries: TandaTerimaItem[]) => {
-    const updated = [...newEntries, ...items];
+    const latestAll = loadTandaTerimaFromStorage();
+    const updated = [...newEntries, ...latestAll];
     saveTandaTerimaToStorage(updated);
 
     // Sync any rows checked `Selesai` directly during Form ADD onto parent skppf_penjualan & sibling TT rows
@@ -497,7 +555,8 @@ export function TandaTerimaModule() {
     if (!canDeleteData || !deleteTargetGroup) return;
 
     const idsToDelete = new Set(deleteTargetGroup.rows.map((r) => r.id));
-    const remainingItems = items.filter((r) => !idsToDelete.has(r.id));
+    const latestAll = loadTandaTerimaFromStorage();
+    const remainingItems = latestAll.filter((r) => !idsToDelete.has(r.id));
     saveTandaTerimaToStorage(remainingItems);
 
     // Release parent isTTLocked for any invoice in this deleted TT that has NO other confirmed TT rows left
@@ -916,6 +975,15 @@ export function TandaTerimaModule() {
                                     Tanda Terima Faktur
                                   </span>
                                 )}
+                                {grp.lintasCabangOrigins.map((origin) => (
+                                  <span
+                                    key={origin}
+                                    className="inline-flex items-center gap-1 rounded bg-violet-50 border border-violet-200 px-2 py-0.5 text-[10px] font-semibold text-violet-800 whitespace-nowrap"
+                                  >
+                                    <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
+                                    Lintas Cabang (Faktur {origin})
+                                  </span>
+                                ))}
                                 {grp.jenisTT === 'REKAP' && grp.rekapList.length > 0 && (
                                   <span className="font-mono font-semibold text-slate-800">
                                     No Rekap: {grp.rekapList.slice(0, 2).join(', ')}

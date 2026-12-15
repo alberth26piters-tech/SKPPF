@@ -1,9 +1,15 @@
 import { FormEvent, useMemo, useState } from 'react';
 import { Plus, Truck, X } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
+import {
+  cabangToPosoMwLabel,
+  inferCabangFromDivisi,
+  normalizeCabangWilayah,
+} from '../../utils/branchAccess';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
 import {
   getActiveKanvasParents,
@@ -18,8 +24,22 @@ interface AddPenjualanModalProps {
 }
 
 export function AddPenjualanModal({ masterDivisi, onClose, onAdd }: AddPenjualanModalProps) {
+  const { allowedImportBranches, homebaseCabang } = useAuth();
+  const allowedWilayahOptions = useMemo(
+    () =>
+      WILAYAH_OPTIONS.filter((opt) => {
+        const norm = normalizeCabangWilayah(opt);
+        return norm !== null && allowedImportBranches.includes(norm);
+      }),
+    [allowedImportBranches]
+  );
   const divisiOptions = masterDivisi ?? loadMasterDivisi();
-  const [posoMw, setPosoMw] = useState<string>('Poso');
+  const [posoMw, setPosoMw] = useState<string>(() => {
+    if (allowedImportBranches.length === 1) {
+      return cabangToPosoMwLabel(allowedImportBranches[0]);
+    }
+    return homebaseCabang === 'MW' ? 'MW' : 'Poso';
+  });
   const [divisi, setDivisi] = useState(divisiOptions[0] ?? '');
   const [tglFaktur, setTglFaktur] = useState(getTodayISO());
   const [noRekap, setNoRekap] = useState('');
@@ -127,11 +147,13 @@ export function AddPenjualanModal({ masterDivisi, onClose, onAdd }: AddPenjualan
                 onChange={(e) => setPosoMw(e.target.value)}
                 className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
               >
-                {WILAYAH_OPTIONS.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt === 'MW' ? 'MW (Morowali)' : opt}
-                  </option>
-                ))}
+                {(allowedWilayahOptions.length > 0 ? allowedWilayahOptions : WILAYAH_OPTIONS).map(
+                  (opt) => (
+                    <option key={opt} value={opt}>
+                      {opt === 'MW' ? 'MW (Morowali)' : opt}
+                    </option>
+                  )
+                )}
               </select>
             </div>
 
@@ -142,7 +164,14 @@ export function AddPenjualanModal({ masterDivisi, onClose, onAdd }: AddPenjualan
               <select
                 id="add-divisi"
                 value={divisi}
-                onChange={(e) => setDivisi(e.target.value)}
+                onChange={(e) => {
+                  const nextDiv = e.target.value;
+                  setDivisi(nextDiv);
+                  const inferred = inferCabangFromDivisi(nextDiv);
+                  if (inferred && allowedImportBranches.includes(inferred)) {
+                    setPosoMw(cabangToPosoMwLabel(inferred));
+                  }
+                }}
                 className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
               >
                 <option value="">-- Pilih Divisi --</option>

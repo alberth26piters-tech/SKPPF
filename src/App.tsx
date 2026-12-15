@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, X } from 'lucide-react';
+import { ChangeOwnPasswordModal } from './components/ChangeOwnPasswordModal';
 import { Header } from './components/Header';
 import { LoginScreen } from './components/LoginScreen';
 import { Sidebar } from './components/Sidebar';
@@ -60,11 +62,20 @@ export default function App() {
   const [focusedSetoranGroupKey, setFocusedSetoranGroupKey] = useState<string | null>(null);
   const [companyName, setCompanyName] = useState<string>(() => loadCompanyName());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
+  const [passwordToast, setPasswordToast] = useState<string | null>(null);
+  const passwordToastTimerRef = useRef<number | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() =>
     loadSidebarCollapsed()
   );
-  const [cloudSyncVersion, setCloudSyncVersion] = useState(0);
-  const pendingCloudRefreshRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (passwordToastTimerRef.current !== null) {
+        window.clearTimeout(passwordToastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     document.title = `SKPPF - ${companyName}`;
@@ -106,47 +117,21 @@ export default function App() {
 
   // Redirect user automatically if active menu is outside their role's allowed menus
   useEffect(() => {
-    if (session && !canAccessMenu(activeMenu, session.role)) {
+    if (session && !canAccessMenu(activeMenu, session.role, session.accessConfig)) {
       setActiveMenu('beranda');
     }
   }, [session, activeMenu]);
 
-  // Listen to real-time updates from Firestore and refresh active view safely
+  // Silent background company name sync ONLY — NEVER remount active modules or reset open forms/modals!
   useEffect(() => {
-    const isUserActivelyEditing = (): boolean => {
-      const el = document.activeElement;
-      if (!el) return false;
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return true;
-      if (el.closest('[role="dialog"]')) return true;
-      return false;
-    };
-
     const handleCloudSync = () => {
-      setCompanyName(loadCompanyName());
-      if (isUserActivelyEditing()) {
-        pendingCloudRefreshRef.current = true;
-      } else {
-        setCloudSyncVersion((v) => v + 1);
-      }
-    };
-
-    const handleFocusOut = () => {
-      if (!pendingCloudRefreshRef.current) return;
-      window.setTimeout(() => {
-        if (!pendingCloudRefreshRef.current) return;
-        if (!isUserActivelyEditing()) {
-          pendingCloudRefreshRef.current = false;
-          setCloudSyncVersion((v) => v + 1);
-        }
-      }, 150);
+      const nextName = loadCompanyName();
+      setCompanyName((prev) => (prev === nextName ? prev : nextName));
     };
 
     window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-    document.addEventListener('focusout', handleFocusOut);
     return () => {
       window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-      document.removeEventListener('focusout', handleFocusOut);
     };
   }, []);
 
@@ -166,12 +151,8 @@ export default function App() {
   };
 
   const handleSelectMenu = (menu: MenuKey) => {
-    if (!canAccessMenu(menu, session.role)) {
+    if (!canAccessMenu(menu, session.role, session.accessConfig)) {
       return;
-    }
-    if (pendingCloudRefreshRef.current) {
-      pendingCloudRefreshRef.current = false;
-      setCloudSyncVersion((v) => v + 1);
     }
     if (menu !== 'faktur-pending') {
       setFocusedPendingFaktur('');
@@ -194,8 +175,21 @@ export default function App() {
 
   const handleLogout = () => {
     setMobileMenuOpen(false);
+    setChangePasswordOpen(false);
+    setPasswordToast(null);
     setActiveMenu('beranda');
     logout();
+  };
+
+  const handlePasswordChangedSuccess = () => {
+    setPasswordToast('Password berhasil diperbarui');
+    if (passwordToastTimerRef.current !== null) {
+      window.clearTimeout(passwordToastTimerRef.current);
+    }
+    passwordToastTimerRef.current = window.setTimeout(() => {
+      setPasswordToast(null);
+      passwordToastTimerRef.current = null;
+    }, 4500);
   };
 
   const renderActiveModule = () => {
@@ -265,6 +259,7 @@ export default function App() {
       <Header
         companyName={companyName}
         session={session}
+        onOpenChangePassword={() => setChangePasswordOpen(true)}
         onLogout={handleLogout}
         onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
         isSidebarCollapsed={isSidebarCollapsed}
@@ -274,6 +269,8 @@ export default function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <Sidebar
           activeMenu={activeMenu}
+          userRole={session.role}
+          accessConfig={session.accessConfig}
           canEditOperational={canEditOperational}
           canManageUsers={canManageUsers}
           onSelectMenu={handleSelectMenu}
@@ -286,20 +283,41 @@ export default function App() {
         {/* Panel Kanan (Area Preview / Konten Utama) */}
         <main className="flex-1 min-w-0 min-h-0 p-3 sm:p-4 overflow-y-auto overflow-x-hidden flex flex-col">
           <div
-            key={
-              activeMenu === 'setup' ||
-              activeMenu === 'manajemen-user' ||
-              activeMenu === 'history-edit' ||
-              activeMenu === 'tutup-buku'
-                ? activeMenu
-                : `v-${cloudSyncVersion}`
-            }
+            key={activeMenu}
             className="flex-1 min-h-full w-full max-w-full min-w-0 overflow-x-hidden bg-white border border-slate-300 rounded-lg flex flex-col"
           >
             {renderActiveModule()}
           </div>
         </main>
       </div>
+
+      {/* Modal Ganti Password Mandiri (tidak mengganggu state form aktif) */}
+      <ChangeOwnPasswordModal
+        open={changePasswordOpen}
+        session={session}
+        onClose={() => setChangePasswordOpen(false)}
+        onSuccess={handlePasswordChangedSuccess}
+      />
+
+      {/* Notifikasi Sukses Mengambang */}
+      {passwordToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-50 flex items-center gap-2.5 px-4 py-3 bg-emerald-700 text-white text-xs font-semibold rounded-lg shadow-xl border border-emerald-800"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{passwordToast}</span>
+          <button
+            type="button"
+            onClick={() => setPasswordToast(null)}
+            aria-label="Tutup notifikasi"
+            className="ml-1 p-0.5 text-emerald-100 hover:text-white cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

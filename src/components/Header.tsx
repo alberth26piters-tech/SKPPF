@@ -1,9 +1,19 @@
-import { Building2, LogOut, Menu as MenuIcon, Shield, ShieldCheck, UserCog } from 'lucide-react';
-import { AuthSession, UserRole } from '../types/auth';
+import {
+  Building2,
+  KeyRound,
+  LogOut,
+  MapPin,
+  Menu as MenuIcon,
+  Shield,
+  ShieldCheck,
+  UserCog,
+} from 'lucide-react';
+import { AuthSession, resolveUserAccessConfig, UserRole } from '../types/auth';
 
 interface HeaderProps {
   companyName: string;
   session: AuthSession;
+  onOpenChangePassword: () => void;
   onLogout: () => void;
   onToggleMobileMenu: () => void;
   isSidebarCollapsed: boolean;
@@ -33,12 +43,26 @@ function renderRoleIcon(role: UserRole) {
 export function Header({
   companyName,
   session,
+  onOpenChangePassword,
   onLogout,
   onToggleMobileMenu,
   isSidebarCollapsed,
   onExpandSidebar,
 }: HeaderProps) {
   const badgeClass = getRoleBadgeClass(session.role);
+  const access = resolveUserAccessConfig(session);
+  const branchBadgeLabel =
+    session.role === 'Administrator' || access.homebaseCabang === 'ALL'
+      ? 'Semua Cabang'
+      : access.homebaseCabang === 'PS'
+        ? 'Poso (PS)'
+        : 'Morowali (MW)';
+  const branchBadgeClass =
+    session.role === 'Administrator' || access.homebaseCabang === 'ALL'
+      ? 'bg-slate-100 text-slate-700 border-slate-300'
+      : access.homebaseCabang === 'PS'
+        ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+        : 'bg-teal-50 text-teal-800 border-teal-200';
 
   return (
     <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 shrink-0">
@@ -83,11 +107,17 @@ export function Header({
         {/* Active User & Logout */}
         <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
           <div className="text-right min-w-0 hidden sm:block">
-            <div className="text-xs font-semibold text-slate-900 leading-tight truncate max-w-[180px]">
+            <div className="text-xs font-semibold text-slate-900 leading-tight truncate max-w-[200px]">
               {session.namaLengkap}
             </div>
-            <div className="flex items-center justify-end gap-1.5 mt-0.5">
+            <div className="flex items-center justify-end gap-1.5 mt-0.5 flex-wrap">
               <span className="text-[11px] font-mono text-slate-500">@{session.username}</span>
+              <span
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border leading-none ${branchBadgeClass}`}
+              >
+                <MapPin className="w-2.5 h-2.5" />
+                {branchBadgeLabel}
+              </span>
               <span
                 className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border leading-none ${badgeClass}`}
               >
@@ -98,11 +128,21 @@ export function Header({
           </div>
 
           <span
-            className={`sm:hidden inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border ${badgeClass}`}
+            className={`sm:hidden inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border ${branchBadgeClass}`}
           >
-            {renderRoleIcon(session.role)}
-            {session.role}
+            {branchBadgeLabel}
           </span>
+
+          <button
+            type="button"
+            onClick={onOpenChangePassword}
+            title={`Ganti password akun ${session.username}`}
+            aria-label="Ganti Password"
+            className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50/80 hover:bg-blue-100 border border-blue-200 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">Ganti Password</span>
+          </button>
 
           <button
             type="button"

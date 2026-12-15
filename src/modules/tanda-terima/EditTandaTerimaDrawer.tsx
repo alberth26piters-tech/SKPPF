@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -14,14 +14,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import { FreeTextAutocompleteInput } from '../../components/FreeTextAutocompleteInput';
 import { useAuth } from '../../context/AuthContext';
+import { CabangWilayah } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadAllKnownStoreNames,
+  loadTandaTerimaFromStorage,
   saveTandaTerimaToStorage,
   syncTandaTerimaStoreNamesToDownstream,
 } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogService';
 import {
   buildTTLockedInvoiceLookup,
@@ -37,6 +41,7 @@ import {
   JenisTandaTerima,
   TandaTerimaItem,
 } from '../../types/tandaTerima';
+import { isBranchInAllowedList, resolveRecordCabang } from '../../utils/branchAccess';
 import { formatDateDDMMYYYY, formatNominal, generateId } from '../../utils/format';
 import { normInvoiceKey } from '../../utils/partialInvoice';
 import { SearchableSelect, SelectOption } from './SearchableSelect';
@@ -67,6 +72,10 @@ interface EditableTTRow {
   isConfirmedSelesai: boolean;
   confirmedSelesaiAt?: string;
   confirmedSelesaiBy?: string;
+  cabang?: CabangWilayah;
+  isLintasCabang?: boolean;
+  cabangAsal?: CabangWilayah;
+  cabangPembuat?: CabangWilayah;
   originalRow?: TandaTerimaItem;
 }
 
@@ -89,12 +98,28 @@ export function EditTandaTerimaDrawer({
   onClose,
   onSaved,
 }: EditTandaTerimaDrawerProps) {
-  const { session, canDeleteData } = useAuth();
+  const {
+    session,
+    canDeleteData,
+    allowedOperationalBranches,
+    homebaseCabang,
+    canCrossBranchSetoran,
+  } = useAuth();
+  const canToggleCrossBranch =
+    canCrossBranchSetoran && allowedOperationalBranches.length === 1;
+  const creatorCabang: CabangWilayah =
+    homebaseCabang !== 'ALL'
+      ? homebaseCabang
+      : allowedOperationalBranches[0] ?? 'PS';
+  const otherBranchLabel = creatorCabang === 'PS' ? 'Morowali (MW)' : 'Poso (PS)';
+
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
+  const [snapshotAllTT, setSnapshotAllTT] = useState<TandaTerimaItem[]>(() => allItems);
   const [knownStoreNames, setKnownStoreNames] = useState<string[]>([]);
 
   const [mode, setMode] = useState<JenisTandaTerima>('REKAP');
   const [detectedInitialMode, setDetectedInitialMode] = useState<JenisTandaTerima>('REKAP');
+  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(false);
   const [noTandaTerima, setNoTandaTerima] = useState<string>('');
   const [tglTandaTerima, setTglTandaTerima] = useState<string>('');
   const [headerNamaToko, setHeaderNamaToko] = useState<string>('');
@@ -106,82 +131,109 @@ export function EditTandaTerimaDrawer({
   const [feedbackMsg, setFeedbackMsg] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
 
-  // Load all rows belonging to targetNoTandaTerima whenever drawer opens
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: open,
+    onBackgroundRefresh: () => {},
+  });
+
+  const loadSnapshotForTarget = useCallback(
+    (targetNo: string) => {
+      const latestPenjualan = loadPenjualanFromStorage();
+      const latestAllTT = loadTandaTerimaFromStorage();
+      setPenjualanList(latestPenjualan);
+      setSnapshotAllTT(latestAllTT);
+      setKnownStoreNames(loadAllKnownStoreNames());
+
+      const targetKey = normInvoiceKey(targetNo);
+      const matchingRows = latestAllTT.filter(
+        (row) => normInvoiceKey(row.noTandaTerima) === targetKey
+      );
+
+      const penjualanById = new Map<string, PenjualanItem>();
+      const penjualanByFaktur = new Map<string, PenjualanItem>();
+      latestPenjualan.forEach((inv) => {
+        penjualanById.set(inv.id, inv);
+        const fk = normInvoiceKey(inv.noFaktur);
+        if (fk && fk !== '-' && !penjualanByFaktur.has(fk)) {
+          penjualanByFaktur.set(fk, inv);
+        }
+      });
+
+      const detected = detectTandaTerimaJenis(matchingRows);
+      setDetectedInitialMode(detected);
+      setMode(detected);
+      setOriginalGroupRows(matchingRows);
+      setNoTandaTerima(matchingRows[0]?.noTandaTerima ?? targetNo);
+      setTglTandaTerima(matchingRows[0]?.tglTandaTerima ?? '');
+      setHeaderNamaToko(matchingRows[0]?.namaToko ?? '');
+
+      const initialDrafts: EditableTTRow[] = matchingRows.map((row) => {
+        const fk = normInvoiceKey(row.noFaktur);
+        const parent =
+          (row.penjualanId ? penjualanById.get(row.penjualanId) : undefined) ??
+          (fk ? penjualanByFaktur.get(fk) : undefined);
+        const effectiveConfirmed =
+          isTandaTerimaConfirmedSelesai(row) ||
+          (parent ? isPenjualanTTLocked(parent) : false);
+
+        return {
+          id: row.id,
+          isNew: false,
+          divisi: row.divisi || parent?.divisi || '-',
+          tglFaktur: row.tglFaktur || parent?.tglFaktur || '',
+          noRekap: row.noRekap || parent?.noRekap || '-',
+          noFaktur: row.noFaktur,
+          namaToko: row.namaToko,
+          namaTokoAsli: row.namaTokoAsli || parent?.namaToko,
+          area: row.area || parent?.area || '-',
+          jumlahFaktur: parent
+            ? Math.max(0, Number(parent.jumlah) || 0)
+            : Math.max(0, Number(row.jumlahFaktur) || 0),
+          jumlahManual: Math.max(0, Number(row.jumlahManual) || 0),
+          keterangan: row.keterangan || '',
+          penjualanId: row.penjualanId || parent?.id,
+          source: row.source,
+          isConfirmedSelesai: effectiveConfirmed,
+          confirmedSelesaiAt: row.confirmedSelesaiAt || parent?.confirmedSelesaiAt,
+          confirmedSelesaiBy: row.confirmedSelesaiBy || parent?.confirmedSelesaiBy,
+          cabang: row.cabang,
+          isLintasCabang: row.isLintasCabang,
+          cabangAsal: row.cabangAsal,
+          cabangPembuat: row.cabangPembuat,
+          originalRow: row,
+        };
+      });
+
+      setAllowCrossBranch(matchingRows.some((r) => r.isLintasCabang));
+      setDraftRows(initialDrafts);
+      setAddFakturPickerValue('');
+      setAddRekapPickerValue('');
+      setFeedbackMsg('');
+      setErrorMsg('');
+      markSynced();
+    },
+    [markSynced]
+  );
+
+  // Load rows ONCE when drawer opens or target changes — NEVER reset draft on background cloud sync!
   useEffect(() => {
     if (!open || !targetNoTandaTerima) return;
+    loadSnapshotForTarget(targetNoTandaTerima);
+  }, [open, targetNoTandaTerima, loadSnapshotForTarget]);
 
-    const latestPenjualan = loadPenjualanFromStorage();
-    setPenjualanList(latestPenjualan);
+  const handleManualReloadCandidates = () => {
+    setPenjualanList(loadPenjualanFromStorage());
+    setSnapshotAllTT(loadTandaTerimaFromStorage());
     setKnownStoreNames(loadAllKnownStoreNames());
-
-    const targetKey = normInvoiceKey(targetNoTandaTerima);
-    const matchingRows = allItems.filter(
-      (row) => normInvoiceKey(row.noTandaTerima) === targetKey
-    );
-
-    const penjualanById = new Map<string, PenjualanItem>();
-    const penjualanByFaktur = new Map<string, PenjualanItem>();
-    latestPenjualan.forEach((inv) => {
-      penjualanById.set(inv.id, inv);
-      const fk = normInvoiceKey(inv.noFaktur);
-      if (fk && fk !== '-' && !penjualanByFaktur.has(fk)) {
-        penjualanByFaktur.set(fk, inv);
-      }
-    });
-
-    const detected = detectTandaTerimaJenis(matchingRows);
-    setDetectedInitialMode(detected);
-    setMode(detected);
-    setOriginalGroupRows(matchingRows);
-    setNoTandaTerima(matchingRows[0]?.noTandaTerima ?? targetNoTandaTerima);
-    setTglTandaTerima(matchingRows[0]?.tglTandaTerima ?? '');
-    setHeaderNamaToko(matchingRows[0]?.namaToko ?? '');
-
-    const initialDrafts: EditableTTRow[] = matchingRows.map((row) => {
-      const fk = normInvoiceKey(row.noFaktur);
-      const parent =
-        (row.penjualanId ? penjualanById.get(row.penjualanId) : undefined) ??
-        (fk ? penjualanByFaktur.get(fk) : undefined);
-      const effectiveConfirmed =
-        isTandaTerimaConfirmedSelesai(row) ||
-        (parent ? isPenjualanTTLocked(parent) : false);
-
-      return {
-        id: row.id,
-        isNew: false,
-        divisi: row.divisi || parent?.divisi || '-',
-        tglFaktur: row.tglFaktur || parent?.tglFaktur || '',
-        noRekap: row.noRekap || parent?.noRekap || '-',
-        noFaktur: row.noFaktur,
-        namaToko: row.namaToko,
-        namaTokoAsli: row.namaTokoAsli || parent?.namaToko,
-        area: row.area || parent?.area || '-',
-        jumlahFaktur: parent
-          ? Math.max(0, Number(parent.jumlah) || 0)
-          : Math.max(0, Number(row.jumlahFaktur) || 0),
-        jumlahManual: Math.max(0, Number(row.jumlahManual) || 0),
-        keterangan: row.keterangan || '',
-        penjualanId: row.penjualanId || parent?.id,
-        source: row.source,
-        isConfirmedSelesai: effectiveConfirmed,
-        confirmedSelesaiAt: row.confirmedSelesaiAt || parent?.confirmedSelesaiAt,
-        confirmedSelesaiBy: row.confirmedSelesaiBy || parent?.confirmedSelesaiBy,
-        originalRow: row,
-      };
-    });
-
-    setDraftRows(initialDrafts);
-    setAddFakturPickerValue('');
-    setAddRekapPickerValue('');
-    setFeedbackMsg('');
-    setErrorMsg('');
-  }, [open, targetNoTandaTerima, allItems]);
+    markSynced();
+    setFeedbackMsg('Daftar faktur susulan & referensi berhasil dimuat ulang tanpa menghapus draft.');
+  };
 
   // All TT items OUTSIDE the currently edited group (used to calculate accurate cumulative allocation)
   const otherTandaTerimaItems = useMemo(() => {
     const originalIdSet = new Set(originalGroupRows.map((r) => r.id));
-    return allItems.filter((item) => !originalIdSet.has(item.id));
-  }, [allItems, originalGroupRows]);
+    return snapshotAllTT.filter((item) => !originalIdSet.has(item.id));
+  }, [snapshotAllTT, originalGroupRows]);
 
   // Sum of manual amounts from OTHER TTs keyed by penjualanId & normalized noFaktur
   const otherManualByKey = useMemo(() => {
@@ -250,9 +302,9 @@ export function EditTandaTerimaDrawer({
     () =>
       buildTTLockedInvoiceLookup({
         penjualanList,
-        tandaTerimaList: allItems,
+        tandaTerimaList: snapshotAllTT,
       }),
-    [penjualanList, allItems]
+    [penjualanList, snapshotAllTT]
   );
 
   // Keys already present inside current draftRows
@@ -267,16 +319,34 @@ export function EditTandaTerimaDrawer({
     return { pids, fks };
   }, [draftRows]);
 
-  // Invoices eligible to be added as follow-up rows (NOT TT-locked, NOT already in this TT)
+  // Invoices eligible to be added as follow-up rows (NOT TT-locked, NOT already in this TT, within branch scope unless cross-branch enabled)
   const addableInvoices = useMemo(() => {
+    const restrictBranch =
+      allowedOperationalBranches.length < 2 && !(allowCrossBranch && canCrossBranchSetoran);
     return penjualanList.filter((inv) => {
+      if (restrictBranch) {
+        const invCabang = resolveRecordCabang({
+          posoMw: inv.posoMw,
+          divisi: inv.divisi,
+        });
+        if (!isBranchInAllowedList(invCabang, allowedOperationalBranches)) {
+          return false;
+        }
+      }
       if (isInvoiceTTLocked(inv, lockedLookup)) return false;
       if (existingDraftKeys.pids.has(inv.id)) return false;
       const fk = normInvoiceKey(inv.noFaktur);
       if (fk && fk !== '-' && existingDraftKeys.fks.has(fk)) return false;
       return true;
     });
-  }, [penjualanList, lockedLookup, existingDraftKeys]);
+  }, [
+    penjualanList,
+    lockedLookup,
+    existingDraftKeys,
+    allowedOperationalBranches,
+    allowCrossBranch,
+    canCrossBranchSetoran,
+  ]);
 
   const getAvailableSisaForPenjualan = (inv: PenjualanItem): number => {
     const fk = normInvoiceKey(inv.noFaktur);
@@ -291,17 +361,21 @@ export function EditTandaTerimaDrawer({
   const addFakturOptions: SelectOption[] = useMemo(() => {
     return addableInvoices.map((inv) => {
       const sisa = getAvailableSisaForPenjualan(inv);
+      const invCabang = resolveRecordCabang({ posoMw: inv.posoMw, divisi: inv.divisi });
+      const isCross =
+        allowedOperationalBranches.length === 1 &&
+        !allowedOperationalBranches.includes(invCabang);
       return {
         value: inv.id,
-        label: `${inv.noFaktur} — ${inv.namaToko}`,
-        sublabel: `${inv.divisi} · Sisa Rp ${formatNominal(sisa)}`,
+        label: `${inv.noFaktur} — ${inv.namaToko}${isCross ? ` [Faktur ${invCabang}]` : ''}`,
+        sublabel: `${inv.divisi} · Sisa Rp ${formatNominal(sisa)}${isCross ? ` · Lintas Cabang (${invCabang})` : ''}`,
       };
     });
-  }, [addableInvoices, otherManualByKey]);
+  }, [addableInvoices, otherManualByKey, allowedOperationalBranches]);
 
   // Picker options for REKAP mode
   const addRekapOptions: SelectOption[] = useMemo(() => {
-    const map = new Map<string, { count: number; stores: string[] }>();
+    const map = new Map<string, { count: number; stores: string[]; crossOrigin?: CabangWilayah }>();
     addableInvoices.forEach((inv) => {
       const key = inv.noRekap?.trim() || '-';
       if (!map.has(key)) map.set(key, { count: 0, stores: [] });
@@ -309,15 +383,21 @@ export function EditTandaTerimaDrawer({
       entry.count += 1;
       const s = inv.namaToko.trim();
       if (s && !entry.stores.includes(s)) entry.stores.push(s);
+      if (allowedOperationalBranches.length === 1) {
+        const invCab = resolveRecordCabang({ posoMw: inv.posoMw, divisi: inv.divisi });
+        if (!allowedOperationalBranches.includes(invCab)) {
+          entry.crossOrigin = invCab;
+        }
+      }
     });
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b, 'id'))
       .map(([noRekap, info]) => ({
         value: noRekap,
         label: noRekap,
-        sublabel: `${info.stores.length === 1 ? info.stores[0] : `${info.stores.length} toko`} · +${info.count} faktur tersisa`,
+        sublabel: `${info.stores.length === 1 ? info.stores[0] : `${info.stores.length} toko`} · +${info.count} faktur tersisa${info.crossOrigin ? ` · [Faktur ${info.crossOrigin}]` : ''}`,
       }));
-  }, [addableInvoices]);
+  }, [addableInvoices, allowedOperationalBranches]);
 
   const handleToggleMode = () => {
     const nextMode: JenisTandaTerima = mode === 'REKAP' ? 'FAKTUR' : 'REKAP';
@@ -337,6 +417,10 @@ export function EditTandaTerimaDrawer({
 
     const sisa = getAvailableSisaForPenjualan(inv);
     const defaultStore = headerNamaToko.trim() || inv.namaToko.trim();
+    const sourceCabang = resolveRecordCabang({ posoMw: inv.posoMw, divisi: inv.divisi });
+    const isCrossBranch =
+      allowedOperationalBranches.length === 1 &&
+      !allowedOperationalBranches.includes(sourceCabang);
 
     setDraftRows((prev) => [
       ...prev,
@@ -356,6 +440,14 @@ export function EditTandaTerimaDrawer({
         penjualanId: inv.id,
         source: 'penjualan',
         isConfirmedSelesai: false,
+        cabang: isCrossBranch ? creatorCabang : sourceCabang,
+        ...(isCrossBranch
+          ? {
+              isLintasCabang: true,
+              cabangAsal: sourceCabang,
+              cabangPembuat: creatorCabang,
+            }
+          : {}),
       },
     ]);
     setFeedbackMsg(`Faktur susulan ${inv.noFaktur} (${inv.namaToko}) ditambahkan ke daftar.`);
@@ -376,6 +468,10 @@ export function EditTandaTerimaDrawer({
     const defaultStore = headerNamaToko.trim();
     const additions: EditableTTRow[] = matching.map((inv) => {
       const sisa = getAvailableSisaForPenjualan(inv);
+      const sourceCabang = resolveRecordCabang({ posoMw: inv.posoMw, divisi: inv.divisi });
+      const isCrossBranch =
+        allowedOperationalBranches.length === 1 &&
+        !allowedOperationalBranches.includes(sourceCabang);
       return {
         id: generateId('tt'),
         isNew: true,
@@ -392,6 +488,14 @@ export function EditTandaTerimaDrawer({
         penjualanId: inv.id,
         source: 'penjualan',
         isConfirmedSelesai: false,
+        cabang: isCrossBranch ? creatorCabang : sourceCabang,
+        ...(isCrossBranch
+          ? {
+              isLintasCabang: true,
+              cabangAsal: sourceCabang,
+              cabangPembuat: creatorCabang,
+            }
+          : {}),
       };
     });
 
@@ -562,10 +666,25 @@ export function EditTandaTerimaDrawer({
         confirmedSelesaiBy: effectiveSelesai
           ? row.confirmedSelesaiBy || actorName
           : undefined,
+        cabang:
+          row.cabang ??
+          base?.cabang ??
+          resolveRecordCabang({
+            divisi: row.divisi,
+            fallback: homebaseCabang === 'MW' ? 'MW' : 'PS',
+          }),
+        ...(row.isLintasCabang || base?.isLintasCabang
+          ? {
+              isLintasCabang: true,
+              cabangAsal: row.cabangAsal ?? base?.cabangAsal,
+              cabangPembuat: row.cabangPembuat ?? base?.cabangPembuat ?? creatorCabang,
+            }
+          : {}),
       };
     });
 
-    // Build next complete skppf_tanda_terima array preserving order of untouched rows
+    // Build next complete skppf_tanda_terima array merged safely against latest storage
+    const latestAllFromStorage = loadTandaTerimaFromStorage();
     const originalIdSet = new Set(originalGroupRows.map((r) => r.id));
     const finalizedById = new Map<string, TandaTerimaItem>();
     finalizedGroupRows.forEach((r) => finalizedById.set(r.id, r));
@@ -573,7 +692,7 @@ export function EditTandaTerimaDrawer({
     const updatedExisting: TandaTerimaItem[] = [];
     const insertedIds = new Set<string>();
 
-    allItems.forEach((item) => {
+    latestAllFromStorage.forEach((item) => {
       if (!originalIdSet.has(item.id)) {
         updatedExisting.push(item);
         return;
@@ -724,6 +843,13 @@ export function EditTandaTerimaDrawer({
           </datalist>
 
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            <BackgroundSyncBanner
+              visible={hasBackgroundUpdate}
+              onReload={handleManualReloadCandidates}
+              onDismiss={markSynced}
+              message="Ada pembaruan data baru dari perangkat lain di latar belakang. Draft edit Tanda Terima Anda tetap aman."
+            />
+
             {errorMsg && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
                 {errorMsg}
@@ -854,12 +980,26 @@ export function EditTandaTerimaDrawer({
               </div>
 
               {/* Tambah Faktur Susulan (berdasarkan Mode aktif) */}
-              <div className="pt-3 border-t border-slate-200">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 mb-1.5">
-                  <Plus className="w-3.5 h-3.5 text-blue-700" />
-                  {mode === 'FAKTUR'
-                    ? 'Tambah Faktur Susulan (Cari No Faktur SI...)'
-                    : 'Tambah Faktur Susulan dari No Rekap (PL... / RSC...)'}
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <Plus className="w-3.5 h-3.5 text-blue-700" />
+                    {mode === 'FAKTUR'
+                      ? 'Tambah Faktur Susulan (Cari No Faktur SI...)'
+                      : 'Tambah Faktur Susulan dari No Rekap (PL... / RSC...)'}
+                  </div>
+                  {canToggleCrossBranch && (
+                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-violet-200 bg-violet-50/70 text-[11px] font-semibold text-violet-900 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={allowCrossBranch}
+                        onChange={(e) => setAllowCrossBranch(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded border-slate-400 text-violet-700 focus:ring-violet-600 cursor-pointer"
+                      />
+                      <ArrowLeftRight className="w-3 h-3 text-violet-700 shrink-0" />
+                      Tarik Faktur Lintas Cabang ({otherBranchLabel})
+                    </label>
+                  )}
                 </div>
                 {mode === 'FAKTUR' ? (
                   <SearchableSelect
@@ -998,6 +1138,12 @@ export function EditTandaTerimaDrawer({
                               {row.noRekap && row.noRekap !== '-' && (
                                 <div className="text-[10px] font-mono text-slate-400">
                                   Rekap: {row.noRekap}
+                                </div>
+                              )}
+                              {row.isLintasCabang && (
+                                <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-50 border border-violet-200 text-[10px] font-semibold text-violet-800 whitespace-nowrap">
+                                  <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
+                                  Lintas Cabang (Faktur {row.cabangAsal || (creatorCabang === 'PS' ? 'MW' : 'PS')})
                                 </div>
                               )}
                             </td>

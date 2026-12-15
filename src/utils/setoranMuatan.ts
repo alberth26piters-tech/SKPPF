@@ -1,3 +1,4 @@
+import { CabangWilayah } from '../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import {
   DeliveryItem,
@@ -7,6 +8,7 @@ import {
 } from '../types/delivery';
 import { PenjualanItem } from '../types/penjualan';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
+import { inferStrictDivisiCabang, resolveRecordCabang } from './branchAccess';
 import { formatDeliverySjWithBarang } from './fakturMenyusulSync';
 import {
   buildSavedSetoranRekapFakturMap,
@@ -29,6 +31,10 @@ export interface SetoranMuatanSummary {
   kanvasParentId?: string;
   nilaiMuatanAwal?: number;
   posoMw?: string;
+  /** Cabang asal muatan ('PS' = Poso, 'MW' = Morowali) */
+  cabang: CabangWilayah;
+  /** True apabila muatan memiliki baris setoran lintas cabang */
+  hasLintasCabang?: boolean;
   tglMuat: string;
   pic: string;
   dTeam: string;
@@ -123,10 +129,56 @@ export function buildSetoranMuatanSummaries(
 ): SetoranMuatanSummary[] {
   const groups = new Map<string, SetoranMuatanSummary>();
   const hasKanvas = deliveryList.some((d) => isKanvasParentDelivery(d));
-  const penjualanList = hasKanvas ? (penjualanListArg ?? loadPenjualanFromStorage()) : [];
+  const penjualanList = penjualanListArg ?? loadPenjualanFromStorage();
   const savedByRekapFaktur = hasKanvas
     ? buildSavedSetoranRekapFakturMap(savedSetoranMap.values())
     : undefined;
+
+  const penjualanPosoById = new Map<string, string>();
+  const penjualanPosoByFaktur = new Map<string, string>();
+  penjualanList.forEach((inv) => {
+    const pm = (inv.posoMw || '').trim();
+    if (!pm) return;
+    penjualanPosoById.set(inv.id, pm);
+    const fk = (inv.noFaktur || '').trim().toLowerCase();
+    if (fk) penjualanPosoByFaktur.set(fk, pm);
+  });
+
+  const resolveDlvCabang = (
+    dlv: DeliveryItem,
+    divisi: string,
+    saved?: SetoranPengantaranItem
+  ): CabangWilayah => {
+    if (isKanvasParentDelivery(dlv)) {
+      const strictDiv = inferStrictDivisiCabang(divisi);
+      if (strictDiv) return strictDiv;
+      if (dlv.cabang) return dlv.cabang;
+      return resolveRecordCabang({
+        posoMw: dlv.posoMw,
+        divisi,
+        kas: saved?.kas,
+      });
+    }
+    if (dlv.isLintasCabang && dlv.cabang) return dlv.cabang;
+    const fk = (dlv.noFaktur || '').trim().toLowerCase();
+    const linkedPenjualanPoso =
+      (dlv.penjualanId ? penjualanPosoById.get(dlv.penjualanId) : '') ||
+      (fk ? penjualanPosoByFaktur.get(fk) : '') ||
+      '';
+    if (linkedPenjualanPoso) {
+      return resolveRecordCabang({
+        posoMw: linkedPenjualanPoso,
+        divisi,
+      });
+    }
+    if (dlv.cabang) return dlv.cabang;
+    return resolveRecordCabang({
+      cabang: saved?.cabangAsal || saved?.cabang,
+      posoMw: (dlv.posoMw || '').trim(),
+      divisi,
+      kas: saved?.kas,
+    });
+  };
 
   deliveryList.forEach((dlv) => {
     const tglMuat = (dlv.tglMuat || '').trim();
@@ -140,6 +192,7 @@ export function buildSetoranMuatanSummaries(
       const linkedInvoices = getLinkedPenjualanForKanvas(dlv, penjualanList);
       const groupKey = makeKanvasGroupKey(dlv.id);
       const nilaiMuatanAwal = Math.max(0, Number(dlv.jumlah) || 0);
+      const kanvasCabang = resolveDlvCabang(dlv, divisi);
 
       const entry: SetoranMuatanSummary = {
         groupKey,
@@ -147,7 +200,9 @@ export function buildSetoranMuatanSummaries(
         kanvasCode,
         kanvasParentId: dlv.id,
         nilaiMuatanAwal,
-        posoMw: dlv.posoMw?.trim() || 'Poso',
+        posoMw: dlv.posoMw?.trim() || (kanvasCabang === 'PS' ? 'Poso' : 'MW'),
+        cabang: kanvasCabang,
+        hasLintasCabang: false,
         tglMuat,
         pic,
         dTeam,
@@ -183,6 +238,7 @@ export function buildSetoranMuatanSummaries(
             savedByRekapFaktur
           );
           if (saved) {
+            if (saved.isLintasCabang) entry.hasLintasCabang = true;
             entry.savedSetoranCount += 1;
             entry.pending += Number(saved.pending) || 0;
             entry.retur += Number(saved.retur) || 0;
@@ -204,12 +260,17 @@ export function buildSetoranMuatanSummaries(
       return;
     }
 
+    const saved = savedSetoranMap.get(dlv.id);
+    const dlvCabang = resolveDlvCabang(dlv, divisi, saved);
     const key = makeMuatanGroupKey(tglMuat, pic, dTeam, rit, divisi);
     let entry = groups.get(key);
     if (!entry) {
       entry = {
         groupKey: key,
         isKanvas: false,
+        cabang: dlvCabang,
+        posoMw: dlv.posoMw?.trim() || (dlvCabang === 'PS' ? 'Poso' : 'MW'),
+        hasLintasCabang: false,
         tglMuat,
         pic,
         dTeam,
@@ -239,7 +300,10 @@ export function buildSetoranMuatanSummaries(
     }
 
     const jumlah = Number(dlv.jumlah) || 0;
-    const saved = savedSetoranMap.get(dlv.id);
+
+    if (dlv.isLintasCabang) {
+      entry.hasLintasCabang = true;
+    }
 
     entry.invoiceCount += 1;
     entry.deliveryIds.push(dlv.id);
@@ -267,6 +331,7 @@ export function buildSetoranMuatanSummaries(
     }
 
     if (saved) {
+      if (saved.isLintasCabang) entry.hasLintasCabang = true;
       entry.savedSetoranCount += 1;
       entry.pending += Number(saved.pending) || 0;
       entry.retur += Number(saved.retur) || 0;

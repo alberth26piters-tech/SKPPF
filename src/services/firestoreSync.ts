@@ -51,6 +51,8 @@ import { trackFirestoreRead, trackFirestoreWrite } from './firebaseUsageTracker'
 
 const MASTER_DIVISI_STORAGE_KEY = 'skppf_master_divisi';
 const MASTER_KAS_STORAGE_KEY = 'skppf_master_kas';
+const MASTER_KAS_WILAYAH_STORAGE_KEY = 'skppf_master_kas_wilayah';
+const MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY = 'skppf_master_divisi_default_kas';
 
 export const CLOUD_SYNC_EVENT_NAME = 'skppf-cloud-sync';
 export const LAST_SYNC_AT_STORAGE_KEY = 'skppf_last_sync_at';
@@ -70,6 +72,8 @@ export const SYNCED_SKPPF_KEYS: readonly string[] = [
   PENGELUARAN_STORAGE_KEY,
   MASTER_DIVISI_STORAGE_KEY,
   MASTER_KAS_STORAGE_KEY,
+  MASTER_KAS_WILAYAH_STORAGE_KEY,
+  MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY,
   IMPORT_HISTORY_STORAGE_KEY,
   AUDIT_NOMOR_NOTES_STORAGE_KEY,
   CUTOFF_AUDIT_DATE_STORAGE_KEY,

@@ -8,6 +8,16 @@ import { SetoranPengantaranItem } from '../types/setoranPengantaran';
 import { toCleanNumber } from './format';
 import { sortByNoRekapAndNoFaktur } from './sortSetoran';
 
+export interface KasBookBreakdownItem {
+  kas: string;
+  tunai: number;
+  transfer: number;
+  cek: number;
+  totalMasuk: number;
+  pengeluaran: number;
+  netto: number;
+}
+
 export interface LaporanSetoranKasResult {
   // 5 Main Summary Lines
   penjTunai: number;
@@ -29,6 +39,9 @@ export interface LaporanSetoranKasResult {
   penerimaanLainnyaTransfer: number;
   penerimaanLainnyaCek: number;
   penerimaanLainnyaTotal: number;
+
+  // Per-Buku-Kas inflow & outflow summary (only rows with non-empty Kas)
+  kasBookBreakdowns: KasBookBreakdownItem[];
 
   // Filtered Supporting Rows
   pengantaranRows: SetoranPengantaranItem[];
@@ -56,12 +69,21 @@ function normalizeDateKey(raw?: string | null): string {
   return s;
 }
 
+function isValidKasName(raw?: string | null): boolean {
+  const clean = (raw ?? '').trim();
+  return clean !== '' && clean !== '-';
+}
+
 function matchesFilter(
   rowDate: string,
   rowKas: string,
   selectedDate: string,
   selectedKas: string
 ): boolean {
+  // Rekap Mutasi Kas only includes rows that have a real Kas book name filled
+  if (!isValidKasName(rowKas)) {
+    return false;
+  }
   const targetDate = normalizeDateKey(selectedDate);
   if (targetDate && normalizeDateKey(rowDate) !== targetDate) {
     return false;
@@ -156,18 +178,68 @@ export function computeLaporanSetoranKas(params: {
   const penerimaanLainnyaTotal =
     penerimaanLainnyaTunai + penerimaanLainnyaTransfer + penerimaanLainnyaCek;
 
+  // Build per-Buku-Kas inflow & outflow summary (strictly Tunai + Transfer + Cek on rows with Kas filled)
+  const bookMap = new Map<string, KasBookBreakdownItem>();
+  const getOrCreateBook = (kasRaw: string): KasBookBreakdownItem => {
+    const clean = kasRaw.trim();
+    const key = clean.toLowerCase();
+    const existing = bookMap.get(key);
+    if (existing) return existing;
+    const created: KasBookBreakdownItem = {
+      kas: clean,
+      tunai: 0,
+      transfer: 0,
+      cek: 0,
+      totalMasuk: 0,
+      pengeluaran: 0,
+      netto: 0,
+    };
+    bookMap.set(key, created);
+    return created;
+  };
+
+  const addInflow = (kasRaw: string, t: number, tf: number, c: number) => {
+    if (!isValidKasName(kasRaw)) return;
+    const entry = getOrCreateBook(kasRaw);
+    entry.tunai += t;
+    entry.transfer += tf;
+    entry.cek += c;
+    entry.totalMasuk = entry.tunai + entry.transfer + entry.cek;
+    entry.netto = entry.tunai + entry.cek - entry.pengeluaran;
+  };
+
+  pengantaranRows.forEach((r) =>
+    addInflow(r.kas || '', toCleanNumber(r.tunai), toCleanNumber(r.transfer), toCleanNumber(r.cek))
+  );
+  penagihanRows.forEach((r) =>
+    addInflow(r.kas || '', toCleanNumber(r.tunai), toCleanNumber(r.transfer), toCleanNumber(r.cek))
+  );
+  penerimaanLainnyaRows.forEach((r) =>
+    addInflow(r.kas || '', toCleanNumber(r.tunai), toCleanNumber(r.transfer), toCleanNumber(r.cek))
+  );
+  pengeluaranRows.forEach((r) => {
+    if (!isValidKasName(r.kas)) return;
+    const entry = getOrCreateBook(r.kas || '');
+    entry.pengeluaran += toCleanNumber(r.jumlah);
+    entry.netto = entry.tunai + entry.cek - entry.pengeluaran;
+  });
+
+  const kasBookBreakdowns = Array.from(bookMap.values()).sort((a, b) =>
+    a.kas.localeCompare(b.kas, 'id')
+  );
+
   // 5 Summary Lines according to SKPPF operational accounting formulas:
   // 1. PENJ. TUNAI = Tunai(Pengantaran) + Transfer(Pengantaran) + Tunai(Penerimaan Lainnya) + Transfer(Penerimaan Lainnya)
   // 2. PIUTANG     = Tunai(Penagihan) + Transfer(Penagihan)
   // 3. TRANSFER    = Transfer(Pengantaran) + Transfer(Penagihan) + Transfer(Penerimaan Lainnya)
   // 4. PENGELUARAN = Jumlah(Pengeluaran)
-  // 5. CEK         = Cek(Pengantaran) + Cek(Penagihan)
+  // 5. CEK         = Cek(Pengantaran) + Cek(Penagihan) + Cek(Penerimaan Lainnya)
   const penjTunai =
     pengantaranTunai + pengantaranTransfer + penerimaanLainnyaTunai + penerimaanLainnyaTransfer;
   const piutang = penagihanTunai + penagihanTransfer;
   const transfer = pengantaranTransfer + penagihanTransfer + penerimaanLainnyaTransfer;
   const pengeluaran = pengeluaranRows.reduce((sum, r) => sum + toCleanNumber(r.jumlah), 0);
-  const cek = pengantaranCek + penagihanCek;
+  const cek = pengantaranCek + penagihanCek + penerimaanLainnyaCek;
 
   // Exact Netto Formula:
   // Total = (PENJ. TUNAI + PIUTANG) - TRANSFER - PENGELUARAN + CEK
@@ -190,6 +262,7 @@ export function computeLaporanSetoranKas(params: {
     penerimaanLainnyaTransfer,
     penerimaanLainnyaCek,
     penerimaanLainnyaTotal,
+    kasBookBreakdowns,
     pengantaranRows,
     penagihanRows,
     penerimaanLainnyaRows,
@@ -210,8 +283,10 @@ export function findLatestTransactionDate(params: {
   const { kas, setoranPengantaran, setoranPenagihan, penerimaanLainnya, pengeluaranList } = params;
   const dates: string[] = [];
 
-  const kasMatches = (rowKas: string) =>
-    !kas.trim() || rowKas.trim().toLowerCase() === kas.trim().toLowerCase();
+  const kasMatches = (rowKas: string) => {
+    if (!isValidKasName(rowKas)) return false;
+    return !kas.trim() || rowKas.trim().toLowerCase() === kas.trim().toLowerCase();
+  };
 
   setoranPengantaran.forEach((r) => {
     const normDate = normalizeDateKey(r.tglSetor);

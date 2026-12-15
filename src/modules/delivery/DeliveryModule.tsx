@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Download,
@@ -15,6 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   PageSizeOption,
   paginateItems,
@@ -22,6 +23,7 @@ import {
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage, saveDeliveryToStorage } from '../../data/deliveryStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { deleteSetoranPengantaranForDeliveries } from '../../data/setoranPengantaranStorage';
@@ -56,6 +58,11 @@ import {
   RelinkFakturMenyusulResult,
   UnlinkFakturMenyusulResult,
 } from '../../utils/fakturMenyusulSync';
+import {
+  inferStrictDivisiCabang,
+  isExactBranchMatch,
+  resolveExactRecordCabang,
+} from '../../utils/branchAccess';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { getLinkedPenjualanForKanvas } from '../../utils/kanvasSync';
 import { AddDeliveryDrawer } from './AddDeliveryDrawer';
@@ -77,7 +84,7 @@ const DELIVERY_AUDIT_FIELDS: AuditFieldDef<DeliveryItem>[] = [
 ];
 
 export function DeliveryModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData, allowedOperationalBranches } = useAuth();
   const [items, setItems] = useState<DeliveryItem[]>(() => {
     const initial = loadDeliveryFromStorage();
     return syncDeliveryStatusesFromSetoran(undefined, initial).deliveries;
@@ -90,6 +97,7 @@ export function DeliveryModule() {
   // Edit / Save mode
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<DeliveryItem[]>([]);
+  const editScopeIdsRef = useRef<Set<string>>(new Set());
 
   // Right slide-over drawer, Import modal, Tautkan & Edit Tautan Faktur modals
   const [showAddDrawer, setShowAddDrawer] = useState(false);
@@ -106,6 +114,22 @@ export function DeliveryModule() {
   // Subtle inline notice
   const [notice, setNotice] = useState<string | null>(null);
 
+  const refreshFromStorage = useCallback(() => {
+    const fresh = loadDeliveryFromStorage();
+    setItems(syncDeliveryStatusesFromSetoran(undefined, fresh).deliveries);
+    setPenjualanRefreshTick((t) => t + 1);
+  }, []);
+
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked:
+      isEditing ||
+      showAddDrawer ||
+      showImportModal ||
+      Boolean(linkTargetDelivery) ||
+      Boolean(editLinkTarget),
+    onBackgroundRefresh: refreshFromStorage,
+  });
+
   const triggerNotice = (message: string) => {
     setNotice(message);
     window.setTimeout(() => {
@@ -113,7 +137,64 @@ export function DeliveryModule() {
     }, 3400);
   };
 
-  const activeSource = isEditing ? draftItems : items;
+  const penjualanList = useMemo(
+    () => loadPenjualanFromStorage(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [items, penjualanRefreshTick]
+  );
+
+  const penjualanBranchLookup = useMemo(() => {
+    const byId = new Map<string, string>();
+    const byFaktur = new Map<string, string>();
+    penjualanList.forEach((inv) => {
+      const pm = (inv.posoMw || '').trim();
+      if (!pm) return;
+      if (inv.id) byId.set(inv.id, pm);
+      const fk = (inv.noFaktur || '').trim().toLowerCase();
+      if (fk && fk !== '-' && !byFaktur.has(fk)) byFaktur.set(fk, pm);
+    });
+    return { byId, byFaktur };
+  }, [penjualanList]);
+
+  const scopedItems = useMemo(() => {
+    if (allowedOperationalBranches.length >= 2) return items;
+    return items.filter((row) => {
+      if (isKanvasParentDelivery(row)) {
+        const strictDiv = inferStrictDivisiCabang(row.divisi);
+        const kanvasCabang =
+          strictDiv ??
+          resolveExactRecordCabang({
+            cabang: row.cabang,
+            posoMw: row.posoMw,
+            divisi: row.divisi,
+          });
+        return isExactBranchMatch(kanvasCabang, allowedOperationalBranches);
+      }
+
+      if (row.isLintasCabang) {
+        const crossCabang = resolveExactRecordCabang({
+          cabang: row.cabang,
+          posoMw: row.posoMw,
+          divisi: row.divisi,
+        });
+        return isExactBranchMatch(crossCabang, allowedOperationalBranches);
+      }
+
+      const fk = (row.noFaktur || '').trim().toLowerCase();
+      const linkedPoso =
+        (row.penjualanId ? penjualanBranchLookup.byId.get(row.penjualanId) : undefined) ??
+        (fk && fk !== '-' ? penjualanBranchLookup.byFaktur.get(fk) : undefined);
+
+      const rowCabang = resolveExactRecordCabang({
+        posoMw: linkedPoso || row.posoMw,
+        cabang: linkedPoso ? undefined : row.cabang,
+        divisi: row.divisi,
+      });
+      return isExactBranchMatch(rowCabang, allowedOperationalBranches);
+    });
+  }, [items, allowedOperationalBranches, penjualanBranchLookup]);
+
+  const activeSource = isEditing ? draftItems : scopedItems;
 
   // Dynamic list of Rit options (default Rit 1..5 merged with any custom Rit in data)
   const ritFilterOptions = useMemo(() => {
@@ -157,12 +238,6 @@ export function DeliveryModule() {
       return true;
     });
   }, [activeSource, searchQuery, startDate, endDate, ritFilter]);
-
-  const penjualanList = useMemo(
-    () => loadPenjualanFromStorage(),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [items, penjualanRefreshTick]
-  );
 
   const kanvasStatsByDeliveryId = useMemo(() => {
     const map = new Map<string, { count: number; totalNominal: number }>();
@@ -211,13 +286,63 @@ export function DeliveryModule() {
   };
 
   const handleStartEdit = () => {
-    setDraftItems(items.map((row) => ({ ...row })));
+    editScopeIdsRef.current = new Set(scopedItems.map((row) => row.id));
+    setDraftItems(scopedItems.map((row) => ({ ...row })));
     setIsEditing(true);
   };
 
   const handleCancelEdit = () => {
     setDraftItems([]);
+    editScopeIdsRef.current = new Set();
     setIsEditing(false);
+    refreshFromStorage();
+    markSynced();
+  };
+
+  const handleReloadDraftFromBackground = () => {
+    const freshAll = syncDeliveryStatusesFromSetoran(
+      undefined,
+      loadDeliveryFromStorage()
+    ).deliveries;
+    setItems(freshAll);
+    const freshScoped =
+      allowedOperationalBranches.length >= 2
+        ? freshAll
+        : freshAll.filter((row) => {
+            if (isKanvasParentDelivery(row)) {
+              const strictDiv = inferStrictDivisiCabang(row.divisi);
+              const kanvasCabang =
+                strictDiv ??
+                resolveExactRecordCabang({
+                  cabang: row.cabang,
+                  posoMw: row.posoMw,
+                  divisi: row.divisi,
+                });
+              return isExactBranchMatch(kanvasCabang, allowedOperationalBranches);
+            }
+            if (row.isLintasCabang) {
+              const crossCabang = resolveExactRecordCabang({
+                cabang: row.cabang,
+                posoMw: row.posoMw,
+                divisi: row.divisi,
+              });
+              return isExactBranchMatch(crossCabang, allowedOperationalBranches);
+            }
+            const fk = (row.noFaktur || '').trim().toLowerCase();
+            const linkedPoso =
+              (row.penjualanId ? penjualanBranchLookup.byId.get(row.penjualanId) : undefined) ??
+              (fk && fk !== '-' ? penjualanBranchLookup.byFaktur.get(fk) : undefined);
+            const rowCabang = resolveExactRecordCabang({
+              posoMw: linkedPoso || row.posoMw,
+              cabang: linkedPoso ? undefined : row.cabang,
+              divisi: row.divisi,
+            });
+            return isExactBranchMatch(rowCabang, allowedOperationalBranches);
+          });
+    editScopeIdsRef.current = new Set(freshScoped.map((row) => row.id));
+    setDraftItems(freshScoped.map((row) => ({ ...row })));
+    markSynced();
+    triggerNotice('Data form edit Delivery dimuat ulang dengan pembaruan terbaru.');
   };
 
   const handleSaveEdit = () => {
@@ -229,19 +354,27 @@ export function DeliveryModule() {
       keterangan: row.keterangan.trim(),
     }));
 
-    // Cascade delete: remove matching records from skppf_setoran_pengantaran for any deleted Delivery rows
+    // Cascade delete: remove matching records from skppf_setoran_pengantaran for any deleted Delivery rows within edit scope
     const remainingIds = new Set(sanitized.map((r) => r.id));
-    const deletedDeliveries = items.filter((orig) => !remainingIds.has(orig.id));
+    const scopeIds = editScopeIdsRef.current;
+    const deletedDeliveries = scopedItems.filter(
+      (orig) => scopeIds.has(orig.id) && !remainingIds.has(orig.id)
+    );
     let removedSetoranCount = 0;
     if (deletedDeliveries.length > 0) {
       const cascadeResult = deleteSetoranPengantaranForDeliveries(deletedDeliveries);
       removedSetoranCount = cascadeResult.removedCount;
     }
 
-    saveDeliveryToStorage(sanitized);
+    // Safely merge against latest storage to preserve concurrent rows from other PCs/branches
+    const latestAll = loadDeliveryFromStorage();
+    const preservedOtherRows = latestAll.filter((r) => !scopeIds.has(r.id));
+    const mergedAll = [...sanitized, ...preservedOtherRows];
+
+    saveDeliveryToStorage(mergedAll);
     diffAndLogRecordList({
       modul: 'Delivery',
-      beforeItems: items,
+      beforeItems: scopedItems,
       afterItems: sanitized,
       getId: (r) => r.id,
       getReferensi: (r) => `${r.noFaktur} (${r.namaToko})`,
@@ -249,10 +382,12 @@ export function DeliveryModule() {
       formatDeletedSummary: (r) =>
         `Muatan dihapus (Tgl Muat: ${formatDateDDMMYYYY(r.tglMuat)}; ${r.rit}; PIC: ${r.pic}; Jumlah: ${formatNominal(r.jumlah)})`,
     });
-    const { deliveries: syncedAfterEdit } = syncDeliveryStatusesFromSetoran(undefined, sanitized);
+    const { deliveries: syncedAfterEdit } = syncDeliveryStatusesFromSetoran(undefined, mergedAll);
     setItems(syncedAfterEdit);
     setDraftItems([]);
+    editScopeIdsRef.current = new Set();
     setIsEditing(false);
+    markSynced();
 
     if (deletedDeliveries.length > 0) {
       const setoranInfo =
@@ -283,7 +418,8 @@ export function DeliveryModule() {
   };
 
   const handleSaveNewDelivery = (newEntries: DeliveryItem[]) => {
-    const updated = [...newEntries, ...items];
+    const latestAll = loadDeliveryFromStorage();
+    const updated = [...newEntries, ...latestAll];
     saveDeliveryToStorage(updated);
     if (newEntries.length > 0) {
       if (newEntries.length <= 10) {
@@ -657,6 +793,13 @@ export function DeliveryModule() {
           </div>
         </div>
 
+        <BackgroundSyncBanner
+          visible={isEditing && hasBackgroundUpdate}
+          onReload={handleReloadDraftFromBackground}
+          onDismiss={markSynced}
+          message="Ada pembaruan data Delivery dari perangkat lain di latar belakang. Draft edit Anda tetap aman."
+        />
+
         {/* Baris Aksi Tabel (Kanan Atas Tabel: Edit | Save) */}
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -665,16 +808,16 @@ export function DeliveryModule() {
                 {canDeleteData
                   ? 'Mode Edit aktif — menghapus baris Delivery akan otomatis menghapus data Setoran Pengantaran terkait saat Save.'
                   : 'Mode Edit aktif — ubah Tgl Muat, Rit, PIC, D Team, atau Keterangan, lalu klik Save.'}
-                {canDeleteData && items.length > draftItems.length && (
+                {canDeleteData && scopedItems.length > draftItems.length && (
                   <strong className="ml-1.5 text-red-700">
-                    ({items.length - draftItems.length} baris akan dihapus)
+                    ({scopedItems.length - draftItems.length} baris akan dihapus)
                   </strong>
                 )}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-400" />
-                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {items.length} data
+                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {scopedItems.length} data
               </span>
             )}
           </div>

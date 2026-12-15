@@ -1,3 +1,5 @@
+import { CabangWilayah } from '../data/masterDataStorage';
+
 export type JenisTandaTerima = 'REKAP' | 'FAKTUR';
 
 export interface TandaTerimaItem {
@@ -22,6 +24,14 @@ export interface TandaTerimaItem {
   tglFaktur?: string;
   /** Optional customer area (especially for manual/imported standalone Tanda Terima) */
   area?: string;
+  /** Cabang operasional pemilik dokumen Tanda Terima ('PS' = Poso, 'MW' = Morowali) */
+  cabang?: CabangWilayah;
+  /** Penanda bahwa Tanda Terima menarik/memecah faktur dari cabang lain (PS <-> MW) */
+  isLintasCabang?: boolean;
+  /** Cabang asal faktur penjualan yang ditarik (misal 'MW' saat dipecah di Poso) */
+  cabangAsal?: CabangWilayah;
+  /** Cabang pembuat Tanda Terima (misal 'PS' saat dibuat oleh Admin Poso) */
+  cabangPembuat?: CabangWilayah;
   /** Origin of this Tanda Terima record */
   source?: 'penjualan' | 'manual' | 'import';
   /** ID batch sesi import Excel/CSV untuk pelacakan & rollback */

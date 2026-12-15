@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Check,
   FileSpreadsheet,
@@ -11,12 +11,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   PageSizeOption,
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import {
   loadPengeluaranFromStorage,
   savePengeluaranToStorage,
@@ -29,6 +31,12 @@ import {
 } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import { PengeluaranItem } from '../../types/kasTransaksi';
+import {
+  filterAllowedKasOptions,
+  isBranchInAllowedList,
+  resolveActiveSettlementWilayah,
+  resolveRecordCabang,
+} from '../../utils/branchAccess';
 import { exportPengeluaranToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { AddPengeluaranDrawer } from './AddPengeluaranDrawer';
@@ -41,9 +49,15 @@ const PENGELUARAN_AUDIT_FIELDS: AuditFieldDef<PengeluaranItem>[] = [
 ];
 
 export function PengeluaranModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const {
+    canEditOperational,
+    canDeleteData,
+    homebaseCabang,
+    allowedOperationalBranches,
+    allowedKasList,
+  } = useAuth();
   const [items, setItems] = useState<PengeluaranItem[]>(() => loadPengeluaranFromStorage());
-  const [masterKas] = useState<string[]>(() => loadMasterKas());
+  const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
 
   // Search & Periode filter (based on Tgl Setor)
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,6 +67,7 @@ export function PengeluaranModule() {
   // Edit / Save mode
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<PengeluaranItem[]>([]);
+  const editScopeIdsRef = useRef<Set<string>>(new Set());
 
   // Right Form Add drawer
   const [showAddDrawer, setShowAddDrawer] = useState(false);
@@ -64,6 +79,16 @@ export function PengeluaranModule() {
   // Inline confirmation notice
   const [notice, setNotice] = useState<string | null>(null);
 
+  const refreshFromStorage = useCallback(() => {
+    setItems(loadPengeluaranFromStorage());
+    setMasterKas(loadMasterKas());
+  }, []);
+
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: isEditing || showAddDrawer,
+    onBackgroundRefresh: refreshFromStorage,
+  });
+
   const triggerNotice = (message: string) => {
     setNotice(message);
     window.setTimeout(() => {
@@ -71,7 +96,26 @@ export function PengeluaranModule() {
     }, 3400);
   };
 
-  const activeSource = isEditing ? draftItems : items;
+  const scopedItems = useMemo(() => {
+    const isFullScope =
+      allowedOperationalBranches.length >= 2 &&
+      (allowedKasList.length === 0 || allowedKasList.length >= masterKas.length);
+    if (isFullScope) return items;
+
+    const allowedKasSet = new Set(allowedKasList.map((k) => k.trim().toLowerCase()));
+    return items.filter((row) => {
+      const kasClean = (row.kas || '').trim().toLowerCase();
+      if (kasClean && allowedKasSet.size > 0 && allowedKasSet.has(kasClean)) {
+        return true;
+      }
+      return isBranchInAllowedList(
+        resolveRecordCabang({ cabang: row.cabang, kas: row.kas }),
+        allowedOperationalBranches
+      );
+    });
+  }, [items, allowedOperationalBranches, allowedKasList, masterKas.length]);
+
+  const activeSource = isEditing ? draftItems : scopedItems;
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -116,28 +160,73 @@ export function PengeluaranModule() {
   };
 
   const handleStartEdit = () => {
-    setDraftItems(items.map((row) => ({ ...row })));
+    setMasterKas(loadMasterKas());
+    editScopeIdsRef.current = new Set(scopedItems.map((row) => row.id));
+    setDraftItems(scopedItems.map((row) => ({ ...row })));
     setIsEditing(true);
   };
 
   const handleCancelEdit = () => {
     setDraftItems([]);
+    editScopeIdsRef.current = new Set();
     setIsEditing(false);
+    refreshFromStorage();
+    markSynced();
+  };
+
+  const handleReloadDraftFromBackground = () => {
+    const freshAll = loadPengeluaranFromStorage();
+    const freshKas = loadMasterKas();
+    setItems(freshAll);
+    setMasterKas(freshKas);
+    const isFullScope =
+      allowedOperationalBranches.length >= 2 &&
+      (allowedKasList.length === 0 || allowedKasList.length >= freshKas.length);
+    const allowedKasSet = new Set(allowedKasList.map((k) => k.trim().toLowerCase()));
+    const freshScoped = isFullScope
+      ? freshAll
+      : freshAll.filter((row) => {
+          const kasClean = (row.kas || '').trim().toLowerCase();
+          if (kasClean && allowedKasSet.size > 0 && allowedKasSet.has(kasClean)) return true;
+          return isBranchInAllowedList(
+            resolveRecordCabang({ cabang: row.cabang, kas: row.kas }),
+            allowedOperationalBranches
+          );
+        });
+    editScopeIdsRef.current = new Set(freshScoped.map((row) => row.id));
+    setDraftItems(freshScoped.map((row) => ({ ...row })));
+    markSynced();
+    triggerNotice('Data form edit dimuat ulang dengan pembaruan terbaru.');
   };
 
   const handleSaveEdit = () => {
-    const sanitized: PengeluaranItem[] = draftItems.map((row) => ({
-      ...row,
-      keterangan: row.keterangan.trim() || '-',
-      jumlah: Math.max(0, Math.round(Number(row.jumlah) || 0)),
-      kas: row.kas.trim(),
-    }));
+    const sanitized: PengeluaranItem[] = draftItems.map((row) => {
+      const cleanKas = row.kas.trim();
+      return {
+        ...row,
+        keterangan: row.keterangan.trim() || '-',
+        jumlah: Math.max(0, Math.round(Number(row.jumlah) || 0)),
+        kas: cleanKas,
+        cabang:
+          row.cabang ??
+          resolveActiveSettlementWilayah(
+            homebaseCabang,
+            allowedOperationalBranches,
+            cleanKas
+          ),
+      };
+    });
 
-    setItems(sanitized);
-    savePengeluaranToStorage(sanitized);
+    const latestAll = loadPengeluaranFromStorage();
+    const scopeIds = editScopeIdsRef.current;
+    const preservedOtherRows = latestAll.filter((r) => !scopeIds.has(r.id));
+    const mergedAll = [...sanitized, ...preservedOtherRows];
+
+    setItems(mergedAll);
+    savePengeluaranToStorage(mergedAll);
     diffAndLogRecordList({
       modul: 'Pengeluaran',
-      beforeItems: items,
+      beforeItems: scopedItems,
       afterItems: sanitized,
       getId: (r) => r.id,
       getReferensi: (r) => `${r.keterangan} (${formatDateDDMMYYYY(r.tglSetor)})`,
@@ -146,7 +235,9 @@ export function PengeluaranModule() {
         `Pengeluaran dihapus (Jumlah: ${formatNominal(r.jumlah)}; Kas: ${r.kas || '-'})`,
     });
     setDraftItems([]);
+    editScopeIdsRef.current = new Set();
     setIsEditing(false);
+    markSynced();
     triggerNotice('Perubahan data Pengeluaran berhasil disimpan.');
   };
 
@@ -166,7 +257,8 @@ export function PengeluaranModule() {
   };
 
   const handleSaveNewItems = (newItems: PengeluaranItem[]) => {
-    const updated = [...newItems, ...items];
+    const latestAll = loadPengeluaranFromStorage();
+    const updated = [...newItems, ...latestAll];
     setItems(updated);
     savePengeluaranToStorage(updated);
     if (newItems.length > 0) {
@@ -318,6 +410,13 @@ export function PengeluaranModule() {
           </div>
         </div>
 
+        <BackgroundSyncBanner
+          visible={isEditing && hasBackgroundUpdate}
+          onReload={handleReloadDraftFromBackground}
+          onDismiss={markSynced}
+          message="Ada pembaruan data Pengeluaran dari perangkat lain di latar belakang. Draft edit Anda tetap aman."
+        />
+
         {/* Baris Aksi Tabel (Kanan Atas: Edit | Save) */}
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -330,7 +429,7 @@ export function PengeluaranModule() {
             ) : (
               <span className="inline-flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-400" />
-                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {items.length} data
+                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {scopedItems.length} data
               </span>
             )}
           </div>
@@ -360,7 +459,7 @@ export function PengeluaranModule() {
                 <button
                   type="button"
                   onClick={handleStartEdit}
-                  disabled={items.length === 0}
+                  disabled={scopedItems.length === 0}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5" />
@@ -514,10 +613,7 @@ export function PengeluaranModule() {
                           className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                         >
                           <option value="">-- Kas --</option>
-                          {row.kas && !masterKas.includes(row.kas) && (
-                            <option value={row.kas}>{row.kas}</option>
-                          )}
-                          {masterKas.map((k) => (
+                          {filterAllowedKasOptions(masterKas, allowedKasList, row.kas).map((k) => (
                             <option key={k} value={k}>
                               {k}
                             </option>

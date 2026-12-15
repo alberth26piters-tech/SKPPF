@@ -10,10 +10,18 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { loadDeliveryFromStorage, saveDeliveryToStorage } from '../../data/deliveryStorage';
 import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
+import { isKanvasParentDelivery } from '../../types/delivery';
 import { PENJUALAN_STORAGE_KEY, PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
 import { SETORAN_PENGANTARAN_STORAGE_KEY } from '../../types/setoranPengantaran';
+import {
+  cabangToPosoMwLabel,
+  inferCabangFromDivisi,
+  inferStrictDivisiCabang,
+  normalizeCabangWilayah,
+} from '../../utils/branchAccess';
 import {
   downloadKanvasFakturTemplate,
   parseKanvasFakturFile,
@@ -49,7 +57,13 @@ export function AddKanvasFakturModal({
   onClose,
   onCommitted,
 }: AddKanvasFakturModalProps) {
-  const [posoMw, setPosoMw] = useState<string>(meta.posoMw || 'Poso');
+  const inferredMetaCabang =
+    inferStrictDivisiCabang(meta.divisi) ??
+    normalizeCabangWilayah(meta.posoMw) ??
+    inferCabangFromDivisi(meta.divisi);
+  const [posoMw, setPosoMw] = useState<string>(
+    inferredMetaCabang ? cabangToPosoMwLabel(inferredMetaCabang) : meta.posoMw || 'Poso'
+  );
   const [tglFaktur, setTglFaktur] = useState<string>(getTodayISO());
   const [noFaktur, setNoFaktur] = useState<string>('');
   const [namaToko, setNamaToko] = useState<string>('');
@@ -427,10 +441,18 @@ export function ImportKanvasFakturModal({
     setIsParsing(true);
 
     try {
+      const inferredKanvasCabang =
+        inferStrictDivisiCabang(meta.divisi) ??
+        normalizeCabangWilayah(meta.posoMw) ??
+        inferCabangFromDivisi(meta.divisi);
+      const effectiveDefaultPosoMw = inferredKanvasCabang
+        ? cabangToPosoMwLabel(inferredKanvasCabang)
+        : meta.posoMw || '';
+
       const result = await parseKanvasFakturFile(file, {
         kanvasCode: meta.kanvasCode,
         divisi: meta.divisi,
-        defaultPosoMw: meta.posoMw || 'Poso',
+        defaultPosoMw: effectiveDefaultPosoMw,
       });
       if (result.items.length === 0) {
         setErrorMsg(
@@ -519,6 +541,29 @@ export function ImportKanvasFakturModal({
           res.errorMessage || 'Gagal menyimpan & memverifikasi Faktur Kanvas ke Firebase.'
         );
         return;
+      }
+
+      // Pastikan dokumen induk Kanvas di skppf_delivery juga memiliki cabang & posoMw yang akurat
+      const targetCabang =
+        inferStrictDivisiCabang(meta.divisi) ??
+        normalizeCabangWilayah(netNewItems[0]?.posoMw) ??
+        inferCabangFromDivisi(meta.divisi) ??
+        normalizeCabangWilayah(meta.posoMw);
+      if (targetCabang) {
+        const deliveries = loadDeliveryFromStorage();
+        const targetCodeNorm = normalizeKanvasCode(meta.kanvasCode);
+        let parentChanged = false;
+        const nextDeliveries = deliveries.map((dlv) => {
+          if (!isKanvasParentDelivery(dlv)) return dlv;
+          if (normalizeKanvasCode(dlv.noRekap) !== targetCodeNorm) return dlv;
+          const nextPoso = cabangToPosoMwLabel(targetCabang);
+          if (dlv.cabang === targetCabang && dlv.posoMw === nextPoso) return dlv;
+          parentChanged = true;
+          return { ...dlv, cabang: targetCabang, posoMw: nextPoso };
+        });
+        if (parentChanged) {
+          saveDeliveryToStorage(nextDeliveries);
+        }
       }
 
       onImported(

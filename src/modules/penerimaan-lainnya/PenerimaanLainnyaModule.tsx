@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   Check,
   FileSpreadsheet,
@@ -11,17 +11,25 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
 import {
   PageSizeOption,
   paginateItems,
   TablePagination,
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import {
   loadPenerimaanLainnyaFromStorage,
   savePenerimaanLainnyaToStorage,
 } from '../../data/kasTransaksiStorage';
-import { loadMasterKas } from '../../data/masterDataStorage';
+import {
+  DivisiDefaultKasMap,
+  loadDivisiDefaultKasMap,
+  loadMasterDivisi,
+  loadMasterKas,
+  resolveAutoKasValue,
+} from '../../data/masterDataStorage';
 import {
   diffAndLogRecordList,
   recordAuditLog,
@@ -29,12 +37,19 @@ import {
 } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import { PenerimaanLainnyaItem } from '../../types/kasTransaksi';
+import {
+  filterAllowedKasOptions,
+  isBranchInAllowedList,
+  resolveActiveSettlementWilayah,
+  resolveRecordCabang,
+} from '../../utils/branchAccess';
 import { exportPenerimaanLainnyaToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
 import { AddPenerimaanLainnyaDrawer } from './AddPenerimaanLainnyaDrawer';
 
 const PENERIMAAN_LAIN_AUDIT_FIELDS: AuditFieldDef<PenerimaanLainnyaItem>[] = [
   { key: 'tglSetor', label: 'Tgl Setor', type: 'date' },
+  { key: 'divisi', label: 'Divisi', type: 'text' },
   { key: 'keterangan', label: 'Keterangan', type: 'text' },
   { key: 'tunai', label: 'Tunai', type: 'currency' },
   { key: 'transfer', label: 'Transfer', type: 'currency' },
@@ -43,11 +58,21 @@ const PENERIMAAN_LAIN_AUDIT_FIELDS: AuditFieldDef<PenerimaanLainnyaItem>[] = [
 ];
 
 export function PenerimaanLainnyaModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const {
+    canEditOperational,
+    canDeleteData,
+    homebaseCabang,
+    allowedOperationalBranches,
+    allowedKasList,
+  } = useAuth();
   const [items, setItems] = useState<PenerimaanLainnyaItem[]>(() =>
     loadPenerimaanLainnyaFromStorage()
   );
-  const [masterKas] = useState<string[]>(() => loadMasterKas());
+  const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
+  const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
+  const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
+    loadDivisiDefaultKasMap()
+  );
 
   // Search & Periode filter (based on Tgl Setor)
   const [searchQuery, setSearchQuery] = useState('');
@@ -57,6 +82,8 @@ export function PenerimaanLainnyaModule() {
   // Edit / Save mode
   const [isEditing, setIsEditing] = useState(false);
   const [draftItems, setDraftItems] = useState<PenerimaanLainnyaItem[]>([]);
+  const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
+  const editScopeIdsRef = useRef<Set<string>>(new Set());
 
   // Right Form ADD drawer
   const [showAddDrawer, setShowAddDrawer] = useState(false);
@@ -68,6 +95,18 @@ export function PenerimaanLainnyaModule() {
   // Inline confirmation notice
   const [notice, setNotice] = useState<string | null>(null);
 
+  const refreshFromStorage = useCallback(() => {
+    setItems(loadPenerimaanLainnyaFromStorage());
+    setMasterKas(loadMasterKas());
+    setMasterDivisi(loadMasterDivisi());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+  }, []);
+
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: isEditing || showAddDrawer,
+    onBackgroundRefresh: refreshFromStorage,
+  });
+
   const triggerNotice = (message: string) => {
     setNotice(message);
     window.setTimeout(() => {
@@ -75,7 +114,28 @@ export function PenerimaanLainnyaModule() {
     }, 3400);
   };
 
-  const activeSource = isEditing ? draftItems : items;
+  const scopedItems = useMemo(() => {
+    const isFullScope =
+      allowedOperationalBranches.length >= 2 &&
+      (allowedKasList.length === 0 || allowedKasList.length >= masterKas.length);
+    if (isFullScope) return items;
+
+    const allowedKasSet = new Set(allowedKasList.map((k) => k.trim().toLowerCase()));
+    return items.filter((row) => {
+      const kasClean = (row.kas || '').trim().toLowerCase();
+      if (kasClean && allowedKasSet.size > 0 && allowedKasSet.has(kasClean)) {
+        return true;
+      }
+      const cabang = resolveRecordCabang({
+        cabang: row.cabang,
+        divisi: row.divisi,
+        kas: row.kas,
+      });
+      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+    });
+  }, [items, allowedOperationalBranches, allowedKasList, masterKas.length]);
+
+  const activeSource = isEditing ? draftItems : scopedItems;
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -83,7 +143,9 @@ export function PenerimaanLainnyaModule() {
     return activeSource.filter((row) => {
       if (q) {
         const matches =
-          row.keterangan.toLowerCase().includes(q) || row.kas.toLowerCase().includes(q);
+          row.keterangan.toLowerCase().includes(q) ||
+          row.kas.toLowerCase().includes(q) ||
+          (row.divisi || '').toLowerCase().includes(q);
         if (!matches) return false;
       }
 
@@ -127,30 +189,84 @@ export function PenerimaanLainnyaModule() {
   };
 
   const handleStartEdit = () => {
-    setDraftItems(items.map((row) => ({ ...row })));
+    setMasterKas(loadMasterKas());
+    setMasterDivisi(loadMasterDivisi());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    editScopeIdsRef.current = new Set(scopedItems.map((row) => row.id));
+    setDraftItems(scopedItems.map((row) => ({ ...row })));
+    setManualKasIds(new Set());
     setIsEditing(true);
   };
 
   const handleCancelEdit = () => {
     setDraftItems([]);
+    setManualKasIds(new Set());
+    editScopeIdsRef.current = new Set();
     setIsEditing(false);
+    refreshFromStorage();
+    markSynced();
+  };
+
+  const handleReloadDraftFromBackground = () => {
+    const freshAll = loadPenerimaanLainnyaFromStorage();
+    const freshMasterKas = loadMasterKas();
+    setItems(freshAll);
+    setMasterKas(freshMasterKas);
+    setMasterDivisi(loadMasterDivisi());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    const isFullScope =
+      allowedOperationalBranches.length >= 2 &&
+      (allowedKasList.length === 0 || allowedKasList.length >= freshMasterKas.length);
+    const allowedKasSet = new Set(allowedKasList.map((k) => k.trim().toLowerCase()));
+    const freshScoped = isFullScope
+      ? freshAll
+      : freshAll.filter((row) => {
+          const kasClean = (row.kas || '').trim().toLowerCase();
+          if (kasClean && allowedKasSet.size > 0 && allowedKasSet.has(kasClean)) return true;
+          return isBranchInAllowedList(
+            resolveRecordCabang({ cabang: row.cabang, divisi: row.divisi, kas: row.kas }),
+            allowedOperationalBranches
+          );
+        });
+    editScopeIdsRef.current = new Set(freshScoped.map((row) => row.id));
+    setDraftItems(freshScoped.map((row) => ({ ...row })));
+    setManualKasIds(new Set());
+    markSynced();
+    triggerNotice('Data form edit dimuat ulang dengan pembaruan terbaru.');
   };
 
   const handleSaveEdit = () => {
-    const sanitized: PenerimaanLainnyaItem[] = draftItems.map((row) => ({
-      ...row,
-      keterangan: row.keterangan.trim() || '-',
-      tunai: Math.max(0, Math.round(Number(row.tunai) || 0)),
-      transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
-      cek: Math.max(0, Math.round(Number(row.cek) || 0)),
-      kas: row.kas.trim(),
-    }));
+    const sanitized: PenerimaanLainnyaItem[] = draftItems.map((row) => {
+      const cleanDivisi = (row.divisi || '').trim();
+      const cleanKas = row.kas.trim();
+      return {
+        ...row,
+        ...(cleanDivisi ? { divisi: cleanDivisi } : { divisi: undefined }),
+        keterangan: row.keterangan.trim() || '-',
+        tunai: Math.max(0, Math.round(Number(row.tunai) || 0)),
+        transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
+        cek: Math.max(0, Math.round(Number(row.cek) || 0)),
+        kas: cleanKas,
+        cabang:
+          row.cabang ??
+          resolveActiveSettlementWilayah(
+            homebaseCabang,
+            allowedOperationalBranches,
+            cleanKas
+          ),
+      };
+    });
 
-    setItems(sanitized);
-    savePenerimaanLainnyaToStorage(sanitized);
+    const latestAll = loadPenerimaanLainnyaFromStorage();
+    const scopeIds = editScopeIdsRef.current;
+    const preservedOtherRows = latestAll.filter((r) => !scopeIds.has(r.id));
+    const mergedAll = [...sanitized, ...preservedOtherRows];
+
+    setItems(mergedAll);
+    savePenerimaanLainnyaToStorage(mergedAll);
     diffAndLogRecordList({
       modul: 'Penerimaan Lain',
-      beforeItems: items,
+      beforeItems: scopedItems,
       afterItems: sanitized,
       getId: (r) => r.id,
       getReferensi: (r) => `${r.keterangan} (${formatDateDDMMYYYY(r.tglSetor)})`,
@@ -159,7 +275,10 @@ export function PenerimaanLainnyaModule() {
         `Transaksi dihapus (Tunai: ${formatNominal(r.tunai)}; Transfer: ${formatNominal(r.transfer)}; Cek: ${formatNominal(r.cek)}; Kas: ${r.kas || '-'})`,
     });
     setDraftItems([]);
+    setManualKasIds(new Set());
+    editScopeIdsRef.current = new Set();
     setIsEditing(false);
+    markSynced();
     triggerNotice('Perubahan data Penerimaan Lainnya berhasil disimpan.');
   };
 
@@ -168,18 +287,61 @@ export function PenerimaanLainnyaModule() {
     field: K,
     value: PenerimaanLainnyaItem[K]
   ) => {
+    if (field === 'kas') {
+      const kasStr = String(value ?? '').trim();
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        if (kasStr) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    }
+
+    const isCashOrDivisi =
+      field === 'tunai' || field === 'transfer' || field === 'cek' || field === 'divisi';
+
     setDraftItems((prev) =>
-      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+      prev.map((row) => {
+        if (row.id !== id) return row;
+        const nextRow: PenerimaanLainnyaItem = { ...row, [field]: value };
+        if (isCashOrDivisi) {
+          const isManual = manualKasIds.has(id);
+          const baseKas = field === 'divisi' && !isManual ? '' : nextRow.kas;
+          nextRow.kas = resolveAutoKasValue({
+            divisi: nextRow.divisi,
+            tunai: Number(nextRow.tunai) || 0,
+            transfer: Number(nextRow.transfer) || 0,
+            cek: Number(nextRow.cek) || 0,
+            currentKas: baseKas,
+            isManualKas: isManual,
+            defaultKasMap: divisiDefaultKasMap,
+            wilayah: resolveActiveSettlementWilayah(
+              homebaseCabang,
+              allowedOperationalBranches,
+              nextRow.kas
+            ),
+            allowedKas: allowedKasList,
+          });
+        }
+        return nextRow;
+      })
     );
   };
 
   const handleDeleteDraftRow = (id: string) => {
     if (!canDeleteData) return;
     setDraftItems((prev) => prev.filter((row) => row.id !== id));
+    setManualKasIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
   };
 
   const handleSaveNewItems = (newItems: PenerimaanLainnyaItem[]) => {
-    const updated = [...newItems, ...items];
+    const latestAll = loadPenerimaanLainnyaFromStorage();
+    const updated = [...newItems, ...latestAll];
     setItems(updated);
     savePenerimaanLainnyaToStorage(updated);
     if (newItems.length > 0) {
@@ -289,7 +451,7 @@ export function PenerimaanLainnyaModule() {
                 setSearchQuery(e.target.value);
                 setCurrentPage(1);
               }}
-              placeholder="Search (Keterangan, Kas)"
+              placeholder="Search (Divisi, Keterangan, Kas)"
               aria-label="Search Penerimaan Lainnya"
               className="w-full pl-9 pr-8 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600 transition-colors"
             />
@@ -349,6 +511,13 @@ export function PenerimaanLainnyaModule() {
           </div>
         </div>
 
+        <BackgroundSyncBanner
+          visible={isEditing && hasBackgroundUpdate}
+          onReload={handleReloadDraftFromBackground}
+          onDismiss={markSynced}
+          message="Ada pembaruan data Penerimaan Lainnya dari perangkat lain di latar belakang. Draft edit Anda tetap aman."
+        />
+
         {/* Baris Aksi Tabel (Kanan Atas: Edit | Save) */}
         <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -361,7 +530,7 @@ export function PenerimaanLainnyaModule() {
             ) : (
               <span className="inline-flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-400" />
-                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {items.length} data
+                Tabel terkunci (read-only) · Menampilkan {filteredItems.length} dari {scopedItems.length} data
               </span>
             )}
           </div>
@@ -391,7 +560,7 @@ export function PenerimaanLainnyaModule() {
                 <button
                   type="button"
                   onClick={handleStartEdit}
-                  disabled={items.length === 0}
+                  disabled={scopedItems.length === 0}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200/80 disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed border border-slate-300 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5" />
@@ -402,13 +571,16 @@ export function PenerimaanLainnyaModule() {
           )}
         </div>
 
-        {/* Tabel Utama Daftar Penerimaan Lainnya (6 Kolom persis) */}
+        {/* Tabel Utama Daftar Penerimaan Lainnya */}
         <div className="flex-1 min-h-[380px] border border-slate-300 rounded-md overflow-auto bg-white">
-          <table className="w-full text-sm border-collapse min-w-[820px]">
+          <table className="w-full text-sm border-collapse min-w-[920px]">
             <thead className="bg-slate-100 text-slate-700 sticky top-0 z-10 border-b border-slate-300">
               <tr className="text-xs font-semibold">
                 <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
                   Tgl Setor
+                </th>
+                <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-32">
+                  Divisi
                 </th>
                 <th className="px-3 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
                   Keterangan
@@ -435,7 +607,7 @@ export function PenerimaanLainnyaModule() {
               {filteredItems.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={isEditing && canDeleteData ? 7 : 6}
+                    colSpan={isEditing && canDeleteData ? 8 : 7}
                     className="px-6 py-14 text-center text-slate-500"
                   >
                     <p className="text-sm font-medium text-slate-700 mb-1">
@@ -500,7 +672,33 @@ export function PenerimaanLainnyaModule() {
                       )}
                     </td>
 
-                    {/* 2. Keterangan */}
+                    {/* 2. Divisi */}
+                    <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
+                      {isEditing ? (
+                        <select
+                          value={row.divisi || ''}
+                          onChange={(e) =>
+                            handleDraftFieldChange(row.id, 'divisi', e.target.value)
+                          }
+                          aria-label="Divisi"
+                          className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        >
+                          <option value="">-- Divisi --</option>
+                          {row.divisi && !masterDivisi.includes(row.divisi) && (
+                            <option value={row.divisi}>{row.divisi}</option>
+                          )}
+                          {masterDivisi.map((d) => (
+                            <option key={d} value={d}>
+                              {d}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="text-slate-700">{row.divisi || '-'}</span>
+                      )}
+                    </td>
+
+                    {/* 3. Keterangan */}
                     <td className="px-3 py-2 border-r border-slate-200">
                       {isEditing ? (
                         <input
@@ -609,10 +807,7 @@ export function PenerimaanLainnyaModule() {
                           className="w-full px-1.5 py-1 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                         >
                           <option value="">-- Kas --</option>
-                          {row.kas && !masterKas.includes(row.kas) && (
-                            <option value={row.kas}>{row.kas}</option>
-                          )}
-                          {masterKas.map((k) => (
+                          {filterAllowedKasOptions(masterKas, allowedKasList, row.kas).map((k) => (
                             <option key={k} value={k}>
                               {k}
                             </option>
@@ -645,7 +840,7 @@ export function PenerimaanLainnyaModule() {
             {/* Baris Total di bagian bawah tabel untuk Tunai, Transfer, Cek */}
             <tfoot className="bg-slate-100 sticky bottom-0 border-t-2 border-slate-300 font-bold text-slate-900">
               <tr className="text-xs sm:text-sm">
-                <td colSpan={2} className="px-3 py-2.5 text-right border-r border-slate-200">
+                <td colSpan={3} className="px-3 py-2.5 text-right border-r border-slate-200">
                   Total ({filteredItems.length} Transaksi)
                 </td>
                 <td className="px-3 py-2.5 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">

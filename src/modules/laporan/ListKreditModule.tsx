@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
+  ArrowLeftRight,
   Check,
   Download,
   FileSpreadsheet,
@@ -11,21 +12,30 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
-import { loadMasterDivisi } from '../../data/masterDataStorage';
+import { CabangWilayah, loadMasterDivisi } from '../../data/masterDataStorage';
 import {
   deleteOpeningKreditItem,
   loadOpeningKreditItems,
   OpeningKreditItem,
-  saveOpeningKreditItems,
 } from '../../data/openingBalanceStorage';
-import { loadSetoranPenagihanFromStorage } from '../../data/setoranPenagihanStorage';
+import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
+import {
+  buildCrossBranchCreditPaymentIndex,
+  computeEffectiveCreditPaid,
+  loadSetoranPenagihanFromStorage,
+} from '../../data/setoranPenagihanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
+import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { recordAuditLog } from '../../services/auditLogService';
-import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
+import { DeliveryItem } from '../../types/delivery';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
-import { computePelunasanTotal, SetoranPenagihanItem } from '../../types/setoranPenagihan';
+import { SetoranPenagihanItem } from '../../types/setoranPenagihan';
 import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { TandaTerimaItem } from '../../types/tandaTerima';
+import { isBranchInAllowedList, resolveRecordCabang } from '../../utils/branchAccess';
 import { exportListKreditToExcel } from '../../utils/excelListKredit';
 import {
   downloadListKreditTemplate,
@@ -39,6 +49,7 @@ interface ListKreditDisplayRow extends SetoranPengantaranItem {
   isLunasReturFull?: boolean;
   originalKredit?: number;
   returFullDate?: string;
+  resolvedCabang?: CabangWilayah;
 }
 
 type ListKreditStatusFilter = 'aktif' | 'retur_full' | 'semua';
@@ -73,76 +84,171 @@ function computeRemainingCreditRows(
   setoranList: SetoranPengantaranItem[],
   openingKreditList: OpeningKreditItem[],
   penagihanList: SetoranPenagihanItem[],
-  returFullMap: Map<string, string>
+  returFullMap: Map<string, string>,
+  deliveryList: DeliveryItem[],
+  tandaTerimaList: TandaTerimaItem[],
+  posoMwLookup: Map<string, string>
 ): ListKreditDisplayRow[] {
-  const paidByDeliveryId = new Map<string, number>();
-  const paidByFaktur = new Map<string, number>();
-  const returFullSettledDeliveryIds = new Set<string>();
-  const returFullSettledFakturs = new Set<string>();
+  const deliveryById = new Map<string, DeliveryItem>();
+  deliveryList.forEach((d) => deliveryById.set(d.id, d));
 
-  penagihanList.forEach((p) => {
-    const paid = computePelunasanTotal(p);
-    if (p.deliveryId) {
-      paidByDeliveryId.set(p.deliveryId, (paidByDeliveryId.get(p.deliveryId) ?? 0) + paid);
-    }
-    const normFaktur = (p.noFaktur || '').trim().toLowerCase();
-    if (normFaktur) {
-      paidByFaktur.set(normFaktur, (paidByFaktur.get(normFaktur) ?? 0) + paid);
-    }
-    if (p.returFullId) {
-      if (p.deliveryId) returFullSettledDeliveryIds.add(p.deliveryId);
-      if (normFaktur) returFullSettledFakturs.add(normFaktur);
+  const ttById = new Map<string, TandaTerimaItem>();
+  const ttByNoAndFaktur = new Map<string, TandaTerimaItem>();
+  const latestTTByFaktur = new Map<string, TandaTerimaItem>();
+  tandaTerimaList.forEach((tt) => {
+    ttById.set(tt.id, tt);
+    const normTT = (tt.noTandaTerima || '').trim().toLowerCase();
+    const normF = (tt.noFaktur || '').trim().toLowerCase();
+    if (normTT && normF) ttByNoAndFaktur.set(`${normTT}::${normF}`, tt);
+    if (normF) {
+      const prev = latestTTByFaktur.get(normF);
+      if (!prev || (tt.tglTandaTerima || '') >= (prev.tglTandaTerima || '')) {
+        latestTTByFaktur.set(normF, tt);
+      }
     }
   });
 
-  const seenFakturs = new Set<string>();
+  const resolveLinkedTT = (
+    dlv: DeliveryItem | undefined,
+    noTT: string | undefined,
+    normFaktur: string
+  ): TandaTerimaItem | undefined => {
+    if (dlv?.tandaTerimaId) {
+      const byId = ttById.get(dlv.tandaTerimaId);
+      if (byId) return byId;
+    }
+    const cleanTT = (noTT || dlv?.noTandaTerima || '').trim().toLowerCase();
+    if (cleanTT && normFaktur) {
+      const byPair = ttByNoAndFaktur.get(`${cleanTT}::${normFaktur}`);
+      if (byPair) return byPair;
+    }
+    return normFaktur ? latestTTByFaktur.get(normFaktur) : undefined;
+  };
+
+  const paymentIndex = buildCrossBranchCreditPaymentIndex({
+    setoranPengantaran: setoranList,
+    penagihanList,
+    deliveryById,
+    ttById,
+    ttByNoAndFaktur,
+  });
+
+  const activeSetoranCredits = setoranList.filter((row) => (Number(row.kredit) || 0) > 0);
+  const nonCrossSetoranFakturs = new Set<string>();
+  const creditRowCountByFaktur = new Map<string, number>();
+
+  const enrichedSetoran = activeSetoranCredits.map((row) => {
+    const normFaktur = (row.noFaktur || '').trim().toLowerCase();
+    const dlv = row.deliveryId ? deliveryById.get(row.deliveryId) : undefined;
+    const linkedTT = resolveLinkedTT(dlv, row.noTandaTerima, normFaktur);
+    const isCrossSplit = Boolean(
+      dlv?.isLintasCabang ||
+        linkedTT?.isLintasCabang ||
+        (row.isLintasCabang && Boolean(row.noTandaTerima || dlv?.noTandaTerima))
+    );
+    const isLintas = Boolean(row.isLintasCabang || dlv?.isLintasCabang || linkedTT?.isLintasCabang);
+    const originBranch: CabangWilayah | undefined =
+      dlv?.cabangAsal || linkedTT?.cabangAsal || row.cabangAsal;
+
+    if (normFaktur) {
+      creditRowCountByFaktur.set(normFaktur, (creditRowCountByFaktur.get(normFaktur) ?? 0) + 1);
+      if (!isCrossSplit) nonCrossSetoranFakturs.add(normFaktur);
+    }
+
+    const resolvedCabang: CabangWilayah =
+      isCrossSplit && (linkedTT?.cabang || dlv?.cabang || row.cabang)
+        ? (linkedTT?.cabang || dlv?.cabang || row.cabang)!
+        : resolveRecordCabang({
+            cabang: row.cabang || row.cabangAsal || linkedTT?.cabang,
+            posoMw: dlv?.posoMw || posoMwLookup.get(normFaktur),
+            divisi: row.divisi,
+            kas: row.kas,
+          });
+
+    return { row, normFaktur, dlv, linkedTT, isCrossSplit, isLintas, originBranch, resolvedCabang };
+  });
+
+  const eligibleOpening = openingKreditList.filter((rec) => {
+    if ((Number(rec.jumlah) || 0) <= 0) return false;
+    const normFaktur = (rec.noFaktur || '').trim().toLowerCase();
+    if (!normFaktur || nonCrossSetoranFakturs.has(normFaktur)) return false;
+    creditRowCountByFaktur.set(normFaktur, (creditRowCountByFaktur.get(normFaktur) ?? 0) + 1);
+    return true;
+  });
+
   const rows: ListKreditDisplayRow[] = [];
 
-  setoranList.forEach((row) => {
-    const nominalKredit = Number(row.kredit) || 0;
-    if (nominalKredit <= 0) return;
+  enrichedSetoran.forEach(
+    ({ row, normFaktur, dlv, linkedTT, isCrossSplit, isLintas, originBranch, resolvedCabang }) => {
+      const nominalKredit = Number(row.kredit) || 0;
+      const isReturFull =
+        paymentIndex.returFullSettledDeliveryIds.has(row.deliveryId) ||
+        (normFaktur
+          ? paymentIndex.returFullSettledFakturs.has(normFaktur) || returFullMap.has(normFaktur)
+          : false);
 
-    const normFaktur = (row.noFaktur || '').trim().toLowerCase();
-    if (normFaktur) seenFakturs.add(normFaktur);
-
-    const isReturFull =
-      returFullSettledDeliveryIds.has(row.deliveryId) ||
-      (normFaktur ? returFullSettledFakturs.has(normFaktur) || returFullMap.has(normFaktur) : false);
-
-    const totalDilunasi =
-      paidByDeliveryId.get(row.deliveryId) ?? (normFaktur ? paidByFaktur.get(normFaktur) : 0) ?? 0;
-    const sisaKredit = isReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
-
-    if (sisaKredit > 0 || isReturFull) {
-      rows.push({
-        ...row,
-        kredit: sisaKredit,
-        isLunasReturFull: isReturFull,
-        originalKredit: nominalKredit,
-        returFullDate: normFaktur ? returFullMap.get(normFaktur) || undefined : undefined,
-        ketPending: isReturFull
-          ? row.ketPending || 'Lunas (Retur Full)'
-          : row.ketPending,
+      const totalDilunasi = computeEffectiveCreditPaid({
+        deliveryId: row.deliveryId,
+        normFaktur,
+        creditRowCountForFaktur: normFaktur ? (creditRowCountByFaktur.get(normFaktur) ?? 1) : 1,
+        isRowCrossBranchSplit: isCrossSplit,
+        index: paymentIndex,
       });
+      const sisaKredit = isReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
+
+      if (sisaKredit > 0 || isReturFull) {
+        const resolvedNamaToko =
+          (linkedTT?.namaToko || '').trim() || (dlv?.namaToko || '').trim() || row.namaToko;
+        rows.push({
+          ...row,
+          namaToko: resolvedNamaToko,
+          noTandaTerima: row.noTandaTerima || dlv?.noTandaTerima || linkedTT?.noTandaTerima,
+          cabang: resolvedCabang,
+          resolvedCabang,
+          ...(isLintas
+            ? {
+                isLintasCabang: true,
+                cabangAsal: originBranch || (resolvedCabang === 'PS' ? 'MW' : 'PS'),
+              }
+            : {}),
+          kredit: sisaKredit,
+          isLunasReturFull: isReturFull,
+          originalKredit: nominalKredit,
+          returFullDate: normFaktur ? returFullMap.get(normFaktur) || undefined : undefined,
+          ketPending: isReturFull ? row.ketPending || 'Lunas (Retur Full)' : row.ketPending,
+        });
+      }
     }
-  });
+  );
 
-  openingKreditList.forEach((rec) => {
+  const seenOpeningFakturs = new Set<string>();
+  eligibleOpening.forEach((rec) => {
     const nominalKredit = Number(rec.jumlah) || 0;
-    if (nominalKredit <= 0) return;
-
     const normFaktur = (rec.noFaktur || '').trim().toLowerCase();
-    if (!normFaktur || seenFakturs.has(normFaktur)) return;
-    seenFakturs.add(normFaktur);
+    if (!normFaktur || seenOpeningFakturs.has(normFaktur)) return;
+    seenOpeningFakturs.add(normFaktur);
+
+    const linkedTT = latestTTByFaktur.get(normFaktur);
+    const isLinkedTTCross = Boolean(linkedTT?.isLintasCabang);
+    const resolvedCabang = resolveRecordCabang({
+      cabang: isLinkedTTCross ? linkedTT?.cabangAsal : linkedTT?.cabang,
+      posoMw: posoMwLookup.get(normFaktur),
+      divisi: rec.divisi,
+    });
 
     const syntheticDeliveryId = `lka_${rec.id}`;
     const isReturFull =
-      returFullSettledDeliveryIds.has(syntheticDeliveryId) ||
-      returFullSettledFakturs.has(normFaktur) ||
+      paymentIndex.returFullSettledDeliveryIds.has(syntheticDeliveryId) ||
+      paymentIndex.returFullSettledFakturs.has(normFaktur) ||
       returFullMap.has(normFaktur);
 
-    const totalDilunasi =
-      paidByDeliveryId.get(syntheticDeliveryId) ?? paidByFaktur.get(normFaktur) ?? 0;
+    const totalDilunasi = computeEffectiveCreditPaid({
+      deliveryId: syntheticDeliveryId,
+      normFaktur,
+      creditRowCountForFaktur: creditRowCountByFaktur.get(normFaktur) ?? 1,
+      isRowCrossBranchSplit: false,
+      index: paymentIndex,
+    });
     const sisaKredit = isReturFull ? 0 : Math.max(0, nominalKredit - totalDilunasi);
 
     if (sisaKredit > 0 || isReturFull) {
@@ -170,6 +276,8 @@ function computeRemainingCreditRows(
         transfer: 0,
         cek: 0,
         aje: 0,
+        cabang: resolvedCabang,
+        resolvedCabang,
         isLunasReturFull: isReturFull,
         originalKredit: nominalKredit,
         returFullDate: returFullMap.get(normFaktur) || undefined,
@@ -181,7 +289,20 @@ function computeRemainingCreditRows(
 }
 
 export function ListKreditModule() {
-  const { canEditOperational, canDeleteData } = useAuth();
+  const {
+    canEditOperational,
+    canDeleteData,
+    allowedOperationalBranches,
+    canCrossBranchSetoran,
+    homebaseCabang,
+  } = useAuth();
+  const canToggleCrossBranch =
+    canCrossBranchSetoran && allowedOperationalBranches.length === 1;
+  const otherBranchLabel =
+    (homebaseCabang === 'MW' || allowedOperationalBranches[0] === 'MW')
+      ? 'Poso (PS)'
+      : 'Morowali (MW)';
+
   const [setoranList, setSetoranList] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
   );
@@ -191,8 +312,14 @@ export function ListKreditModule() {
   const [penagihanList, setPenagihanList] = useState<SetoranPenagihanItem[]>(() =>
     loadSetoranPenagihanFromStorage()
   );
+  const [penjualanList, setPenjualanList] = useState(() => loadPenjualanFromStorage());
+  const [deliveryList, setDeliveryList] = useState(() => loadDeliveryFromStorage());
+  const [tandaTerimaList, setTandaTerimaList] = useState<TandaTerimaItem[]>(() =>
+    loadTandaTerimaFromStorage()
+  );
   const [masterDivisi, setMasterDivisi] = useState<string[]>(() => loadMasterDivisi());
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [showCrossBranchCredits, setShowCrossBranchCredits] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const triggerNotice = (message: string) => {
@@ -214,16 +341,21 @@ export function ListKreditModule() {
   );
   const [statusFilter, setStatusFilter] = useState<ListKreditStatusFilter>('aktif');
 
-  useEffect(() => {
-    const handleCloudSync = () => {
-      setSetoranList(loadSetoranPengantaranFromStorage());
-      setOpeningKreditList(loadOpeningKreditItems());
-      setPenagihanList(loadSetoranPenagihanFromStorage());
-      setReturFullMap(loadReturFullDateByFaktur());
-    };
-    window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-    return () => window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+  const handleCloudSync = useCallback(() => {
+    setSetoranList(loadSetoranPengantaranFromStorage());
+    setOpeningKreditList(loadOpeningKreditItems());
+    setPenagihanList(loadSetoranPenagihanFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
+    setDeliveryList(loadDeliveryFromStorage());
+    setTandaTerimaList(loadTandaTerimaFromStorage());
+    setMasterDivisi(loadMasterDivisi());
+    setReturFullMap(loadReturFullDateByFaktur());
   }, []);
+
+  useBackgroundSync({
+    isLocked: isImportModalOpen,
+    onSilentRefresh: handleCloudSync,
+  });
 
   // Report table state — strictly hidden until user clicks Search
   const [hasSearched, setHasSearched] = useState<boolean>(false);
@@ -236,10 +368,73 @@ export function ListKreditModule() {
     noFaktur: '',
   });
 
+  const buildPosoMwLookup = useCallback(
+    (
+      deliveries: ReturnType<typeof loadDeliveryFromStorage>,
+      penjualan: ReturnType<typeof loadPenjualanFromStorage>
+    ) => {
+      const map = new Map<string, string>();
+      penjualan.forEach((p) => {
+        const key = (p.noFaktur || '').trim().toLowerCase();
+        if (key && p.posoMw) map.set(key, p.posoMw);
+      });
+      deliveries.forEach((d) => {
+        const key = (d.noFaktur || '').trim().toLowerCase();
+        if (key && d.posoMw) map.set(key, d.posoMw);
+      });
+      return map;
+    },
+    []
+  );
+
+  const posoMwLookup = useMemo(
+    () => buildPosoMwLookup(deliveryList, penjualanList),
+    [deliveryList, penjualanList, buildPosoMwLookup]
+  );
+
+  const isRowInAllowedBranch = useCallback(
+    (
+      row: ListKreditDisplayRow,
+      lookup: Map<string, string>,
+      includeCrossBranchOverride?: boolean
+    ) => {
+      const includeCross = includeCrossBranchOverride ?? showCrossBranchCredits;
+      if (allowedOperationalBranches.length >= 2) return true;
+      if (includeCross && canCrossBranchSetoran) return true;
+      const cabang =
+        row.resolvedCabang ||
+        resolveRecordCabang({
+          cabang: row.cabang,
+          posoMw: lookup.get((row.noFaktur || '').trim().toLowerCase()),
+          divisi: row.divisi,
+          kas: row.kas,
+        });
+      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+    },
+    [allowedOperationalBranches, showCrossBranchCredits, canCrossBranchSetoran]
+  );
+
   const allCreditRows = useMemo(
     () =>
-      computeRemainingCreditRows(setoranList, openingKreditList, penagihanList, returFullMap),
-    [setoranList, openingKreditList, penagihanList, returFullMap]
+      computeRemainingCreditRows(
+        setoranList,
+        openingKreditList,
+        penagihanList,
+        returFullMap,
+        deliveryList,
+        tandaTerimaList,
+        posoMwLookup
+      ).filter((row) => isRowInAllowedBranch(row, posoMwLookup)),
+    [
+      setoranList,
+      openingKreditList,
+      penagihanList,
+      returFullMap,
+      deliveryList,
+      tandaTerimaList,
+      isRowInAllowedBranch,
+      posoMwLookup,
+    ]
   );
 
   const liveOutstandingCredits = useMemo(
@@ -263,21 +458,16 @@ export function ListKreditModule() {
     return set;
   }, [setoranList]);
 
-  // Available PIC options from skppf_setoran_pengantaran + skppf_list_kredit_awal
+  // Available PIC options from scoped credits
   const picOptions = useMemo(() => {
     const set = new Set<string>();
-    setoranList.forEach((row) => {
-      if (row.pic?.trim()) {
-        set.add(row.pic.trim());
-      }
-    });
-    openingKreditList.forEach((row) => {
+    allCreditRows.forEach((row) => {
       if (row.pic?.trim()) {
         set.add(row.pic.trim());
       }
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'id'));
-  }, [setoranList, openingKreditList]);
+  }, [allCreditRows]);
 
   // Count total outstanding credit invoices available in storage for subtle subtitle context
   const totalAvailableCreditCount = liveOutstandingCredits.length;
@@ -301,15 +491,25 @@ export function ListKreditModule() {
     latestOpening: OpeningKreditItem[],
     latestPenagihan: SetoranPenagihanItem[],
     latestReturFullMap: Map<string, string> = returFullMap,
-    overrideStatus?: ListKreditStatusFilter
+    overrideStatus?: ListKreditStatusFilter,
+    lookupOverride?: Map<string, string>,
+    deliveriesOverride?: DeliveryItem[],
+    tandaTerimaOverride?: TandaTerimaItem[],
+    includeCrossOverride?: boolean
   ) => {
     const activeStatus = overrideStatus ?? statusFilter;
+    const activeLookup = lookupOverride ?? posoMwLookup;
+    const activeDeliveries = deliveriesOverride ?? deliveryList;
+    const activeTT = tandaTerimaOverride ?? tandaTerimaList;
     const allCredits = computeRemainingCreditRows(
       latestSetoran,
       latestOpening,
       latestPenagihan,
-      latestReturFullMap
-    );
+      latestReturFullMap,
+      activeDeliveries,
+      activeTT,
+      activeLookup
+    ).filter((row) => isRowInAllowedBranch(row, activeLookup, includeCrossOverride));
     const fakturQ = noFakturQuery.trim().toLowerCase();
 
     const filtered = allCredits.filter((row) => {
@@ -356,11 +556,26 @@ export function ListKreditModule() {
     const latestOpening = loadOpeningKreditItems();
     const latestPenagihan = loadSetoranPenagihanFromStorage();
     const latestReturFull = loadReturFullDateByFaktur();
+    const latestPenjualan = loadPenjualanFromStorage();
+    const latestDelivery = loadDeliveryFromStorage();
+    const latestTT = loadTandaTerimaFromStorage();
     setSetoranList(latestSetoran);
     setOpeningKreditList(latestOpening);
     setPenagihanList(latestPenagihan);
     setReturFullMap(latestReturFull);
-    runSearchWithData(latestSetoran, latestOpening, latestPenagihan, latestReturFull);
+    setPenjualanList(latestPenjualan);
+    setDeliveryList(latestDelivery);
+    setTandaTerimaList(latestTT);
+    runSearchWithData(
+      latestSetoran,
+      latestOpening,
+      latestPenagihan,
+      latestReturFull,
+      undefined,
+      buildPosoMwLookup(latestDelivery, latestPenjualan),
+      latestDelivery,
+      latestTT
+    );
   };
 
   const handleImportOpeningKredit = async (
@@ -729,6 +944,43 @@ export function ListKreditModule() {
               </div>
             </div>
 
+            {/* 6. Jembatan Lintas Cabang (khusus user dengan izin lintas cabang) */}
+            {canToggleCrossBranch && (
+              <div className="grid grid-cols-1 sm:grid-cols-12 sm:items-center gap-1.5 sm:gap-3 pt-1">
+                <div className="sm:col-span-3 text-xs font-semibold text-slate-800">
+                  Lintas Cabang
+                </div>
+                <div className="sm:col-span-9">
+                  <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-violet-200 bg-violet-50/70 text-xs font-semibold text-violet-950 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showCrossBranchCredits}
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        setShowCrossBranchCredits(nextVal);
+                        if (hasSearched) {
+                          runSearchWithData(
+                            setoranList,
+                            openingKreditList,
+                            penagihanList,
+                            returFullMap,
+                            undefined,
+                            undefined,
+                            undefined,
+                            undefined,
+                            nextVal
+                          );
+                        }
+                      }}
+                      className="w-4 h-4 rounded border-slate-400 text-violet-700 focus:ring-violet-600 cursor-pointer"
+                    />
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-violet-700 shrink-0" />
+                    Tampilkan Faktur Kredit Lintas Cabang ({otherBranchLabel})
+                  </label>
+                </div>
+              </div>
+            )}
+
             {/* Baris Tombol Search */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 sm:gap-3 pt-1.5">
               <div className="sm:col-span-3" />
@@ -828,9 +1080,29 @@ export function ListKreditModule() {
 
                       {/* 3. No Faktur */}
                       <td className="px-3 py-2 border-r border-slate-200 whitespace-nowrap">
-                        <div className="font-mono font-medium text-slate-900">{row.noFaktur}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-medium text-slate-900">
+                            {row.noFaktur}
+                          </span>
+                          {row.isLintasCabang && (
+                            <span className="inline-flex items-center gap-1 rounded bg-violet-50 border border-violet-200 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800 whitespace-nowrap">
+                              <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
+                              Lintas Cabang (Faktur {row.cabangAsal || (row.cabang === 'PS' ? 'MW' : 'PS')})
+                            </span>
+                          )}
+                          {!row.isLintasCabang &&
+                            showCrossBranchCredits &&
+                            allowedOperationalBranches.length === 1 &&
+                            row.resolvedCabang &&
+                            !allowedOperationalBranches.includes(row.resolvedCabang) && (
+                              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 whitespace-nowrap">
+                                Cabang {row.resolvedCabang}
+                              </span>
+                            )}
+                        </div>
                         <div className="text-[11px] font-mono tabular-nums text-slate-400">
                           Tgl Kredit: {formatDateDDMMYYYY(row.tglSetor)} · {row.pic}
+                          {row.noTandaTerima ? ` · ${row.noTandaTerima}` : ''}
                         </div>
                       </td>
 

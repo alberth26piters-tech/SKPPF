@@ -21,6 +21,7 @@ import {
 } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { PenjualanItem } from '../../types/penjualan';
+import { cabangToPosoMwLabel } from '../../utils/branchAccess';
 import {
   downloadPenjualanTemplate,
   parsePenjualanFile,
@@ -52,7 +53,7 @@ type InputSourceTab = 'file' | 'paste';
 type PreviewTab = 'valid' | 'duplicate';
 
 export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModalProps) {
-  const { canDeleteData } = useAuth();
+  const { canDeleteData, allowedImportBranches } = useAuth();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [sourceTab, setSourceTab] = useState<InputSourceTab>('file');
   const [pastedText, setPastedText] = useState('');
@@ -69,6 +70,23 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [autoAddDivisi, setAutoAddDivisi] = useState(true);
   const [previewTab, setPreviewTab] = useState<PreviewTab>('valid');
+  const [targetWilayahOverride, setTargetWilayahOverride] = useState<'FILE' | 'Poso' | 'MW'>(() =>
+    allowedImportBranches.length === 1
+      ? cabangToPosoMwLabel(allowedImportBranches[0])
+      : 'FILE'
+  );
+
+  // Terapkan cabang tujuan import (terkunci jika user hanya punya 1 cabang import, atau opsional override jika punya PS & MW)
+  const effectiveParsedItems = useMemo(() => {
+    const forcedLabel =
+      allowedImportBranches.length === 1
+        ? cabangToPosoMwLabel(allowedImportBranches[0])
+        : targetWilayahOverride === 'FILE'
+          ? null
+          : targetWilayahOverride;
+    if (!forcedLabel) return parsedItems;
+    return parsedItems.map((row) => ({ ...row, posoMw: forcedLabel }));
+  }, [parsedItems, allowedImportBranches, targetWilayahOverride]);
 
   // Snapshot latest saved Penjualan from localStorage (synced with Firebase skppf-18448)
   const existingPenjualan = useMemo(() => loadPenjualanFromStorage(), []);
@@ -90,12 +108,12 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
   const { validItems, quarantinedItems } = useMemo(
     () =>
       partitionPenjualanDuplicates({
-        incomingItems: parsedItems,
+        incomingItems: effectiveParsedItems,
         existingItems: existingPenjualan,
         importMode,
         sourceType: parsedSource,
       }),
-    [parsedItems, existingPenjualan, importMode, parsedSource]
+    [effectiveParsedItems, existingPenjualan, importMode, parsedSource]
   );
 
   const { matchedKanvasCodes, matchedKanvasCount } = useMemo(() => {
@@ -333,6 +351,37 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
               <Download className="w-3.5 h-3.5" />
               Download Template Excel
             </button>
+          </div>
+
+          {/* Pemilihan Cabang Tujuan Import (Poso PS vs Morowali MW) */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-md border border-slate-200 bg-slate-50 text-xs">
+            <div className="text-slate-700">
+              <span className="font-semibold text-slate-900">Target Cabang Import:</span>{' '}
+              {allowedImportBranches.length === 1 ? (
+                <span className="inline-flex items-center px-2 py-0.5 ml-1 rounded font-semibold bg-sky-100 text-sky-900 border border-sky-200">
+                  {allowedImportBranches[0] === 'MW' ? 'Morowali (MW)' : 'Poso (PS)'}
+                </span>
+              ) : (
+                <span className="text-slate-600">
+                  Anda memiliki izin import untuk Poso (PS) &amp; Morowali (MW).
+                </span>
+              )}
+            </div>
+
+            {allowedImportBranches.length >= 2 && (
+              <select
+                value={targetWilayahOverride}
+                onChange={(e) =>
+                  setTargetWilayahOverride(e.target.value as 'FILE' | 'Poso' | 'MW')
+                }
+                aria-label="Target Cabang Import Penjualan"
+                className="px-2.5 py-1 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
+              >
+                <option value="FILE">Ikuti Kolom Poso/MW pada File</option>
+                <option value="Poso">Tetapkan Semua ke Poso (PS)</option>
+                <option value="MW">Tetapkan Semua ke Morowali (MW)</option>
+              </select>
+            )}
           </div>
 
           {/* Input Area: File Upload OR Paste Data */}

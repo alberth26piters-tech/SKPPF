@@ -1,7 +1,20 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Save, Trash2, X } from 'lucide-react';
-import { loadMasterKas } from '../../data/masterDataStorage';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
+import { useAuth } from '../../context/AuthContext';
+import {
+  DivisiDefaultKasMap,
+  loadDivisiDefaultKasMap,
+  loadMasterDivisi,
+  loadMasterKas,
+  resolveAutoKasValue,
+} from '../../data/masterDataStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { PenerimaanLainnyaItem } from '../../types/kasTransaksi';
+import {
+  filterAllowedKasOptions,
+  resolveActiveSettlementWilayah,
+} from '../../utils/branchAccess';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
 
 interface AddPenerimaanLainnyaDrawerProps {
@@ -13,6 +26,7 @@ interface AddPenerimaanLainnyaDrawerProps {
 interface DraftRow {
   tempId: string;
   tglSetor: string;
+  divisi: string;
   keterangan: string;
   tunai: number;
   transfer: number;
@@ -20,15 +34,16 @@ interface DraftRow {
   kas: string;
 }
 
-function createEmptyRow(defaultKas: string): DraftRow {
+function createEmptyRow(tglSetor?: string, divisi = ''): DraftRow {
   return {
     tempId: generateId('pl-row'),
-    tglSetor: getTodayISO(),
+    tglSetor: tglSetor || getTodayISO(),
+    divisi,
     keterangan: '',
     tunai: 0,
     transfer: 0,
     cek: 0,
-    kas: defaultKas,
+    kas: '',
   };
 }
 
@@ -37,21 +52,45 @@ export function AddPenerimaanLainnyaDrawer({
   onClose,
   onSave,
 }: AddPenerimaanLainnyaDrawerProps) {
+  const { homebaseCabang, allowedOperationalBranches, allowedKasList } = useAuth();
   const [masterKas, setMasterKas] = useState<string[]>([]);
+  const [masterDivisi, setMasterDivisi] = useState<string[]>([]);
+  const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>({});
   const [rows, setRows] = useState<DraftRow[]>([]);
+  const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
   const [formError, setFormError] = useState<string>('');
   const firstInputRef = useRef<HTMLInputElement>(null);
 
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: open,
+    onBackgroundRefresh: () => {},
+  });
+
   useEffect(() => {
     if (!open) return;
-    const kasList = loadMasterKas();
-    setMasterKas(kasList);
-    setRows([createEmptyRow(kasList[0] ?? '')]);
+    setMasterKas(loadMasterKas());
+    setMasterDivisi(loadMasterDivisi());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    setRows([createEmptyRow()]);
+    setManualKasIds(new Set());
     setFormError('');
+    markSynced();
     window.setTimeout(() => {
       firstInputRef.current?.focus();
     }, 60);
-  }, [open]);
+  }, [open, markSynced]);
+
+  const handleReloadMaster = () => {
+    setMasterKas(loadMasterKas());
+    setMasterDivisi(loadMasterDivisi());
+    setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
+    markSynced();
+  };
+
+  const allowedKasOptions = useMemo(
+    () => filterAllowedKasOptions(masterKas, allowedKasList),
+    [masterKas, allowedKasList]
+  );
 
   const totals = useMemo(() => {
     return rows.reduce(
@@ -70,31 +109,63 @@ export function AddPenerimaanLainnyaDrawer({
     field: K,
     value: DraftRow[K]
   ) => {
+    if (field === 'kas') {
+      const kasStr = String(value ?? '').trim();
+      setManualKasIds((prev) => {
+        const next = new Set(prev);
+        if (kasStr) next.add(tempId);
+        else next.delete(tempId);
+        return next;
+      });
+    }
+
+    const isCashOrDivisi =
+      field === 'tunai' || field === 'transfer' || field === 'cek' || field === 'divisi';
+
     setRows((prev) =>
-      prev.map((row) => (row.tempId === tempId ? { ...row, [field]: value } : row))
+      prev.map((row) => {
+        if (row.tempId !== tempId) return row;
+        const nextRow: DraftRow = { ...row, [field]: value };
+        if (isCashOrDivisi) {
+          const isManual = manualKasIds.has(tempId);
+          // If Divisi changed and Kas wasn't manually chosen, recalculate from new Divisi default
+          const baseKas = field === 'divisi' && !isManual ? '' : nextRow.kas;
+          nextRow.kas = resolveAutoKasValue({
+            divisi: nextRow.divisi,
+            tunai: Number(nextRow.tunai) || 0,
+            transfer: Number(nextRow.transfer) || 0,
+            cek: Number(nextRow.cek) || 0,
+            currentKas: baseKas,
+            isManualKas: isManual,
+            defaultKasMap: divisiDefaultKasMap,
+            wilayah: resolveActiveSettlementWilayah(
+              homebaseCabang,
+              allowedOperationalBranches,
+              nextRow.kas
+            ),
+            allowedKas: allowedKasList,
+          });
+        }
+        return nextRow;
+      })
     );
     if (formError) setFormError('');
   };
 
   const handleAddRow = () => {
     const lastRow = rows[rows.length - 1];
-    setRows((prev) => [
-      ...prev,
-      {
-        tempId: generateId('pl-row'),
-        tglSetor: lastRow?.tglSetor || getTodayISO(),
-        keterangan: '',
-        tunai: 0,
-        transfer: 0,
-        cek: 0,
-        kas: lastRow?.kas || masterKas[0] || '',
-      },
-    ]);
+    setRows((prev) => [...prev, createEmptyRow(lastRow?.tglSetor, lastRow?.divisi || '')]);
   };
 
   const handleRemoveRow = (tempId: string) => {
     if (rows.length <= 1) return;
     setRows((prev) => prev.filter((r) => r.tempId !== tempId));
+    setManualKasIds((prev) => {
+      if (!prev.has(tempId)) return prev;
+      const next = new Set(prev);
+      next.delete(tempId);
+      return next;
+    });
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -126,15 +197,25 @@ export function AddPenerimaanLainnyaDrawer({
       }
     }
 
-    const created: PenerimaanLainnyaItem[] = rows.map((row) => ({
-      id: generateId('pl'),
-      tglSetor: row.tglSetor,
-      keterangan: row.keterangan.trim(),
-      tunai: Math.max(0, Math.round(Number(row.tunai) || 0)),
-      transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
-      cek: Math.max(0, Math.round(Number(row.cek) || 0)),
-      kas: row.kas.trim(),
-    }));
+    const created: PenerimaanLainnyaItem[] = rows.map((row) => {
+      const cleanDivisi = row.divisi.trim();
+      const cleanKas = row.kas.trim();
+      return {
+        id: generateId('pl'),
+        tglSetor: row.tglSetor,
+        ...(cleanDivisi ? { divisi: cleanDivisi } : {}),
+        keterangan: row.keterangan.trim(),
+        tunai: Math.max(0, Math.round(Number(row.tunai) || 0)),
+        transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
+        cek: Math.max(0, Math.round(Number(row.cek) || 0)),
+        kas: cleanKas,
+        cabang: resolveActiveSettlementWilayah(
+          homebaseCabang,
+          allowedOperationalBranches,
+          cleanKas
+        ),
+      };
+    });
 
     onSave(created);
     onClose();
@@ -174,19 +255,29 @@ export function AddPenerimaanLainnyaDrawer({
 
         <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 overflow-hidden">
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            <BackgroundSyncBanner
+              visible={hasBackgroundUpdate}
+              onReload={handleReloadMaster}
+              onDismiss={markSynced}
+              message="Ada pembaruan data baru dari perangkat lain di latar belakang. Inputan Anda tetap aman."
+            />
+
             {formError && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
                 {formError}
               </div>
             )}
 
-            {/* 6 Kolom Input Mendatar: Tgl Setor | Keterangan | Tunai | Transfer | Cek | Kas */}
+            {/* Kolom Input Mendatar: Tgl Setor | Divisi | Keterangan | Tunai | Transfer | Cek | Kas */}
             <div className="border border-slate-300 rounded-md overflow-x-auto bg-white">
-              <table className="w-full text-xs border-collapse min-w-[820px]">
+              <table className="w-full text-xs border-collapse min-w-[940px]">
                 <thead className="bg-slate-100 text-slate-700 border-b border-slate-300">
                   <tr className="font-semibold">
                     <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-36">
                       Tgl Setor
+                    </th>
+                    <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap w-36">
+                      Divisi
                     </th>
                     <th className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap">
                       Keterangan
@@ -225,7 +316,26 @@ export function AddPenerimaanLainnyaDrawer({
                         />
                       </td>
 
-                      {/* 2. Keterangan */}
+                      {/* 2. Divisi (Opsional — untuk isi Kas Default otomatis) */}
+                      <td className="px-2 py-2 border-r border-slate-200">
+                        <select
+                          value={row.divisi}
+                          onChange={(e) =>
+                            handleFieldChange(row.tempId, 'divisi', e.target.value)
+                          }
+                          aria-label={`Divisi baris ${idx + 1}`}
+                          className="w-full px-2 py-1.5 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 focus:border-blue-600"
+                        >
+                          <option value="">-- Divisi --</option>
+                          {masterDivisi.map((divOpt) => (
+                            <option key={divOpt} value={divOpt}>
+                              {divOpt}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+
+                      {/* 3. Keterangan */}
                       <td className="px-2 py-2 border-r border-slate-200">
                         <input
                           ref={idx === 0 ? firstInputRef : undefined}
@@ -306,11 +416,13 @@ export function AddPenerimaanLainnyaDrawer({
                           className="w-full px-2 py-1.5 text-xs text-slate-900 bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 focus:border-blue-600"
                         >
                           <option value="">-- Kas --</option>
-                          {masterKas.map((kasOpt) => (
-                            <option key={kasOpt} value={kasOpt}>
-                              {kasOpt}
-                            </option>
-                          ))}
+                          {filterAllowedKasOptions(allowedKasOptions, allowedKasList, row.kas).map(
+                            (kasOpt) => (
+                              <option key={kasOpt} value={kasOpt}>
+                                {kasOpt}
+                              </option>
+                            )
+                          )}
                         </select>
                       </td>
 
@@ -333,7 +445,7 @@ export function AddPenerimaanLainnyaDrawer({
 
                 <tfoot className="bg-slate-50 border-t border-slate-300 font-bold text-slate-900">
                   <tr>
-                    <td colSpan={2} className="px-2.5 py-2 text-right border-r border-slate-200">
+                    <td colSpan={3} className="px-2.5 py-2 text-right border-r border-slate-200">
                       Subtotal ({rows.length} Baris)
                     </td>
                     <td className="px-2.5 py-2 text-right border-r border-slate-200 font-mono tabular-nums whitespace-nowrap">

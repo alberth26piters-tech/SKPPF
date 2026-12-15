@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { OpeningKreditItem, OpeningPendingItem } from '../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
+import { resolveWilayahForImport } from './branchAccess';
 import { exportStyledExcel } from './excelStyled';
 import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
 import { generateId } from './format';
@@ -302,8 +303,8 @@ export async function parseFakturPendingFile(file: File): Promise<OpeningPending
 
     const parsedTglFaktur = parseExcelDateToISO(getCell('tglFaktur'), false);
     const tglFaktur = parsedTglFaktur || penjualanTglByFaktur.get(dupKey) || '';
-    const posoMw = getStr('posoMw');
     const divisi = getStr('divisi') || '-';
+    const posoMw = resolveWilayahForImport(getStr('posoMw'), divisi) || getStr('posoMw');
     const noRekap = getStr('noRekap');
     const area = areaRaw || '-';
     const keteranganPending = getStr('keteranganPending');
@@ -538,8 +539,8 @@ export async function parseListKreditFile(file: File): Promise<OpeningKreditPars
 
     const tglKredit = parseExcelDateToISO(getCell('tglKredit'), true);
     const pic = getStr('pic') || 'Saldo Awal';
-    const posoMw = getStr('posoMw');
     const divisi = getStr('divisi') || '-';
+    const posoMw = resolveWilayahForImport(getStr('posoMw'), divisi) || getStr('posoMw');
     const noRekap = getStr('noRekap');
     const area = getStr('area');
     const keterangan = getStr('keterangan');

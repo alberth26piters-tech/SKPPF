@@ -1,3 +1,5 @@
+import { CabangWilayah } from '../data/masterDataStorage';
+
 export type DeliveryMode = 'reguler' | 'kanvas' | 'faktur_menyusul';
 
 export interface DeliveryItem {
@@ -22,6 +24,12 @@ export interface DeliveryItem {
   merged_into_delivery_id?: string;
   /** Wilayah Poso/MW (khususnya untuk induk muatan kanvas & kirim dulu agar sinkron ke Penjualan & Laporan LK) */
   posoMw?: string;
+  /** Cabang operasional pengantaran ('PS' = Poso, 'MW' = Morowali) */
+  cabang?: CabangWilayah;
+  /** Penanda bahwa baris delivery ini berasal dari Tanda Terima pecahan lintas cabang */
+  isLintasCabang?: boolean;
+  /** Cabang asal faktur penjualan jika lintas cabang (misal 'MW') */
+  cabangAsal?: CabangWilayah;
   /** ISO date format YYYY-MM-DD (used for Periode filter) */
   tglMuat: string;
   rit: string;

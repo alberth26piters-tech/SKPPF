@@ -1,6 +1,8 @@
 import { PenjualanItem, PENJUALAN_STORAGE_KEY } from '../types/penjualan';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
+export { PENJUALAN_STORAGE_KEY };
+
 export const INITIAL_PENJUALAN_DATA: PenjualanItem[] = [
   {
     id: 'pj-001',

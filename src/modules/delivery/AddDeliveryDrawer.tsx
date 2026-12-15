@@ -1,11 +1,15 @@
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, FileClock, Plus, Save, Search, Trash2, Truck, X } from 'lucide-react';
+import { BackgroundSyncBanner } from '../../components/BackgroundSyncBanner';
+import { useAuth } from '../../context/AuthContext';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import { loadFakturPendingStatusMap } from '../../data/fakturPendingStorage';
-import { loadMasterDivisi } from '../../data/masterDataStorage';
+import { CabangWilayah, loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadOpeningPendingItems, OpeningPendingItem } from '../../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
+import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import {
   DeliveryItem,
   DeliveryMode,
@@ -26,6 +30,14 @@ import {
   PendingDeliveryCandidate,
   ReturFullLookup,
 } from '../../utils/deliveryPendingSync';
+import {
+  cabangToPosoMwLabel,
+  inferCabangFromDivisi,
+  inferStrictDivisiCabang,
+  isBranchInAllowedList,
+  normalizeCabangWilayah,
+  resolveRecordCabang,
+} from '../../utils/branchAccess';
 import { generateFakturMenyusulCode } from '../../utils/fakturMenyusulSync';
 import { formatNominal, generateId, getTodayISO } from '../../utils/format';
 import { getLinkedPenjualanForKanvas, normalizeKanvasCode } from '../../utils/kanvasSync';
@@ -58,6 +70,9 @@ interface StagedDeliveryRow {
   reloadedFromDeliveryId?: string;
   isPendingReload?: boolean;
   isSaldoAwal?: boolean;
+  cabang?: CabangWilayah;
+  isLintasCabang?: boolean;
+  cabangAsal?: CabangWilayah;
 }
 
 interface StagedFakturMenyusulRow {
@@ -94,6 +109,19 @@ export function AddDeliveryDrawer({
   onClose,
   onSave,
 }: AddDeliveryDrawerProps) {
+  const { homebaseCabang, allowedOperationalBranches } = useAuth();
+  const defaultPosoMw =
+    allowedOperationalBranches.length === 1
+      ? cabangToPosoMwLabel(allowedOperationalBranches[0])
+      : homebaseCabang === 'MW'
+        ? 'MW'
+        : 'Poso';
+  const allowedWilayahOptions = useMemo(() => {
+    if (allowedOperationalBranches.length >= 2) return [...WILAYAH_OPTIONS];
+    return allowedOperationalBranches.map((c) => cabangToPosoMwLabel(c));
+  }, [allowedOperationalBranches]);
+
+  const [snapshotDeliveries, setSnapshotDeliveries] = useState<DeliveryItem[]>(() => existingItems);
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
   const [tandaTerimaList, setTandaTerimaList] = useState<TandaTerimaItem[]>([]);
   const [setoranList, setSetoranList] = useState<SetoranPengantaranItem[]>([]);
@@ -120,12 +148,12 @@ export function AddDeliveryDrawer({
   // Kanvas-only fields
   const [kanvasCode, setKanvasCode] = useState<string>('');
   const [kanvasDivisi, setKanvasDivisi] = useState<string>('');
-  const [kanvasPosoMw, setKanvasPosoMw] = useState<string>('Poso');
+  const [kanvasPosoMw, setKanvasPosoMw] = useState<string>(defaultPosoMw);
   const [kanvasNilaiAwalStr, setKanvasNilaiAwalStr] = useState<string>('');
   const [kanvasKeterangan, setKanvasKeterangan] = useState<string>('');
 
   // Kirim Dulu (Faktur Menyusul) staging form & rows
-  const [fmPosoMw, setFmPosoMw] = useState<string>('Poso');
+  const [fmPosoMw, setFmPosoMw] = useState<string>(defaultPosoMw);
   const [fmDivisi, setFmDivisi] = useState<string>('');
   const [fmNamaToko, setFmNamaToko] = useState<string>('');
   const [fmArea, setFmArea] = useState<string>('');
@@ -148,10 +176,28 @@ export function AddDeliveryDrawer({
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const { hasBackgroundUpdate, markSynced } = useBackgroundSync({
+    isLocked: open,
+    onBackgroundRefresh: () => {},
+  });
+
+  const refreshSourcesOnly = () => {
+    setSnapshotDeliveries(loadDeliveryFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
+    setTandaTerimaList(loadTandaTerimaFromStorage());
+    setSetoranList(loadSetoranPengantaranFromStorage());
+    setOpeningPendingList(loadOpeningPendingItems());
+    setPendingStatusMap(loadFakturPendingStatusMap());
+    setReturFull(loadReturFullLookup());
+    setMasterDivisi(loadMasterDivisi());
+    markSynced();
+  };
+
   // Load fresh Penjualan, Tanda Terima, Setoran, Opening Pending, Retur Full & Master Divisi each time drawer opens
   useEffect(() => {
     if (!open) return;
     const divs = loadMasterDivisi();
+    setSnapshotDeliveries(loadDeliveryFromStorage());
     setPenjualanList(loadPenjualanFromStorage());
     setTandaTerimaList(loadTandaTerimaFromStorage());
     setSetoranList(loadSetoranPengantaranFromStorage());
@@ -167,10 +213,10 @@ export function AddDeliveryDrawer({
     setDTeam('');
     setKanvasCode('');
     setKanvasDivisi(divs[0] ?? '');
-    setKanvasPosoMw('Poso');
+    setKanvasPosoMw(defaultPosoMw);
     setKanvasNilaiAwalStr('');
     setKanvasKeterangan('');
-    setFmPosoMw('Poso');
+    setFmPosoMw(defaultPosoMw);
     setFmDivisi(divs[0] ?? '');
     setFmNamaToko('');
     setFmArea('');
@@ -185,7 +231,9 @@ export function AddDeliveryDrawer({
     setStagedRows([]);
     setFeedback(null);
     setFormError('');
-  }, [open]);
+    markSynced();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, markSynced]);
 
   // Existing Kanvas codes to avoid duplicate active parent entries
   const existingKanvasCodeSet = useMemo(() => {
@@ -322,7 +370,7 @@ export function AddDeliveryDrawer({
   const availability = useMemo(
     () =>
       buildDeliveryAvailabilityContext({
-        deliveries: existingItems,
+        deliveries: snapshotDeliveries,
         setoranList,
         penjualanList,
         tandaTerimaList,
@@ -331,7 +379,7 @@ export function AddDeliveryDrawer({
         returFull,
       }),
     [
-      existingItems,
+      snapshotDeliveries,
       setoranList,
       penjualanList,
       tandaTerimaList,
@@ -367,7 +415,17 @@ export function AddDeliveryDrawer({
     });
 
     // 0. Category Pending: Semua Faktur Pending siap muat ulang (Setoran Pengantaran + Saldo Awal Delivery + Saldo Awal Pending)
+    const restrictBranch = allowedOperationalBranches.length < 2;
+    const isRowAllowedByBranch = (posoMw?: string, divisi?: string, cabang?: 'PS' | 'MW') => {
+      if (!restrictBranch) return true;
+      return isBranchInAllowedList(
+        resolveRecordCabang({ cabang, posoMw, divisi }),
+        allowedOperationalBranches
+      );
+    };
+
     availability.pendingCandidates.forEach((cand) => {
+      if (!isRowAllowedByBranch(cand.posoMw, cand.divisi)) return;
       const divisi = cand.divisi || '-';
       const noRekap = cand.noRekap || '-';
       const primaryLabel = `${divisi} - ${noRekap} - ${cand.noFaktur}`;
@@ -404,6 +462,12 @@ export function AddDeliveryDrawer({
     // 1. Category A: Nomor Tanda Terima (hanya tampilkan faktur tersisa/pending; sembunyikan TT jika semua sudah dimuat/selesai)
     const ttGroups = new Map<string, TandaTerimaItem[]>();
     tandaTerimaList.forEach((tt) => {
+      const linkedP =
+        (tt.penjualanId ? penjualanLookup.byId.get(tt.penjualanId) : undefined) ??
+        penjualanLookup.byFaktur.get(normSyncKey(tt.noFaktur));
+      if (!isRowAllowedByBranch(linkedP?.posoMw, tt.divisi || linkedP?.divisi, tt.cabang)) {
+        return;
+      }
       const key = tt.noTandaTerima.trim();
       if (!key || key === '-') return;
       if (!ttGroups.has(key)) {
@@ -461,8 +525,14 @@ export function AddDeliveryDrawer({
         const resolvedTglFaktur =
           tt.tglFaktur?.trim() || linkedPenjualan?.tglFaktur || tt.tglTandaTerima;
 
+        const ttPosoMw =
+          tt.isLintasCabang && tt.cabang
+            ? cabangToPosoMwLabel(tt.cabang)
+            : linkedPenjualan?.posoMw?.trim() ||
+              (tt.cabang ? cabangToPosoMwLabel(tt.cabang) : '-');
+
         eligibleRows.push({
-          posoMw: linkedPenjualan?.posoMw?.trim() || '-',
+          posoMw: ttPosoMw,
           divisi: tt.divisi?.trim() || linkedPenjualan?.divisi || '-',
           noRekap: tt.noRekap?.trim() || linkedPenjualan?.noRekap || '-',
           noFaktur: tt.noFaktur,
@@ -474,6 +544,13 @@ export function AddDeliveryDrawer({
           penjualanId: tt.penjualanId ?? linkedPenjualan?.id,
           noTandaTerima: noTT,
           tandaTerimaId: tt.id,
+          cabang: tt.cabang,
+          ...(tt.isLintasCabang
+            ? {
+                isLintasCabang: true,
+                cabangAsal: tt.cabangAsal,
+              }
+            : {}),
         });
       });
 
@@ -554,6 +631,7 @@ export function AddDeliveryDrawer({
 
     // Pass 1: Penjualan invoices grouped by No Rekap
     penjualanList.forEach((inv) => {
+      if (!isRowAllowedByBranch(inv.posoMw, inv.divisi)) return;
       const bucket = ensureBucket(inv.noRekap);
       if (!bucket) return;
       const normF = normSyncKey(inv.noFaktur);
@@ -601,6 +679,7 @@ export function AddDeliveryDrawer({
 
     // Pass 2: Merge eligible Pending candidates (termasuk Saldo Awal Delivery!) yang memiliki No Rekap
     availability.pendingCandidates.forEach((cand) => {
+      if (!isRowAllowedByBranch(cand.posoMw, cand.divisi)) return;
       const bucket = ensureBucket(cand.noRekap);
       if (!bucket) return;
       const normF = normSyncKey(cand.noFaktur);
@@ -664,6 +743,7 @@ export function AddDeliveryDrawer({
 
     // 3. Category C: Nomor Faktur satuan (hanya Penjualan belum dimuat & bukan Retur/Selesai/Dalam Pengantaran/Pending)
     penjualanList.forEach((inv) => {
+      if (!isRowAllowedByBranch(inv.posoMw, inv.divisi)) return;
       const noFaktur = inv.noFaktur.trim();
       const normF = normSyncKey(noFaktur);
       if (!normF) return;
@@ -714,7 +794,14 @@ export function AddDeliveryDrawer({
     });
 
     return results;
-  }, [penjualanList, tandaTerimaList, penjualanLookup, allocationMap, availability]);
+  }, [
+    penjualanList,
+    tandaTerimaList,
+    penjualanLookup,
+    allocationMap,
+    availability,
+    allowedOperationalBranches,
+  ]);
 
   // Filter suggestions based on searchScope & searchText
   const filteredSuggestions = useMemo(() => {
@@ -943,11 +1030,18 @@ export function AddDeliveryDrawer({
         return;
       }
 
+      const resolvedKanvasCabang: CabangWilayah =
+        inferStrictDivisiCabang(kanvasDivisi) ??
+        normalizeCabangWilayah(kanvasPosoMw) ??
+        inferCabangFromDivisi(kanvasDivisi) ??
+        (allowedOperationalBranches.length === 1 ? allowedOperationalBranches[0] : 'MW');
+
       const parentEntry: DeliveryItem = {
         id: generateId('dlv_kvs'),
         tipePengantaran: 'kanvas',
         is_kanvas: true,
-        posoMw: kanvasPosoMw.trim() || 'Poso',
+        cabang: resolvedKanvasCabang,
+        posoMw: cabangToPosoMwLabel(resolvedKanvasCabang),
         tglMuat,
         rit: rit.trim() || 'Kanvas',
         tglFaktur: tglMuat,
@@ -1043,7 +1137,7 @@ export function AddDeliveryDrawer({
     const created: DeliveryItem[] = stagedRows.map((row) => ({
       id: generateId('dlv'),
       tipePengantaran: 'reguler',
-      posoMw: row.posoMw && row.posoMw !== '-' ? row.posoMw : undefined,
+      posoMw: row.posoMw && row.posoMw !== '-' ? row.posoMw : defaultPosoMw,
       tglMuat,
       rit: rit.trim(),
       tglFaktur: row.tglFaktur,
@@ -1062,6 +1156,9 @@ export function AddDeliveryDrawer({
       noTandaTerima: row.noTandaTerima,
       tandaTerimaId: row.tandaTerimaId,
       reloadedFromDeliveryId: row.reloadedFromDeliveryId,
+      ...(row.cabang ? { cabang: row.cabang } : {}),
+      ...(row.isLintasCabang ? { isLintasCabang: true } : {}),
+      ...(row.cabangAsal ? { cabangAsal: row.cabangAsal } : {}),
     }));
 
     onSave(created);
@@ -1193,6 +1290,13 @@ export function AddDeliveryDrawer({
               </button>
             </div>
 
+            <BackgroundSyncBanner
+              visible={hasBackgroundUpdate}
+              onReload={refreshSourcesOnly}
+              onDismiss={markSynced}
+              message="Ada pembaruan data baru dari perangkat lain di latar belakang. Daftar muatan sementara Anda tetap aman."
+            />
+
             {formError && (
               <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md">
                 {formError}
@@ -1261,7 +1365,15 @@ export function AddDeliveryDrawer({
                         id="dlv-kanvas-divisi"
                         value={kanvasDivisi}
                         onChange={(e) => {
-                          setKanvasDivisi(e.target.value);
+                          const nextDiv = e.target.value;
+                          setKanvasDivisi(nextDiv);
+                          const inferred = inferCabangFromDivisi(nextDiv);
+                          if (inferred) {
+                            const label = cabangToPosoMwLabel(inferred);
+                            if (allowedWilayahOptions.includes(label)) {
+                              setKanvasPosoMw(label);
+                            }
+                          }
                           if (formError) setFormError('');
                         }}
                         className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
@@ -1288,7 +1400,7 @@ export function AddDeliveryDrawer({
                         onChange={(e) => setKanvasPosoMw(e.target.value)}
                         className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                       >
-                        {WILAYAH_OPTIONS.map((w) => (
+                        {allowedWilayahOptions.map((w) => (
                           <option key={w} value={w}>
                             {w}
                           </option>
@@ -1478,7 +1590,7 @@ export function AddDeliveryDrawer({
                         onChange={(e) => setFmPosoMw(e.target.value)}
                         className="w-full px-3 py-2 text-sm text-slate-900 bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-amber-500"
                       >
-                        {WILAYAH_OPTIONS.map((w) => (
+                        {allowedWilayahOptions.map((w) => (
                           <option key={w} value={w}>
                             {w}
                           </option>

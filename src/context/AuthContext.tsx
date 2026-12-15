@@ -7,10 +7,17 @@ import {
   useMemo,
   useState,
 } from 'react';
-import { setAuditActorSession } from '../services/auditLogService';
-import { setFirestoreWriteAllowed } from '../services/firestoreSync';
+import {
+  CabangWilayah,
+  loadMasterKas,
+  MASTER_KAS_STORAGE_KEY,
+  MASTER_KAS_WILAYAH_STORAGE_KEY,
+} from '../data/masterDataStorage';
+import { recordAuditLog, setAuditActorSession } from '../services/auditLogService';
+import { CLOUD_SYNC_EVENT_NAME, setFirestoreWriteAllowed } from '../services/firestoreSync';
 import {
   authenticateUser,
+  changeOwnPassword as changeOwnPasswordService,
   ensureDefaultAdminIfEmpty,
   LoginResult,
   subscribeActiveSessionUser,
@@ -18,10 +25,16 @@ import {
 import {
   AUTH_SESSION_STORAGE_KEY,
   AuthSession,
+  canAccessConfigWriteAny,
   canRoleDeleteData,
-  canRoleEditOperational,
   canRoleManageUsers,
+  HomebaseCabang,
   normalizeRole,
+  normalizeUserAccessConfig,
+  PermissionAction,
+  PermissionMenuGroup,
+  resolveUserAccessConfig,
+  UserAccessConfig,
 } from '../types/auth';
 
 interface AuthContextValue {
@@ -32,9 +45,17 @@ interface AuthContextValue {
   canEditOperational: boolean;
   canDeleteData: boolean;
   canManageUsers: boolean;
+  accessConfig: UserAccessConfig;
+  homebaseCabang: HomebaseCabang;
+  allowedImportBranches: CabangWilayah[];
+  allowedOperationalBranches: CabangWilayah[];
+  allowedKasList: string[];
+  canCrossBranchSetoran: boolean;
+  canMenuAction: (group: PermissionMenuGroup, action: PermissionAction) => boolean;
   authNotice: string | null;
   login: (username: string, password: string) => Promise<LoginResult>;
   logout: (reason?: string) => void;
+  changeOwnPassword: (oldPassword: string, newPassword: string) => Promise<void>;
   clearAuthNotice: () => void;
 }
 
@@ -60,6 +81,12 @@ function loadStoredSession(): AuthSession | null {
       typeof parsed.loggedInAt === 'string' && parsed.loggedInAt.trim()
         ? parsed.loggedInAt.trim()
         : new Date().toISOString();
+    const accessConfig =
+      parsed.accessConfig &&
+      typeof parsed.accessConfig === 'object' &&
+      !Array.isArray(parsed.accessConfig)
+        ? normalizeUserAccessConfig(parsed.accessConfig, role)
+        : undefined;
 
     return {
       id,
@@ -67,6 +94,7 @@ function loadStoredSession(): AuthSession | null {
       namaLengkap,
       role,
       loggedInAt,
+      ...(accessConfig ? { accessConfig } : {}),
     };
   } catch {
     return null;
@@ -85,6 +113,7 @@ function persistSession(session: AuthSession | null): void {
         namaLengkap: session.namaLengkap,
         role: session.role,
         loggedInAt: session.loggedInAt,
+        ...(session.accessConfig ? { accessConfig: session.accessConfig } : {}),
       };
       localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(safePayload));
     }
@@ -96,20 +125,43 @@ function persistSession(session: AuthSession | null): void {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<AuthSession | null>(() => {
     const initial = loadStoredSession();
-    setFirestoreWriteAllowed(canRoleEditOperational(initial?.role));
+    setFirestoreWriteAllowed(canAccessConfigWriteAny(initial?.role, initial?.accessConfig));
     setAuditActorSession(initial);
     return initial;
   });
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [masterKasList, setMasterKasList] = useState<string[]>(() => loadMasterKas());
 
   // Ensure default Administrator exists only if `skppf_users` collection is genuinely empty
   useEffect(() => {
     void ensureDefaultAdminIfEmpty();
   }, []);
 
-  // Keep Firestore operational write guard and audit actor synchronized with active role
+  // Keep master Kas list updated silently when Setup modifies Kas
   useEffect(() => {
-    setFirestoreWriteAllowed(canRoleEditOperational(session?.role));
+    const refreshKas = () => {
+      setMasterKasList(loadMasterKas());
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (
+        !event.key ||
+        event.key === MASTER_KAS_STORAGE_KEY ||
+        event.key === MASTER_KAS_WILAYAH_STORAGE_KEY
+      ) {
+        refreshKas();
+      }
+    };
+    window.addEventListener(CLOUD_SYNC_EVENT_NAME, refreshKas);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(CLOUD_SYNC_EVENT_NAME, refreshKas);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
+
+  // Keep Firestore operational write guard and audit actor synchronized with active role & accessConfig
+  useEffect(() => {
+    setFirestoreWriteAllowed(canAccessConfigWriteAny(session?.role, session?.accessConfig));
     setAuditActorSession(session);
   }, [session]);
 
@@ -123,7 +175,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Live-sync active session against Firestore `skppf_users` so deactivation / role changes apply immediately
+  // Live-sync active session against Firestore `skppf_users` so deactivation / role / access changes apply immediately
   useEffect(() => {
     if (!session) return;
 
@@ -136,10 +188,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const nextUser = update.user;
         setSession((prev) => {
           if (!prev) return prev;
+          const prevAccessJson = JSON.stringify(prev.accessConfig ?? null);
+          const nextAccessJson = JSON.stringify(nextUser.accessConfig ?? null);
           if (
             prev.role === nextUser.role &&
             prev.namaLengkap === nextUser.namaLengkap &&
-            prev.username === nextUser.username
+            prev.username === nextUser.username &&
+            prevAccessJson === nextAccessJson
           ) {
             return prev;
           }
@@ -148,6 +203,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             username: nextUser.username,
             namaLengkap: nextUser.namaLengkap,
             role: nextUser.role,
+            accessConfig: nextUser.accessConfig,
           };
           persistSession(updated);
           return updated;
@@ -162,7 +218,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthNotice(null);
     const result = await authenticateUser(username, password);
     if (result.ok && result.session) {
-      setFirestoreWriteAllowed(canRoleEditOperational(result.session.role));
+      setFirestoreWriteAllowed(
+        canAccessConfigWriteAny(result.session.role, result.session.accessConfig)
+      );
       setAuditActorSession(result.session);
       persistSession(result.session);
       setSession(result.session);
@@ -174,22 +232,77 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthNotice(null);
   }, []);
 
+  const changeOwnPassword = useCallback(
+    async (oldPassword: string, newPassword: string): Promise<void> => {
+      if (!session) {
+        throw new Error('Anda harus login terlebih dahulu untuk mengganti password.');
+      }
+      await changeOwnPasswordService(session.id, oldPassword, newPassword);
+      void recordAuditLog({
+        modul: 'Akun Saya',
+        aksi: 'EDIT',
+        referensi: `${session.username} (${session.namaLengkap})`,
+        ringkasanPerubahan: 'Password Mandiri: [Diubah]',
+      });
+    },
+    [session]
+  );
+
   const value = useMemo<AuthContextValue>(() => {
     const role = session?.role ?? null;
+    const resolved = resolveUserAccessConfig(session, masterKasList);
+    const isAdmin = role === 'Administrator';
+    const canWrite = canAccessConfigWriteAny(role, session?.accessConfig);
+
+    const canMenuAction = (group: PermissionMenuGroup, action: PermissionAction): boolean => {
+      if (!role) return false;
+      if (isAdmin) return true;
+      const flags = resolved.menuPermissions[group];
+      return Boolean(flags?.[action]);
+    };
+
+    const allowedKasList = isAdmin
+      ? [...masterKasList]
+      : resolved.aksesKas.length > 0
+        ? resolved.aksesKas
+        : [...masterKasList];
+
+    const allowedOperationalBranches: CabangWilayah[] = isAdmin
+      ? ['PS', 'MW']
+      : resolved.aksesOperasionalWilayah.length > 0
+        ? resolved.aksesOperasionalWilayah
+        : resolved.homebaseCabang === 'PS'
+          ? ['PS']
+          : resolved.homebaseCabang === 'MW'
+            ? ['MW']
+            : ['PS', 'MW'];
+
+    const allowedImportBranches: CabangWilayah[] = isAdmin
+      ? ['PS', 'MW']
+      : resolved.aksesImportWilayah;
+
     return {
       session,
-      isAdministrator: role === 'Administrator',
+      isAdministrator: isAdmin,
       isAdminStaf: role === 'Admin Staf',
       isViewer: role === 'Viewer',
-      canEditOperational: canRoleEditOperational(role),
+      canEditOperational: canWrite,
       canDeleteData: canRoleDeleteData(role),
       canManageUsers: canRoleManageUsers(role),
+      accessConfig: resolved,
+      homebaseCabang: isAdmin ? 'ALL' : resolved.homebaseCabang,
+      allowedImportBranches,
+      allowedOperationalBranches,
+      allowedKasList,
+      canCrossBranchSetoran: isAdmin || resolved.izinLintasCabangSetoran,
+      canMenuAction,
       authNotice,
       login,
       logout,
+      changeOwnPassword,
       clearAuthNotice,
     };
-  }, [session, authNotice, login, logout, clearAuthNotice]);
+  }, [session, masterKasList, authNotice, login, logout, changeOwnPassword, clearAuthNotice]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
