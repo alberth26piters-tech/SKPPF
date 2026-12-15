@@ -25,7 +25,12 @@ import {
   rollbackImportBatch,
 } from '../../data/importHistoryStorage';
 import { recordAuditLog } from '../../services/auditLogService';
-import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
+import {
+  CLOUD_SYNC_EVENT_NAME,
+  CloudSyncState,
+  getCloudSyncState,
+  subscribeCloudSyncState,
+} from '../../services/firestoreSync';
 import { AuditLogModule } from '../../types/auditLog';
 import {
   IMPORT_MODULE_LIST,
@@ -108,6 +113,7 @@ function safeNum(val: unknown): number {
 export function ImportModule() {
   const { canEditOperational, canDeleteData } = useAuth();
   const [history, setHistory] = useState<ImportHistoryRecord[]>(() => loadImportHistory());
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>(() => getCloudSyncState());
   const [integrityTick, setIntegrityTick] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [moduleFilter, setModuleFilter] = useState<ModuleFilter>('all');
@@ -131,8 +137,20 @@ export function ImportModule() {
       setIntegrityTick((t) => t + 1);
     };
     window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
-    return () => window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+    const unsubState = subscribeCloudSyncState((nextState) => {
+      setCloudSyncState(nextState);
+      if (nextState.status === 'connected') {
+        setHistory(loadImportHistory());
+        setIntegrityTick((t) => t + 1);
+      }
+    });
+    return () => {
+      window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+      unsubState();
+    };
   }, []);
+
+  const isFirebaseSyncReady = cloudSyncState.status === 'connected';
 
   const triggerNotice = (message: string) => {
     setNotice(message);
@@ -141,15 +159,22 @@ export function ImportModule() {
     }, 5200);
   };
 
-  // Cross-check every active import batch against its physical collection
+  // Cross-check active batches against physical collections only after Firebase sync completes,
+  // excluding legacy logs without invoice lists and batches superseded by newer "Ganti Semua" imports.
   const integrityByBatchId = useMemo(() => {
     const map = new Map<string, ImportBatchIntegrity>();
     history.forEach((rec) => {
-      map.set(rec.batch_id, checkImportBatchIntegrity(rec));
+      map.set(
+        rec.batch_id,
+        checkImportBatchIntegrity(rec, {
+          allHistory: history,
+          isSyncReady: isFirebaseSyncReady,
+        })
+      );
     });
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [history, integrityTick]);
+  }, [history, integrityTick, isFirebaseSyncReady]);
 
   const activeCount = useMemo(
     () => history.filter((item) => item.status === 'active').length,
@@ -161,10 +186,16 @@ export function ImportModule() {
       history.filter((item) => {
         if (item.status !== 'active') return false;
         const info = integrityByBatchId.get(item.batch_id);
-        return Boolean(info && info.missingCount > 0);
+        return Boolean(info && (info.status === 'missing' || info.status === 'partial'));
       }).length,
     [history, integrityByBatchId]
   );
+
+  useEffect(() => {
+    if (statusFilter === 'missing' && missingBatchCount === 0) {
+      setStatusFilter('all');
+    }
+  }, [statusFilter, missingBatchCount]);
 
   const rolledBackCount = useMemo(
     () => history.filter((item) => item.status === 'rolled_back').length,
@@ -189,7 +220,11 @@ export function ImportModule() {
 
       if (statusFilter === 'missing') {
         const info = integrityByBatchId.get(record.batch_id);
-        if (record.status !== 'active' || !info || info.missingCount === 0) {
+        if (
+          record.status !== 'active' ||
+          !info ||
+          (info.status !== 'missing' && info.status !== 'partial')
+        ) {
           return false;
         }
       } else if (statusFilter !== 'all' && record.status !== statusFilter) {
@@ -1053,6 +1088,37 @@ export function ImportModule() {
                               {integrity?.missingCount} baris perlu dipulihkan
                             </span>
                           </div>
+                        ) : integrity?.status === 'superseded' ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+                              Digantikan Ganti Semua
+                            </span>
+                            {integrity.supersededByBatchId && (
+                              <span className="block text-[11px] font-mono text-slate-400">
+                                oleh {integrity.supersededByBatchId}
+                              </span>
+                            )}
+                          </div>
+                        ) : integrity?.status === 'legacy_untracked' ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              Aktif
+                            </span>
+                            <span className="block text-[11px] text-slate-400">
+                              Log versi lama
+                            </span>
+                          </div>
+                        ) : integrity?.status === 'pending_sync' ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              Aktif
+                            </span>
+                            <span className="block text-[11px] text-slate-400">
+                              Menunggu sinkronisasi...
+                            </span>
+                          </div>
                         ) : (
                           <div>
                             <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
@@ -1177,7 +1243,10 @@ export function ImportModule() {
               <div className="flex flex-wrap items-center gap-2">
                 {canEditOperational &&
                   detailRecord.status === 'active' &&
-                  (integrityByBatchId.get(detailRecord.batch_id)?.missingCount ?? 0) > 0 && (
+                  (() => {
+                    const st = integrityByBatchId.get(detailRecord.batch_id)?.status;
+                    return st === 'missing' || st === 'partial';
+                  })() && (
                     <button
                       type="button"
                       onClick={() => {

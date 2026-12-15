@@ -63,6 +63,8 @@ export interface ImportHistoryRecord {
   mode: ImportMode;
   totalNominal: number;
   importedIds: string[];
+  /** Explicit list of invoice / document numbers recorded in this batch for integrity verification */
+  fakturIds?: string[];
   previousSnapshot: Array<Record<string, unknown>>;
   importedItems: Array<Record<string, unknown>>;
   status: ImportHistoryStatus;

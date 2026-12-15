@@ -217,6 +217,23 @@ function emitStateUpdate(patch?: Partial<CloudSyncState>): void {
   stateListeners.forEach((cb) => cb(latestSyncState));
 }
 
+export function getCloudSyncState(): CloudSyncState {
+  return {
+    ...latestSyncState,
+    quota: { ...sessionMetrics },
+  };
+}
+
+export function subscribeCloudSyncState(
+  listener: (state: CloudSyncState) => void
+): () => void {
+  stateListeners.add(listener);
+  listener(getCloudSyncState());
+  return () => {
+    stateListeners.delete(listener);
+  };
+}
+
 function getOrderModeForKey(key: string): ChunkOrderMode {
   return TAIL_FIRST_CHUNK_KEYS.has(key) ? 'tail-first' : 'head-first';
 }

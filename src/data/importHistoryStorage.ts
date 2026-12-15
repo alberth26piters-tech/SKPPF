@@ -54,6 +54,11 @@ function normalizeImportHistoryRecord(raw: unknown): ImportHistoryRecord | null 
   const importedIds = Array.isArray(r.importedIds)
     ? r.importedIds.map((x) => String(x))
     : importedItems.map((item) => String(item.id ?? '')).filter(Boolean);
+  const rawFakturIds = Array.isArray(r.fakturIds)
+    ? r.fakturIds
+        .map((x) => String(x ?? '').trim())
+        .filter((x) => Boolean(x) && x !== '-')
+    : [];
   const previousSnapshot = Array.isArray(r.previousSnapshot)
     ? (r.previousSnapshot as Array<Record<string, unknown>>)
     : [];
@@ -78,6 +83,7 @@ function normalizeImportHistoryRecord(raw: unknown): ImportHistoryRecord | null 
     mode: r.mode === 'replace' ? 'replace' : 'append',
     totalNominal: Number(r.totalNominal) || 0,
     importedIds,
+    fakturIds: rawFakturIds.length > 0 ? rawFakturIds : undefined,
     previousSnapshot,
     importedItems,
     status: r.status === 'rolled_back' ? 'rolled_back' : 'active',
@@ -187,6 +193,43 @@ export function buildModuleRowDedupeKey(
   return noFaktur;
 }
 
+function extractRowInvoiceToken(
+  modul: ImportModuleName,
+  row: Record<string, unknown>
+): string | null {
+  const noFaktur = cleanKeyToken(row.noFaktur);
+  if (noFaktur && noFaktur !== '-') return noFaktur;
+  if (modul === 'Tanda Terima') {
+    const noTT = cleanKeyToken(row.noTandaTerima);
+    if (noTT && noTT !== '-') return noTT;
+  }
+  return null;
+}
+
+function extractBatchFakturIds(
+  modul: ImportModuleName,
+  items: Array<Record<string, unknown>>
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  items.forEach((item) => {
+    const rawNoFaktur = String(item.noFaktur ?? '').trim();
+    const rawCandidate =
+      rawNoFaktur && rawNoFaktur !== '-'
+        ? rawNoFaktur
+        : modul === 'Tanda Terima'
+          ? String(item.noTandaTerima ?? '').trim()
+          : '';
+    if (!rawCandidate || rawCandidate === '-') return;
+    const norm = cleanKeyToken(rawCandidate);
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      result.push(rawCandidate);
+    }
+  });
+  return result;
+}
+
 export interface RecordBatchParams<T> {
   modul: ImportModuleName;
   fileName: string;
@@ -260,6 +303,7 @@ export function recordModuleImportBatch<
     mode,
     totalNominal: resolvedNominal,
     importedIds: taggedItems.map((item) => item.id),
+    fakturIds: extractBatchFakturIds(modul, serializedItems),
     previousSnapshot:
       mode === 'replace'
         ? previousSnapshot.map((row) => ({ ...(row as Record<string, unknown>) }))
@@ -437,6 +481,7 @@ export async function executeVerifiedModuleImport<
     mode,
     totalNominal: resolvedNominal,
     importedIds: taggedItems.map((item) => item.id),
+    fakturIds: extractBatchFakturIds(modul, serializedItems),
     previousSnapshot:
       mode === 'replace'
         ? existingItems.map((row) => ({ ...(row as unknown as Record<string, unknown>) }))
@@ -596,28 +641,79 @@ export function executePenjualanImport(params: {
   };
 }
 
+export type ImportBatchIntegrityStatus =
+  | 'ok'
+  | 'partial'
+  | 'missing'
+  | 'rolled_back'
+  | 'superseded'
+  | 'legacy_untracked'
+  | 'pending_sync';
+
 export interface ImportBatchIntegrity {
   expectedCount: number;
   foundCount: number;
   missingCount: number;
-  status: 'ok' | 'partial' | 'missing' | 'rolled_back';
+  status: ImportBatchIntegrityStatus;
   canRestoreDirectly: boolean;
   physicalStorageKey: string;
+  supersededByBatchId?: string;
+  supersededAt?: string;
+}
+
+export interface CheckImportIntegrityOptions {
+  /** Full import history list used to detect newer active `Ganti Semua` (replace) batches */
+  allHistory?: ImportHistoryRecord[];
+  /** Must be true (Firebase sync finished) before flagging any batch as missing/partial */
+  isSyncReady?: boolean;
+}
+
+function parseImportTimestampMs(rec: Pick<ImportHistoryRecord, 'waktu_import' | 'timestamp'>): number {
+  const raw = String(rec.waktu_import || rec.timestamp || '').trim();
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function isBatchStrictlyNewer(
+  candidate: ImportHistoryRecord,
+  target: ImportHistoryRecord
+): boolean {
+  const candMs = parseImportTimestampMs(candidate);
+  const targetMs = parseImportTimestampMs(target);
+  if (candMs > 0 && targetMs > 0 && candMs !== targetMs) {
+    return candMs > targetMs;
+  }
+  const candIso = String(candidate.waktu_import || candidate.timestamp || '');
+  const targetIso = String(target.waktu_import || target.timestamp || '');
+  if (candIso && targetIso && candIso !== targetIso) {
+    return candIso > targetIso;
+  }
+  return (candidate.batch_id || candidate.id) > (target.batch_id || target.id);
 }
 
 /**
  * Cross-checks an import history entry against the actual physical target collection
  * (e.g. `skppf_penjualan`, `skppf_delivery`, `skppf_tanda_terima`, etc.) to detect
  * any batch whose data disappeared or was only partially persisted.
+ *
+ * Exclusions (never flagged as `Perlu Pulihkan`):
+ * 1. Rolled-back batches.
+ * 2. Before Firebase initial sync completes (`isSyncReady === false`).
+ * 3. Batches superseded by a newer active `Ganti Semua` (`mode === 'replace'`) import on the same module/collection.
+ * 4. Legacy import logs that do not store an explicit `fakturIds` list or row details with invoice numbers.
  */
-export function checkImportBatchIntegrity(record: ImportHistoryRecord): ImportBatchIntegrity {
+export function checkImportBatchIntegrity(
+  record: ImportHistoryRecord,
+  options?: CheckImportIntegrityOptions
+): ImportBatchIntegrity {
   const physicalStorageKey = resolvePhysicalStorageKey(record);
-  const expectedCount =
-    record.jumlah_baris || record.importedItems.length || record.importedIds.length;
+  const fallbackExpectedCount =
+    record.jumlah_baris || record.importedItems.length || record.fakturIds?.length || 0;
 
   if (record.status === 'rolled_back') {
     return {
-      expectedCount,
+      expectedCount: fallbackExpectedCount,
       foundCount: 0,
       missingCount: 0,
       status: 'rolled_back',
@@ -626,12 +722,65 @@ export function checkImportBatchIntegrity(record: ImportHistoryRecord): ImportBa
     };
   }
 
-  if (expectedCount <= 0) {
+  // Exclude sessions that have been intentionally replaced by a newer active "Ganti Semua" import
+  const allHistory = options?.allHistory ?? [];
+  if (allHistory.length > 0) {
+    let latestReplacer: ImportHistoryRecord | null = null;
+    for (const other of allHistory) {
+      if (other.batch_id === record.batch_id) continue;
+      if (other.status !== 'active') continue;
+      if (other.mode !== 'replace') continue;
+      const sameTarget =
+        other.modul === record.modul ||
+        resolvePhysicalStorageKey(other) === physicalStorageKey;
+      if (!sameTarget) continue;
+      if (!isBatchStrictlyNewer(other, record)) continue;
+      if (!latestReplacer || isBatchStrictlyNewer(other, latestReplacer)) {
+        latestReplacer = other;
+      }
+    }
+
+    if (latestReplacer) {
+      return {
+        expectedCount: fallbackExpectedCount,
+        foundCount: 0,
+        missingCount: 0,
+        status: 'superseded',
+        canRestoreDirectly: false,
+        physicalStorageKey,
+        supersededByBatchId: latestReplacer.batch_id,
+        supersededAt: latestReplacer.waktu_import,
+      };
+    }
+  }
+
+  // Extract explicit invoice numbers from either `fakturIds` or `importedItems`
+  const explicitFakturTokens = (record.fakturIds ?? [])
+    .map((f) => cleanKeyToken(f))
+    .filter((f) => Boolean(f) && f !== '-');
+  const itemsWithInvoice = record.importedItems.filter((item) =>
+    Boolean(extractRowInvoiceToken(record.modul, item))
+  );
+
+  // Exclude legacy log documents that do not store `fakturIds` or detailed invoice rows
+  if (explicitFakturTokens.length === 0 && itemsWithInvoice.length === 0) {
     return {
-      expectedCount: 0,
+      expectedCount: fallbackExpectedCount,
+      foundCount: fallbackExpectedCount,
+      missingCount: 0,
+      status: 'legacy_untracked',
+      canRestoreDirectly: false,
+      physicalStorageKey,
+    };
+  }
+
+  // Wait until Firebase sync has finished before evaluating missing rows
+  if (options?.isSyncReady === false) {
+    return {
+      expectedCount: itemsWithInvoice.length || explicitFakturTokens.length,
       foundCount: 0,
       missingCount: 0,
-      status: 'ok',
+      status: 'pending_sync',
       canRestoreDirectly: false,
       physicalStorageKey,
     };
@@ -642,6 +791,7 @@ export function checkImportBatchIntegrity(record: ImportHistoryRecord): ImportBa
 
   const physicalIdSet = new Set<string>();
   const physicalKeySet = new Set<string>();
+  const physicalInvoiceSet = new Set<string>();
   let rowsWithMatchingBatchId = 0;
 
   physicalRows.forEach((row) => {
@@ -652,11 +802,16 @@ export function checkImportBatchIntegrity(record: ImportHistoryRecord): ImportBa
     }
     const dedupeKey = buildModuleRowDedupeKey(record.modul, row);
     if (dedupeKey) physicalKeySet.add(dedupeKey);
+    const invToken = extractRowInvoiceToken(record.modul, row);
+    if (invToken) physicalInvoiceSet.add(invToken);
   });
 
+  let expectedCount = 0;
   let matchedCount = 0;
-  if (record.importedItems.length > 0) {
-    record.importedItems.forEach((item) => {
+
+  if (itemsWithInvoice.length > 0) {
+    expectedCount = itemsWithInvoice.length;
+    itemsWithInvoice.forEach((item) => {
       const rid = String(item.id ?? '').trim();
       if (rid && physicalIdSet.has(rid)) {
         matchedCount += 1;
@@ -665,21 +820,28 @@ export function checkImportBatchIntegrity(record: ImportHistoryRecord): ImportBa
       const dedupeKey = buildModuleRowDedupeKey(record.modul, item);
       if (dedupeKey && physicalKeySet.has(dedupeKey)) {
         matchedCount += 1;
+        return;
+      }
+      const invToken = extractRowInvoiceToken(record.modul, item);
+      if (invToken && physicalInvoiceSet.has(invToken)) {
+        matchedCount += 1;
       }
     });
     matchedCount = Math.max(matchedCount, rowsWithMatchingBatchId);
-  } else if (record.importedIds.length > 0) {
-    record.importedIds.forEach((id) => {
-      if (id && physicalIdSet.has(id)) matchedCount += 1;
+  } else {
+    const uniqueFakturTokens = Array.from(new Set(explicitFakturTokens));
+    expectedCount = uniqueFakturTokens.length;
+    uniqueFakturTokens.forEach((token) => {
+      if (physicalInvoiceSet.has(token) || physicalKeySet.has(token)) {
+        matchedCount += 1;
+      }
     });
     matchedCount = Math.max(matchedCount, rowsWithMatchingBatchId);
-  } else {
-    matchedCount = rowsWithMatchingBatchId;
   }
 
   const foundCount = Math.min(expectedCount, matchedCount);
   const missingCount = Math.max(0, expectedCount - foundCount);
-  const status: ImportBatchIntegrity['status'] =
+  const status: ImportBatchIntegrityStatus =
     missingCount === 0 ? 'ok' : foundCount === 0 ? 'missing' : 'partial';
 
   return {
@@ -831,10 +993,17 @@ export async function reimportMissingRowsForBatch(params: {
     const mergedIdSet = new Set([...rec.importedIds, ...rowsToInsert.map((r) => String(r.id))]);
     const nextImportedItems =
       rec.importedItems.length >= rowsToInsert.length ? rec.importedItems : rowsToInsert;
+    const mergedFakturIds = Array.from(
+      new Set([
+        ...(rec.fakturIds ?? []),
+        ...extractBatchFakturIds(rec.modul, nextImportedItems),
+      ])
+    );
     return {
       ...rec,
       status: 'active' as const,
       importedIds: Array.from(mergedIdSet),
+      fakturIds: mergedFakturIds.length > 0 ? mergedFakturIds : rec.fakturIds,
       importedItems: nextImportedItems,
     };
   });
