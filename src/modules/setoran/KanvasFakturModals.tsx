@@ -4,12 +4,13 @@ import {
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  Loader2,
   Plus,
   Truck,
   Upload,
   X,
 } from 'lucide-react';
-import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage, savePenjualanToStorage } from '../../data/penjualanStorage';
 import { PENJUALAN_STORAGE_KEY, PenjualanItem, WILAYAH_OPTIONS } from '../../types/penjualan';
 import { SETORAN_PENGANTARAN_STORAGE_KEY } from '../../types/setoranPengantaran';
@@ -380,6 +381,8 @@ export function ImportKanvasFakturModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState('');
 
   const existingFakturKeySet = useMemo(() => {
     const set = new Set<string>();
@@ -463,47 +466,73 @@ export function ImportKanvasFakturModal({
     }
   };
 
-  const handleConfirmImport = () => {
-    if (itemsToImport.length === 0) return;
-    const existingPenjualan = loadPenjualanFromStorage();
-    const existingPairKeys = new Set<string>();
-    existingPenjualan.forEach((inv) => {
-      const rk = normalizeKanvasCode(inv.noRekap);
-      const fk = normalizeKanvasFaktur(inv.noFaktur);
-      if (rk && rk !== '-' && fk && fk !== '-') {
-        existingPairKeys.add(`${rk}||${fk}`);
+  const handleConfirmImport = async () => {
+    if (itemsToImport.length === 0 || isSubmitting) return;
+    setErrorMsg('');
+    setIsSubmitting(true);
+    setSubmitProgress('Menyiapkan batch import Faktur Kanvas ke Firebase...');
+
+    try {
+      const existingPenjualan = loadPenjualanFromStorage();
+      const existingPairKeys = new Set<string>();
+      existingPenjualan.forEach((inv) => {
+        const rk = normalizeKanvasCode(inv.noRekap);
+        const fk = normalizeKanvasFaktur(inv.noFaktur);
+        if (rk && rk !== '-' && fk && fk !== '-') {
+          existingPairKeys.add(`${rk}||${fk}`);
+        }
+      });
+
+      const netNewItems = itemsToImport.filter((item) => {
+        const rk = normalizeKanvasCode(item.noRekap);
+        const fk = normalizeKanvasFaktur(item.noFaktur);
+        return !(rk && rk !== '-' && fk && fk !== '-' && existingPairKeys.has(`${rk}||${fk}`));
+      });
+
+      if (netNewItems.length === 0) {
+        onImported([], existingPenjualan, duplicateCount + itemsToImport.length);
+        onClose();
+        return;
       }
-    });
 
-    const netNewItems = itemsToImport.filter((item) => {
-      const rk = normalizeKanvasCode(item.noRekap);
-      const fk = normalizeKanvasFaktur(item.noFaktur);
-      return !(rk && rk !== '-' && fk && fk !== '-' && existingPairKeys.has(`${rk}||${fk}`));
-    });
+      const res = await executeVerifiedModuleImport<PenjualanItem>({
+        modul: 'Kanvas',
+        fileName: fileName || `Import_Kanvas_${meta.kanvasCode}.xlsx`,
+        importedItems: netNewItems,
+        mode: 'append',
+        currentTargetItems: existingPenjualan,
+        storageKey: SETORAN_PENGANTARAN_STORAGE_KEY,
+        targetStorageKey: PENJUALAN_STORAGE_KEY,
+        secondaryStorageKey: PENJUALAN_STORAGE_KEY,
+        metaInfo: `${meta.kanvasCode} · ${meta.divisi} · PIC ${meta.pic}`,
+        prepend: true,
+        getDedupeKey: (item) => {
+          const rk = normalizeKanvasCode(item.noRekap);
+          const fk = normalizeKanvasFaktur(item.noFaktur);
+          return rk && rk !== '-' && fk && fk !== '-' ? `${rk}||${fk}` : fk || null;
+        },
+        onProgress: (msg) => setSubmitProgress(msg),
+      });
 
-    if (netNewItems.length === 0) {
-      onImported([], existingPenjualan, duplicateCount + itemsToImport.length);
+      if (!res.ok) {
+        setErrorMsg(
+          res.errorMessage || 'Gagal menyimpan & memverifikasi Faktur Kanvas ke Firebase.'
+        );
+        return;
+      }
+
+      onImported(
+        res.taggedItems,
+        res.updatedTargetItems,
+        duplicateCount + res.skippedDuplicatesInCommit
+      );
       onClose();
-      return;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan import Faktur Kanvas.');
+    } finally {
+      setIsSubmitting(false);
+      setSubmitProgress('');
     }
-
-    const { taggedItems } = recordModuleImportBatch<PenjualanItem>({
-      modul: 'Kanvas',
-      fileName: fileName || `Import_Kanvas_${meta.kanvasCode}.xlsx`,
-      importedItems: netNewItems,
-      mode: 'append',
-      storageKey: SETORAN_PENGANTARAN_STORAGE_KEY,
-      secondaryStorageKey: PENJUALAN_STORAGE_KEY,
-      metaInfo: `${meta.kanvasCode} · ${meta.divisi} · PIC ${meta.pic}`,
-    });
-
-    const result = appendKanvasInvoicesToPenjualan(
-      taggedItems,
-      existingPenjualan,
-      savePenjualanToStorage
-    );
-    onImported(result.added, result.allPenjualan, duplicateCount + result.skippedDuplicates);
-    onClose();
   };
 
   return (
@@ -664,23 +693,43 @@ export function ImportKanvasFakturModal({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            type="button"
-            disabled={itemsToImport.length === 0}
-            onClick={handleConfirmImport}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            Import {itemsToImport.length > 0 ? `(${itemsToImport.length} Faktur)` : 'Faktur'}
-          </button>
+        <div className="flex items-center justify-between gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
+          <div className="text-xs text-indigo-800 font-medium flex items-center gap-2 min-h-[20px]">
+            {isSubmitting && (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{submitProgress || 'Menyimpan & memverifikasi ke Firebase...'}</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-300 rounded-md cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={itemsToImport.length === 0 || isSubmitting}
+              onClick={() => void handleConfirmImport()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md cursor-pointer"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Menyimpan...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-4 h-4" />
+                  Import {itemsToImport.length > 0 ? `(${itemsToImport.length} Faktur)` : 'Faktur'}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

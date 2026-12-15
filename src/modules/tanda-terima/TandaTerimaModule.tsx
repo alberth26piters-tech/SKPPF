@@ -23,7 +23,7 @@ import {
   TablePagination,
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
-import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadTandaTerimaFromStorage,
@@ -438,38 +438,59 @@ export function TandaTerimaModule() {
     );
   };
 
-  const handleImportTandaTerima = (
+  const handleImportTandaTerima = async (
     importedItems: TandaTerimaItem[],
     mode: 'append' | 'replace',
     fileName: string,
-    addedDivisiCount?: number
-  ) => {
-    const { batchId, taggedItems } = recordModuleImportBatch<TandaTerimaItem>({
+    addedDivisiCount?: number,
+    onProgress?: (msg: string) => void
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    const latestTT = loadTandaTerimaFromStorage();
+    const res = await executeVerifiedModuleImport<TandaTerimaItem>({
       modul: 'Tanda Terima',
       fileName,
       importedItems,
       mode,
-      previousSnapshot: items,
+      currentTargetItems: latestTT,
       storageKey: TANDA_TERIMA_STORAGE_KEY,
+      targetStorageKey: TANDA_TERIMA_STORAGE_KEY,
+      prepend: true,
+      allowDuplicateDedupeKey: true,
+      onProgress,
     });
-    const updated = mode === 'replace' ? taggedItems : [...taggedItems, ...items];
-    setItems(updated);
-    saveTandaTerimaToStorage(updated);
-    const totalManual = taggedItems.reduce((s, r) => s + (Number(r.jumlahManual) || 0), 0);
-    void recordAuditLog({
-      modul: 'Tanda Terima',
-      aksi: 'IMPORT',
-      referensi: `${batchId} · ${fileName}`,
-      ringkasanPerubahan: `Import ${taggedItems.length} baris Tanda Terima (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total Manual: ${formatNominal(totalManual)})`,
-    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          res.errorMessage ||
+          'Gagal menyimpan & memverifikasi import Tanda Terima ke Firebase.',
+      };
+    }
+
+    setItems(res.updatedTargetItems);
+    const totalManual = res.taggedItems.reduce((s, r) => s + (Number(r.jumlahManual) || 0), 0);
+    if (res.taggedItems.length > 0 || mode === 'replace') {
+      void recordAuditLog({
+        modul: 'Tanda Terima',
+        aksi: 'IMPORT',
+        referensi: `${res.batchId} · ${fileName}`,
+        ringkasanPerubahan: `Import ${res.taggedItems.length} baris Tanda Terima (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total Manual: ${formatNominal(totalManual)})`,
+      });
+    }
     setCurrentPage(1);
-    const divisiNote =
-      addedDivisiCount && addedDivisiCount > 0
-        ? ` (+${addedDivisiCount} Divisi ditambahkan ke Setup)`
-        : '';
+    const extraNotes: string[] = [];
+    if (res.verifiedFromServer) {
+      extraNotes.push(`terverifikasi ${res.verifiedCount}/${res.expectedCount} di server`);
+    }
+    if (addedDivisiCount && addedDivisiCount > 0) {
+      extraNotes.push(`+${addedDivisiCount} Divisi ditambahkan ke Setup`);
+    }
+    const suffix = extraNotes.length > 0 ? ` (${extraNotes.join(', ')})` : '';
     triggerNotice(
-      `${taggedItems.length} data Tanda Terima berhasil diimport (${batchId})${divisiNote}.`
+      `${res.taggedItems.length} data Tanda Terima berhasil diimport (${res.batchId})${suffix}.`
     );
+    return { ok: true };
   };
 
   const handleConfirmDeleteGroup = () => {

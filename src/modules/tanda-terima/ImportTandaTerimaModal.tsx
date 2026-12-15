@@ -1,5 +1,5 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
   addMissingDivisiToMaster,
@@ -19,8 +19,9 @@ interface ImportTandaTerimaModalProps {
     items: TandaTerimaItem[],
     mode: 'append' | 'replace',
     fileName: string,
-    addedDivisiCount?: number
-  ) => void;
+    addedDivisiCount?: number,
+    onProgress?: (msg: string) => void
+  ) => Promise<{ ok: boolean; errorMessage?: string } | void> | void;
 }
 
 export function ImportTandaTerimaModal({
@@ -36,6 +37,8 @@ export function ImportTandaTerimaModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState('');
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [autoAddDivisi, setAutoAddDivisi] = useState(true);
 
@@ -91,15 +94,37 @@ export function ImportTandaTerimaModal({
     }
   };
 
-  const handleConfirmImport = () => {
-    if (parsedItems.length === 0) return;
-    let addedDivisiCount = 0;
-    if (autoAddDivisi && unregisteredDivisi.length > 0) {
-      addMissingDivisiToMaster(unregisteredDivisi);
-      addedDivisiCount = unregisteredDivisi.length;
+  const handleConfirmImport = async () => {
+    if (parsedItems.length === 0 || isSubmitting) return;
+    setErrorMsg('');
+    setIsSubmitting(true);
+    setSubmitProgress('Menyiapkan batch import Tanda Terima ke Firebase...');
+    try {
+      let addedDivisiCount = 0;
+      if (autoAddDivisi && unregisteredDivisi.length > 0) {
+        addMissingDivisiToMaster(unregisteredDivisi);
+        addedDivisiCount = unregisteredDivisi.length;
+      }
+      const res = await onImport(
+        parsedItems,
+        importMode,
+        fileName,
+        addedDivisiCount,
+        (msg) => setSubmitProgress(msg)
+      );
+      if (res && res.ok === false) {
+        setErrorMsg(
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import Tanda Terima ke Firebase.'
+        );
+        return;
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan import Tanda Terima.');
+    } finally {
+      setIsSubmitting(false);
+      setSubmitProgress('');
     }
-    onImport(parsedItems, importMode, fileName, addedDivisiCount);
-    onClose();
   };
 
   const totalPreviewManual = parsedItems.reduce(
@@ -327,23 +352,43 @@ export function ImportTandaTerimaModal({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            type="button"
-            disabled={parsedItems.length === 0}
-            onClick={handleConfirmImport}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            Import {parsedItems.length > 0 ? `(${parsedItems.length} Data)` : 'Data'}
-          </button>
+        <div className="flex items-center justify-between gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
+          <div className="text-xs text-blue-800 font-medium flex items-center gap-2 min-h-[20px]">
+            {isSubmitting && (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{submitProgress || 'Menyimpan & memverifikasi ke Firebase...'}</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-300 rounded-md transition-colors cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={parsedItems.length === 0 || isSubmitting}
+              onClick={() => void handleConfirmImport()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Menyimpan...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-4 h-4" />
+                  Import {parsedItems.length > 0 ? `(${parsedItems.length} Data)` : 'Data'}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

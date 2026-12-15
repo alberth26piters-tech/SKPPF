@@ -2,7 +2,8 @@ import * as XLSX from 'xlsx';
 import { OpeningKreditItem, OpeningPendingItem } from '../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import { exportStyledExcel } from './excelStyled';
-import { generateId, getTodayISO, toCleanNumber } from './format';
+import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
+import { generateId } from './format';
 
 export interface OpeningPendingParseResult {
   items: OpeningPendingItem[];
@@ -57,67 +58,11 @@ function normalizeHeader(raw: string): string {
 }
 
 function parseExcelDateToISO(raw: unknown, fallbackToday: boolean): string {
-  if (raw === null || raw === undefined || raw === '') {
-    return fallbackToday ? getTodayISO() : '';
-  }
-
-  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    const y = raw.getFullYear();
-    const m = String(raw.getMonth() + 1).padStart(2, '0');
-    const d = String(raw.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const parsed = XLSX.SSF.parse_date_code(raw);
-    if (parsed && parsed.y && parsed.m && parsed.d) {
-      const y = String(parsed.y).padStart(4, '0');
-      const m = String(parsed.m).padStart(2, '0');
-      const d = String(parsed.d).padStart(2, '0');
-      return `${y}-${m}-${d}`;
-    }
-  }
-
-  const str = String(raw).trim();
-  if (!str || str === '-') {
-    return fallbackToday ? getTodayISO() : '';
-  }
-
-  // YYYY-MM-DD or YYYY/MM/DD
-  const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(str);
-  if (isoMatch) {
-    const [, y, m, d] = isoMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  // DD/MM/YYYY or DD-MM-YYYY
-  const dmyMatch = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(str);
-  if (dmyMatch) {
-    const [, d, m, y] = dmyMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  // DD/MM/YY or DD-MM-YY
-  const dmyShortMatch = /^(\d{1,2})[-/](\d{1,2})[-/](\d{2})$/.exec(str);
-  if (dmyShortMatch) {
-    const [, d, m, yy] = dmyShortMatch;
-    const fullYear = Number(yy) >= 70 ? `19${yy}` : `20${yy}`;
-    return `${fullYear}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  const parsedDate = new Date(str);
-  if (!Number.isNaN(parsedDate.getTime())) {
-    const y = parsedDate.getFullYear();
-    const m = String(parsedDate.getMonth() + 1).padStart(2, '0');
-    const d = String(parsedDate.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  return fallbackToday ? getTodayISO() : '';
+  return normalizeExcelDateToISO(raw, fallbackToday);
 }
 
 function parseNominalNumber(raw: unknown): number {
-  return Math.max(0, Math.round(toCleanNumber(raw)));
+  return normalizeExcelNumber(raw, false);
 }
 
 function readSheetRows(file: File): Promise<unknown[][]> {
@@ -126,7 +71,7 @@ function readSheetRows(file: File): Promise<unknown[][]> {
     reader.onload = (e) => {
       try {
         const data = e.target?.result;
-        const workbook = XLSX.read(data, { type: 'array', cellDates: true });
+        const workbook = XLSX.read(data, { type: 'array', cellDates: false });
         const firstSheetName = workbook.SheetNames[0];
         if (!firstSheetName) {
           resolve([]);

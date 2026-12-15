@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import {
   deleteOpeningKreditItem,
@@ -363,35 +363,53 @@ export function ListKreditModule() {
     runSearchWithData(latestSetoran, latestOpening, latestPenagihan, latestReturFull);
   };
 
-  const handleImportOpeningKredit = (
+  const handleImportOpeningKredit = async (
     imported: OpeningKreditItem[],
     mode: 'append' | 'replace',
     fileName: string,
     skippedDuplicates: number,
-    addedDivisiCount?: number
-  ) => {
-    if (!canEditOperational) return;
+    addedDivisiCount?: number,
+    onProgress?: (msg: string) => void
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!canEditOperational) return { ok: false, errorMessage: 'Akses edit tidak diizinkan.' };
     const safeMode: 'append' | 'replace' = canDeleteData ? mode : 'append';
     const latestSetoran = loadSetoranPengantaranFromStorage();
     const latestPenagihan = loadSetoranPenagihanFromStorage();
-    const { batchId, taggedItems } = recordModuleImportBatch<OpeningKreditItem>({
+    const latestOpening = loadOpeningKreditItems();
+
+    const res = await executeVerifiedModuleImport<OpeningKreditItem>({
       modul: 'List Kredit',
       fileName,
       importedItems: imported,
       mode: safeMode,
-      previousSnapshot: openingKreditList,
+      currentTargetItems: latestOpening,
       storageKey: LIST_KREDIT_AWAL_STORAGE_KEY,
+      targetStorageKey: LIST_KREDIT_AWAL_STORAGE_KEY,
+      prepend: false,
+      onProgress,
     });
-    const nextOpening =
-      safeMode === 'replace' ? taggedItems : [...openingKreditList, ...taggedItems];
-    saveOpeningKreditItems(nextOpening);
-    const totalKreditImported = taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
-    void recordAuditLog({
-      modul: 'Kredit',
-      aksi: 'IMPORT',
-      referensi: `${batchId} · ${fileName}`,
-      ringkasanPerubahan: `Import ${taggedItems.length} Faktur Kredit Saldo Awal (Mode: ${safeMode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalKreditImported)})`,
-    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import List Kredit ke Firebase.',
+      };
+    }
+
+    const nextOpening = res.updatedTargetItems;
+    const totalKreditImported = res.taggedItems.reduce(
+      (s, r) => s + (Number(r.jumlah) || 0),
+      0
+    );
+    if (res.taggedItems.length > 0 || safeMode === 'replace') {
+      void recordAuditLog({
+        modul: 'Kredit',
+        aksi: 'IMPORT',
+        referensi: `${res.batchId} · ${fileName}`,
+        ringkasanPerubahan: `Import ${res.taggedItems.length} Faktur Kredit Saldo Awal (Mode: ${safeMode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalKreditImported)})`,
+      });
+    }
     setSetoranList(latestSetoran);
     setOpeningKreditList(nextOpening);
     setPenagihanList(latestPenagihan);
@@ -400,14 +418,19 @@ export function ListKreditModule() {
     }
     runSearchWithData(latestSetoran, nextOpening, latestPenagihan);
 
-    const dupInfo = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplikat dilewati)` : '';
-    const divInfo =
-      addedDivisiCount && addedDivisiCount > 0
-        ? ` · ${addedDivisiCount} divisi baru ditambahkan`
-        : '';
+    const notes: string[] = [];
+    if (res.verifiedFromServer) {
+      notes.push(`terverifikasi ${res.verifiedCount}/${res.expectedCount} di server`);
+    }
+    if (skippedDuplicates > 0) notes.push(`${skippedDuplicates} duplikat dilewati`);
+    if (addedDivisiCount && addedDivisiCount > 0) {
+      notes.push(`${addedDivisiCount} divisi baru ditambahkan`);
+    }
+    const suffix = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
     triggerNotice(
-      `Berhasil mengimport ${taggedItems.length} faktur List Kredit Saldo Awal (${batchId})${dupInfo}${divInfo}.`
+      `Berhasil mengimport ${res.taggedItems.length} faktur List Kredit Saldo Awal (${res.batchId})${suffix}.`
     );
+    return { ok: true };
   };
 
   const handleDeleteOpeningKredit = (row: SetoranPengantaranItem) => {

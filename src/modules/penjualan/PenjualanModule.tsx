@@ -26,7 +26,7 @@ import {
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
-import { executePenjualanImport } from '../../data/importHistoryStorage';
+import { executeVerifiedPenjualanImport } from '../../data/importHistoryStorage';
 import {
   addMissingDivisiToMaster,
   findUnregisteredDivisi,
@@ -436,7 +436,10 @@ export function PenjualanModule() {
     }
   };
 
-  const handleImportItems = (payload: PenjualanImportSubmitPayload) => {
+  const handleImportItems = async (
+    payload: PenjualanImportSubmitPayload,
+    onProgress?: (msg: string) => void
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
     const {
       validItems,
       quarantinedItems,
@@ -448,22 +451,43 @@ export function PenjualanModule() {
 
     let savedRecordId = '';
     let kanvasSuffix = '';
+    let verifiedSuffix = '';
 
     if (validItems.length > 0) {
-      const result = executePenjualanImport({
+      const result = await executeVerifiedPenjualanImport({
         fileName,
         importedItems: validItems,
         mode,
+        onProgress,
       });
-      savedRecordId = result.record.id;
+
+      if (!result.ok) {
+        return {
+          ok: false,
+          errorMessage:
+            result.errorMessage ||
+            'Gagal menyimpan & memverifikasi import Penjualan ke Firebase. Silakan coba lagi.',
+        };
+      }
+
+      savedRecordId = result.record?.id || '';
+      verifiedSuffix = result.verifiedFromServer
+        ? ` · Terverifikasi ${result.verifiedCount}/${result.expectedCount} baris di server`
+        : '';
+
       setItems(result.updatedPenjualan);
-      const importedTotal = validItems.reduce((sum, r) => sum + (Number(r.jumlah) || 0), 0);
-      void recordAuditLog({
-        modul: 'Penjualan',
-        aksi: 'IMPORT',
-        referensi: `${savedRecordId} · ${fileName}`,
-        ringkasanPerubahan: `Import ${validItems.length} faktur (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(importedTotal)}${quarantinedItems.length > 0 ? `; ${quarantinedItems.length} dobel dikarantina` : ''})`,
-      });
+      const importedTotal = result.taggedItems.reduce(
+        (sum, r) => sum + (Number(r.jumlah) || 0),
+        0
+      );
+      if (result.taggedItems.length > 0) {
+        void recordAuditLog({
+          modul: 'Penjualan',
+          aksi: 'IMPORT',
+          referensi: `${savedRecordId} · ${fileName}`,
+          ringkasanPerubahan: `Import ${result.taggedItems.length} faktur (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(importedTotal)}${quarantinedItems.length > 0 ? `; ${quarantinedItems.length} dobel dikarantina` : ''})`,
+        });
+      }
       if (addedDivisiCount > 0) {
         setMasterDivisi(loadMasterDivisi());
       }
@@ -471,7 +495,7 @@ export function PenjualanModule() {
         setDraftItems(result.updatedPenjualan.map((row) => ({ ...row })));
       }
       const kanvasMatch = findMatchingKanvasDeliveries(
-        validItems,
+        result.taggedItems,
         result.updatedPenjualan,
         loadDeliveryFromStorage()
       );
@@ -496,24 +520,26 @@ export function PenjualanModule() {
 
       if (validItems.length > 0) {
         triggerNotice(
-          `${validItems.length} faktur baru masuk (${savedRecordId}). ${quarantinedItems.length} No Faktur dobel ditahan sementara untuk konfirmasi.${kanvasSuffix}${divisiSuffix}`
+          `${validItems.length} faktur baru masuk (${savedRecordId}${verifiedSuffix}). ${quarantinedItems.length} No Faktur dobel ditahan sementara untuk konfirmasi.${kanvasSuffix}${divisiSuffix}`
         );
       } else {
         triggerNotice(
           `Ditemukan ${quarantinedItems.length} No Faktur yang sudah terdaftar (dobel) dan ditahan sementara.`
         );
       }
-      return;
+      return { ok: true };
     }
 
     if (validItems.length > 0) {
       triggerNotice(
         mode === 'replace'
-          ? `${validItems.length} data penjualan berhasil diimport (${savedRecordId}) menggantikan data sebelumnya.${kanvasSuffix}${divisiSuffix}`
-          : `${validItems.length} data penjualan berhasil diimport (${savedRecordId}) dan tercatat di History Import.${kanvasSuffix}${divisiSuffix}`
+          ? `${validItems.length} data penjualan berhasil diimport (${savedRecordId}${verifiedSuffix}) menggantikan data sebelumnya.${kanvasSuffix}${divisiSuffix}`
+          : `${validItems.length} data penjualan berhasil diimport (${savedRecordId}${verifiedSuffix}) dan tercatat di History Import.${kanvasSuffix}${divisiSuffix}`
       );
       checkFakturMenyusulAutoLink(validItems);
     }
+
+    return { ok: true };
   };
 
   const syncMissingDivisiIfEnabled = (incoming: PenjualanItem[], enabled: boolean): number => {
@@ -601,17 +627,25 @@ export function PenjualanModule() {
     }
   };
 
-  const handleQuarantineAppend = (selected: QuarantinedDuplicateItem[]) => {
+  const handleQuarantineAppend = async (selected: QuarantinedDuplicateItem[]) => {
     if (!quarantineSession || selected.length === 0) return;
 
     const toAppend = selected.map((s) => s.incoming);
     syncMissingDivisiIfEnabled(toAppend, quarantineSession.autoAddDivisi);
 
-    const result = executePenjualanImport({
+    const result = await executeVerifiedPenjualanImport({
       fileName: `${quarantineSession.fileName} (Agree Dobel)`,
       importedItems: toAppend,
       mode: 'append',
+      allowDuplicateFaktur: true,
     });
+
+    if (!result.ok) {
+      triggerNotice(
+        result.errorMessage || 'Gagal menyimpan faktur dobel ke Firebase. Silakan coba lagi.'
+      );
+      return;
+    }
 
     setItems(result.updatedPenjualan);
     if (isEditing) {
@@ -624,7 +658,7 @@ export function PenjualanModule() {
     if (remaining.length === 0) {
       setQuarantineSession(null);
       triggerNotice(
-        `${toAppend.length} faktur dobel disetujui & ditambahkan sebagai baris baru (${result.record.id}).`
+        `${toAppend.length} faktur dobel disetujui & ditambahkan sebagai baris baru (${result.record?.id || ''}).`
       );
       checkFakturMenyusulAutoLink(toAppend);
     } else {

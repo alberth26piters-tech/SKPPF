@@ -1,30 +1,49 @@
-import { useMemo, useState } from 'react';
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
+  CheckCircle2,
   Eye,
   FileSpreadsheet,
   Filter,
   History,
+  Loader2,
+  RefreshCw,
   RotateCcw,
   Search,
+  Upload,
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
+  checkImportBatchIntegrity,
+  ImportBatchIntegrity,
   loadImportHistory,
+  reimportMissingRowsForBatch,
+  restoreImportBatchFromHistory,
   rollbackImportBatch,
 } from '../../data/importHistoryStorage';
 import { recordAuditLog } from '../../services/auditLogService';
+import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
 import { AuditLogModule } from '../../types/auditLog';
 import {
   IMPORT_MODULE_LIST,
   ImportHistoryRecord,
   ImportModuleName,
 } from '../../types/importHistory';
+import { parseDeliveryFile } from '../../utils/excelDelivery';
+import { parseKanvasFakturFile } from '../../utils/excelKanvasFaktur';
+import {
+  parseFakturPendingFile,
+  parseListKreditFile,
+} from '../../utils/excelOpeningBalance';
+import { parsePenjualanFile } from '../../utils/excelPenjualan';
+import { parseTandaTerimaFile } from '../../utils/excelTandaTerima';
 import { formatDateDDMMYYYY, formatDateTimeID, formatNominal } from '../../utils/format';
+import { parseReturFullFile } from '../retur-full/ImportReturFullModal';
 
-type StatusFilter = 'all' | 'active' | 'rolled_back';
+type StatusFilter = 'all' | 'active' | 'missing' | 'rolled_back';
 type ModuleFilter = 'all' | ImportModuleName;
 
 const MODULE_BADGE_STYLES: Record<
@@ -87,26 +106,64 @@ function safeNum(val: unknown): number {
 }
 
 export function ImportModule() {
-  const { canDeleteData } = useAuth();
+  const { canEditOperational, canDeleteData } = useAuth();
   const [history, setHistory] = useState<ImportHistoryRecord[]>(() => loadImportHistory());
+  const [integrityTick, setIntegrityTick] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [moduleFilter, setModuleFilter] = useState<ModuleFilter>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
 
   const [detailRecord, setDetailRecord] = useState<ImportHistoryRecord | null>(null);
   const [rollbackTarget, setRollbackTarget] = useState<ImportHistoryRecord | null>(null);
+  const [reimportTarget, setReimportTarget] = useState<ImportHistoryRecord | null>(null);
+  const [reimportFileName, setReimportFileName] = useState('');
+  const [reimportParsedRows, setReimportParsedRows] = useState<Array<Record<string, unknown>>>([]);
+  const [isParsingReimport, setIsParsingReimport] = useState(false);
+  const [isRecovering, setIsRecovering] = useState(false);
+  const [recoveryProgress, setRecoveryProgress] = useState('');
+  const [recoveryError, setRecoveryError] = useState('');
+  const reimportFileInputRef = useRef<HTMLInputElement>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleCloudSync = () => {
+      setHistory(loadImportHistory());
+      setIntegrityTick((t) => t + 1);
+    };
+    window.addEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+    return () => window.removeEventListener(CLOUD_SYNC_EVENT_NAME, handleCloudSync);
+  }, []);
 
   const triggerNotice = (message: string) => {
     setNotice(message);
     window.setTimeout(() => {
       setNotice((current) => (current === message ? null : current));
-    }, 4500);
+    }, 5200);
   };
+
+  // Cross-check every active import batch against its physical collection
+  const integrityByBatchId = useMemo(() => {
+    const map = new Map<string, ImportBatchIntegrity>();
+    history.forEach((rec) => {
+      map.set(rec.batch_id, checkImportBatchIntegrity(rec));
+    });
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [history, integrityTick]);
 
   const activeCount = useMemo(
     () => history.filter((item) => item.status === 'active').length,
     [history]
+  );
+
+  const missingBatchCount = useMemo(
+    () =>
+      history.filter((item) => {
+        if (item.status !== 'active') return false;
+        const info = integrityByBatchId.get(item.batch_id);
+        return Boolean(info && info.missingCount > 0);
+      }).length,
+    [history, integrityByBatchId]
   );
 
   const rolledBackCount = useMemo(
@@ -130,7 +187,12 @@ export function ImportModule() {
         return false;
       }
 
-      if (statusFilter !== 'all' && record.status !== statusFilter) {
+      if (statusFilter === 'missing') {
+        const info = integrityByBatchId.get(record.batch_id);
+        if (record.status !== 'active' || !info || info.missingCount === 0) {
+          return false;
+        }
+      } else if (statusFilter !== 'all' && record.status !== statusFilter) {
         return false;
       }
 
@@ -155,7 +217,195 @@ export function ImportModule() {
 
       return true;
     });
-  }, [history, searchQuery, moduleFilter, statusFilter]);
+  }, [history, integrityByBatchId, searchQuery, moduleFilter, statusFilter]);
+
+  const openReimportModal = (record: ImportHistoryRecord) => {
+    setReimportTarget(record);
+    setReimportFileName('');
+    setReimportParsedRows([]);
+    setRecoveryError('');
+    setRecoveryProgress('');
+  };
+
+  const closeReimportModal = () => {
+    if (isRecovering) return;
+    setReimportTarget(null);
+    setReimportFileName('');
+    setReimportParsedRows([]);
+    setRecoveryError('');
+    setRecoveryProgress('');
+  };
+
+  const handleRestoreFromLog = async () => {
+    if (!reimportTarget || isRecovering) return;
+    setRecoveryError('');
+    setIsRecovering(true);
+    setRecoveryProgress('Memulihkan data batch dari log ke Firebase...');
+
+    try {
+      const res = await restoreImportBatchFromHistory(reimportTarget.batch_id, (msg) =>
+        setRecoveryProgress(msg)
+      );
+      if (!res.ok) {
+        setRecoveryError(
+          res.errorMessage || 'Gagal memulihkan data batch dari log. Coba upload ulang file Excel.'
+        );
+        return;
+      }
+
+      setHistory(res.history);
+      setIntegrityTick((t) => t + 1);
+      if (res.restoredCount > 0) {
+        void recordAuditLog({
+          modul: mapImportModuleToAuditModule(reimportTarget.modul),
+          aksi: 'IMPORT',
+          referensi: `${reimportTarget.batch_id} · ${reimportTarget.nama_file}`,
+          ringkasanPerubahan: `Pemulihan batch dari log: ${res.restoredCount} baris dipulihkan${res.skippedExistingCount > 0 ? ` (${res.skippedExistingCount} faktur sudah ada dilewati)` : ''}`,
+        });
+      }
+      const verifiedInfo = res.verifiedFromServer
+        ? ` · Terverifikasi ${res.verifiedCount} baris di server`
+        : '';
+      triggerNotice(
+        res.restoredCount > 0
+          ? `Pemulihan ${reimportTarget.batch_id} berhasil: ${res.restoredCount} baris dikembalikan ke ${reimportTarget.modul}${verifiedInfo}.`
+          : `Seluruh baris batch ${reimportTarget.batch_id} sudah tersedia di ${reimportTarget.modul} (0 duplikat ditambahkan).`
+      );
+      setReimportTarget(null);
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error ? err.message : 'Gagal memulihkan batch import dari log.'
+      );
+    } finally {
+      setIsRecovering(false);
+      setRecoveryProgress('');
+    }
+  };
+
+  const handleReimportFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !reimportTarget) return;
+    setRecoveryError('');
+    setReimportParsedRows([]);
+    setReimportFileName(file.name);
+    setIsParsingReimport(true);
+
+    try {
+      let rows: Array<Record<string, unknown>> = [];
+      switch (reimportTarget.modul) {
+        case 'Penjualan': {
+          const parsed = await parsePenjualanFile(file);
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+        case 'Delivery': {
+          const parsed = await parseDeliveryFile(file);
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+        case 'Tanda Terima': {
+          const parsed = await parseTandaTerimaFile(file);
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+        case 'Retur Full': {
+          const parsed = await parseReturFullFile(file);
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+        case 'Faktur Pending': {
+          const parsed = await parseFakturPendingFile(file);
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+        case 'List Kredit': {
+          const parsed = await parseListKreditFile(file);
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+        case 'Kanvas': {
+          const firstRow = reimportTarget.importedItems[0] ?? {};
+          const metaParts = (reimportTarget.metaInfo ?? '').split('·').map((s) => s.trim());
+          const kanvasCode = String(firstRow.noRekap ?? metaParts[0] ?? '').trim() || '-';
+          const divisi = String(firstRow.divisi ?? metaParts[1] ?? '').trim() || '-';
+          const defaultPosoMw = String(firstRow.posoMw ?? '').trim() || 'Poso';
+          const parsed = await parseKanvasFakturFile(file, {
+            kanvasCode,
+            divisi,
+            defaultPosoMw,
+          });
+          rows = parsed.items as unknown as Array<Record<string, unknown>>;
+          break;
+        }
+      }
+
+      if (rows.length === 0) {
+        setRecoveryError(
+          `Tidak ditemukan baris data valid untuk modul ${reimportTarget.modul} pada file "${file.name}".`
+        );
+      } else {
+        setReimportParsedRows(rows);
+      }
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error ? err.message : 'Gagal membaca file Excel/CSV untuk import ulang.'
+      );
+    } finally {
+      setIsParsingReimport(false);
+    }
+  };
+
+  const handleConfirmFileReimport = async () => {
+    if (!reimportTarget || reimportParsedRows.length === 0 || isRecovering) return;
+    setRecoveryError('');
+    setIsRecovering(true);
+    setRecoveryProgress('Menyimpan ulang & memverifikasi data ke Firebase...');
+
+    try {
+      const res = await reimportMissingRowsForBatch({
+        batchId: reimportTarget.batch_id,
+        parsedItems: reimportParsedRows,
+        fileName: reimportFileName || reimportTarget.nama_file,
+        onProgress: (msg) => setRecoveryProgress(msg),
+      });
+
+      if (!res.ok) {
+        setRecoveryError(
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import ulang ke Firebase.'
+        );
+        return;
+      }
+
+      setHistory(res.history);
+      setIntegrityTick((t) => t + 1);
+      if (res.restoredCount > 0) {
+        void recordAuditLog({
+          modul: mapImportModuleToAuditModule(reimportTarget.modul),
+          aksi: 'IMPORT',
+          referensi: `${reimportTarget.batch_id} · ${reimportFileName || reimportTarget.nama_file}`,
+          ringkasanPerubahan: `Import ulang file: ${res.restoredCount} baris masuk ke ${reimportTarget.modul}${res.skippedExistingCount > 0 ? ` (${res.skippedExistingCount} faktur sudah ada dilewati tanpa duplikat)` : ''}`,
+        });
+      }
+      const verifiedInfo = res.verifiedFromServer
+        ? ` · Terverifikasi ${res.verifiedCount} baris di server`
+        : '';
+      triggerNotice(
+        res.restoredCount > 0
+          ? `Import ulang ${reimportTarget.batch_id} selesai: ${res.restoredCount} baris masuk ke ${reimportTarget.modul}${res.skippedExistingCount > 0 ? ` (${res.skippedExistingCount} duplikat dilewati)` : ''}${verifiedInfo}.`
+          : `Seluruh ${reimportParsedRows.length} baris dari file sudah ada di ${reimportTarget.modul} (tidak ada duplikat dibuat).`
+      );
+      setReimportTarget(null);
+      setReimportParsedRows([]);
+      setReimportFileName('');
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error ? err.message : 'Gagal menjalankan import ulang file.'
+      );
+    } finally {
+      setIsRecovering(false);
+      setRecoveryProgress('');
+    }
+  };
 
   const mapImportModuleToAuditModule = (modul: ImportModuleName): AuditLogModule => {
     switch (modul) {
@@ -193,6 +443,7 @@ export function ImportModule() {
     }
 
     setRollbackTarget(null);
+    setIntegrityTick((t) => t + 1);
     triggerNotice(result.summaryMessage);
   };
 
@@ -486,6 +737,14 @@ export function ImportModule() {
             {history.length} sesi import lintas modul
             <span aria-hidden="true" className="mx-1.5">·</span>
             <span className="text-emerald-700 font-medium">{activeCount} aktif</span>
+            {missingBatchCount > 0 && (
+              <>
+                <span aria-hidden="true" className="mx-1.5">·</span>
+                <span className="text-red-700 font-semibold">
+                  {missingBatchCount} perlu import ulang / pulihkan
+                </span>
+              </>
+            )}
             <span aria-hidden="true" className="mx-1.5">·</span>
             <span>{rolledBackCount} sudah di-rollback</span>
           </p>
@@ -501,6 +760,28 @@ export function ImportModule() {
 
       {/* Workspace Content */}
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
+        {missingBatchCount > 0 && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 py-3 text-xs text-red-900 bg-red-50 border border-red-200 rounded-md shrink-0">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-red-900">
+                  Terdeteksi {missingBatchCount} batch import berstatus Aktif yang datanya tidak ditemukan / tidak lengkap di tabel modul tujuan.
+                </p>
+                <p className="text-red-800 mt-0.5">
+                  Klik tombol <strong>Import Ulang File Ini</strong> pada baris yang bertanda peringatan untuk memulihkan baris yang hilang secara aman tanpa menduplikasi faktur yang sudah ada.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('missing')}
+              className="px-3 py-1.5 text-xs font-semibold text-red-800 bg-white hover:bg-red-100 border border-red-300 rounded-md whitespace-nowrap self-start sm:self-center cursor-pointer"
+            >
+              Tampilkan ({missingBatchCount})
+            </button>
+          </div>
+        )}
         {/* Baris Filter Modul, Pencarian & Status */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-slate-200 shrink-0">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1">
@@ -575,6 +856,9 @@ export function ImportModule() {
               [
                 { value: 'all', label: 'Semua' },
                 { value: 'active', label: 'Aktif' },
+                ...(missingBatchCount > 0
+                  ? [{ value: 'missing' as const, label: `Perlu Pulihkan (${missingBatchCount})` }]
+                  : []),
                 { value: 'rolled_back', label: 'Sudah Di-Rollback' },
               ] as const
             ).map((tab) => {
@@ -586,8 +870,12 @@ export function ImportModule() {
                   onClick={() => setStatusFilter(tab.value)}
                   className={`px-3 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     isSelected
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? tab.value === 'missing'
+                        ? 'bg-red-600 text-white shadow-xs'
+                        : 'bg-white text-slate-900 shadow-xs'
+                      : tab.value === 'missing'
+                        ? 'text-red-700 hover:text-red-900'
+                        : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   {tab.label}
@@ -598,14 +886,28 @@ export function ImportModule() {
         </div>
 
         {/* Sub-header Tabel */}
-        <div className="flex items-center justify-between text-xs text-slate-600 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 shrink-0">
           <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
             <History className="w-3.5 h-3.5 text-slate-500" />
-            Riwayat Batch Import Semua Modul
+            Riwayat Batch Import Semua Modul (Pemeriksaan Integritas Otomatis)
           </span>
-          <span className="tabular-nums text-slate-500">
-            Menampilkan {filteredHistory.length} dari {history.length} sesi
-          </span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setHistory(loadImportHistory());
+                setIntegrityTick((t) => t + 1);
+                triggerNotice('Pemeriksaan integritas data seluruh batch import diperbarui.');
+              }}
+              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Cek Ulang Integritas
+            </button>
+            <span className="tabular-nums text-slate-500">
+              Menampilkan {filteredHistory.length} dari {history.length} sesi
+            </span>
+          </div>
         </div>
 
         {/* Tabel History Import */}
@@ -673,6 +975,10 @@ export function ImportModule() {
               ) : (
                 filteredHistory.map((record, idx) => {
                   const isRolledBack = record.status === 'rolled_back';
+                  const integrity = integrityByBatchId.get(record.batch_id);
+                  const isMissingAll = !isRolledBack && integrity?.status === 'missing';
+                  const isMissingPartial = !isRolledBack && integrity?.status === 'partial';
+                  const needsReimport = isMissingAll || isMissingPartial;
 
                   return (
                     <tr
@@ -680,9 +986,13 @@ export function ImportModule() {
                       className={`${
                         isRolledBack
                           ? 'bg-slate-50/70 text-slate-500'
-                          : idx % 2 === 1
-                            ? 'bg-slate-50/40 hover:bg-blue-50/40'
-                            : 'bg-white hover:bg-blue-50/40'
+                          : isMissingAll
+                            ? 'bg-red-50/50 hover:bg-red-50'
+                            : isMissingPartial
+                              ? 'bg-amber-50/50 hover:bg-amber-50'
+                              : idx % 2 === 1
+                                ? 'bg-slate-50/40 hover:bg-blue-50/40'
+                                : 'bg-white hover:bg-blue-50/40'
                       } transition-colors`}
                     >
                       <td className="px-3 py-2.5 border-r border-slate-200 whitespace-nowrap font-mono tabular-nums font-medium text-slate-800">
@@ -723,12 +1033,42 @@ export function ImportModule() {
                               </span>
                             )}
                           </div>
+                        ) : isMissingAll ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-red-800 bg-red-100 border border-red-300 rounded">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              Data Tidak Ditemukan / Perlu Import Ulang
+                            </span>
+                            <span className="block text-[11px] text-red-700 font-mono tabular-nums">
+                              0 / {integrity?.expectedCount ?? record.jumlah_baris} baris di {record.modul}
+                            </span>
+                          </div>
+                        ) : isMissingPartial ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-amber-900 bg-amber-100 border border-amber-300 rounded">
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              Sebagian Hilang ({integrity?.foundCount}/{integrity?.expectedCount})
+                            </span>
+                            <span className="block text-[11px] text-amber-800">
+                              {integrity?.missingCount} baris perlu dipulihkan
+                            </span>
+                          </div>
                         ) : (
-                          <span className="font-semibold text-emerald-700">Aktif</span>
+                          <div>
+                            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              Aktif
+                            </span>
+                            {integrity && integrity.expectedCount > 0 && (
+                              <span className="block text-[11px] font-mono tabular-nums text-slate-500">
+                                {integrity.foundCount}/{integrity.expectedCount} baris ada
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="px-3 py-2 text-center whitespace-nowrap">
-                        <div className="inline-flex items-center justify-center gap-1.5">
+                        <div className="inline-flex flex-wrap items-center justify-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => setDetailRecord(record)}
@@ -737,6 +1077,17 @@ export function ImportModule() {
                             <Eye className="w-3.5 h-3.5 text-slate-500" />
                             Lihat Detail
                           </button>
+
+                          {needsReimport && canEditOperational && (
+                            <button
+                              type="button"
+                              onClick={() => openReimportModal(record)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 border border-amber-700 rounded transition-colors cursor-pointer"
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              Import Ulang File Ini
+                            </button>
+                          )}
 
                           {!isRolledBack ? (
                             canDeleteData && (
@@ -822,8 +1173,24 @@ export function ImportModule() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                {canEditOperational &&
+                  detailRecord.status === 'active' &&
+                  (integrityByBatchId.get(detailRecord.batch_id)?.missingCount ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = detailRecord;
+                        setDetailRecord(null);
+                        openReimportModal(target);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-md transition-colors cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Import Ulang File Ini
+                    </button>
+                  )}
                 {canDeleteData && detailRecord.status === 'active' && (
                   <button
                     type="button"
@@ -946,6 +1313,188 @@ export function ImportModule() {
           </div>
         </div>
       )}
+
+      {/* Modal Pulihkan / Import Ulang File Ini */}
+      {canEditOperational && reimportTarget && (() => {
+        const integrity = integrityByBatchId.get(reimportTarget.batch_id);
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reimport-batch-title"
+          >
+            <div className="bg-white border border-slate-200 rounded-lg shadow-xl w-full max-w-xl overflow-hidden flex flex-col max-h-[90vh]">
+              <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 bg-amber-50/70 shrink-0">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-md bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 mt-0.5">
+                    <Upload className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3
+                        id="reimport-batch-title"
+                        className="text-base font-bold text-slate-900"
+                      >
+                        Pulihkan / Import Ulang Batch
+                      </h3>
+                      {renderModuleBadge(reimportTarget.modul)}
+                    </div>
+                    <p className="text-xs font-mono text-slate-600 mt-0.5 truncate">
+                      {reimportTarget.batch_id} · {reimportTarget.nama_file}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isRecovering}
+                  onClick={closeReimportModal}
+                  aria-label="Tutup modal pemulihan"
+                  className="w-8 h-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-200/70 disabled:opacity-40 cursor-pointer shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 overflow-y-auto text-xs text-slate-700">
+                <div className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Status Integritas Fisik ({reimportTarget.modul}):</span>
+                    <span className="font-mono font-bold text-red-700 tabular-nums">
+                      {integrity?.foundCount ?? 0} / {integrity?.expectedCount ?? reimportTarget.jumlah_baris} baris ditemukan
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Baris Hilang / Perlu Dipulihkan:</span>
+                    <span className="font-mono font-bold text-amber-800 tabular-nums">
+                      {integrity?.missingCount ?? reimportTarget.jumlah_baris} baris
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 pt-1">
+                    Sistem otomatis menormalisasi tanggal ke <span className="font-mono">YYYY-MM-DD</span>, menyimpan per batch ke Firebase, memverifikasi kelengkapan di server, dan melewati No Faktur yang sudah ada agar tidak terjadi duplikasi.
+                  </p>
+                </div>
+
+                {recoveryError && (
+                  <div className="flex items-start gap-2 px-3.5 py-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-md">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    <span>{recoveryError}</span>
+                  </div>
+                )}
+
+                {/* Opsi 1: Pulihkan Langsung dari Salinan Log */}
+                {integrity?.canRestoreDirectly && (
+                  <div className="p-4 border border-emerald-200 bg-emerald-50/50 rounded-md space-y-2.5">
+                    <div className="font-bold text-emerald-950 text-xs">
+                      Opsi 1 — Pulihkan Langsung dari Salinan Log Batch (1 Klik)
+                    </div>
+                    <p className="text-xs text-emerald-900 leading-relaxed">
+                      Log batch ini menyimpan salinan lengkap{' '}
+                      <strong>{reimportTarget.importedItems.length} baris</strong>. Anda dapat langsung memulihkan{' '}
+                      <strong>{integrity.missingCount} baris yang hilang</strong> tanpa perlu mencari file Excel lagi.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isRecovering}
+                      onClick={() => void handleRestoreFromLog()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+                    >
+                      {isRecovering ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Memulihkan &amp; Verifikasi...
+                        </>
+                      ) : (
+                        <>
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          Pulihkan {integrity.missingCount} Baris dari Log
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+
+                {/* Opsi 2: Upload Ulang File Excel Asli */}
+                <div className="p-4 border border-slate-200 bg-white rounded-md space-y-3">
+                  <div className="font-bold text-slate-900 text-xs">
+                    {integrity?.canRestoreDirectly
+                      ? 'Opsi 2 — Upload Ulang File Excel / CSV Asli'
+                      : 'Upload Ulang File Excel / CSV untuk Memulihkan Data'}
+                  </div>
+
+                  <div
+                    onClick={() => !isRecovering && reimportFileInputRef.current?.click()}
+                    className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-md p-4 text-center cursor-pointer transition-colors"
+                  >
+                    <input
+                      ref={reimportFileInputRef}
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      onChange={(e) => void handleReimportFileChange(e)}
+                      className="hidden"
+                    />
+                    <FileSpreadsheet className="w-6 h-6 text-slate-400 mx-auto mb-1.5" />
+                    <p className="text-xs font-semibold text-slate-800">
+                      {isParsingReimport
+                        ? 'Membaca & menormalisasi file...'
+                        : reimportFileName
+                          ? `File dipilih: ${reimportFileName}`
+                          : `Klik untuk pilih ulang file "${reimportTarget.nama_file}"`}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Format .xlsx, .xls, atau .csv sesuai modul {reimportTarget.modul}
+                    </p>
+                  </div>
+
+                  {reimportParsedRows.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 bg-blue-50 border border-blue-200 rounded text-blue-900">
+                      <span className="font-medium tabular-nums">
+                        {reimportParsedRows.length} baris terbaca siap diproses (faktur yang sudah ada otomatis dilewati).
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isRecovering}
+                        onClick={() => void handleConfirmFileReimport()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 rounded whitespace-nowrap cursor-pointer"
+                      >
+                        {isRecovering ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Menyimpan...
+                          </>
+                        ) : (
+                          <>
+                            <Upload className="w-3.5 h-3.5" />
+                            Import Ulang Sekarang
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {isRecovering && (
+                  <div className="flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 rounded-md">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span>{recoveryProgress || 'Menyimpan & memverifikasi ke Firebase...'}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end px-5 py-3 border-t border-slate-200 bg-slate-50 shrink-0">
+                <button
+                  type="button"
+                  disabled={isRecovering}
+                  onClick={closeReimportModal}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 disabled:opacity-50 border border-slate-300 rounded-md cursor-pointer"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

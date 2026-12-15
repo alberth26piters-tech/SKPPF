@@ -14,7 +14,11 @@ import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from './setoranPengantaranStorage';
-import { notifySkppfStorageChange } from '../services/firestoreSync';
+import {
+  commitVerifiedImportToFirestore,
+  notifySkppfStorageChange,
+} from '../services/firestoreSync';
+import { normalizeImportedRecordFields } from '../utils/excelNormalize';
 
 function normalizeModuleName(raw: unknown): ImportModuleName {
   const val = String(raw ?? '').trim();
@@ -142,6 +146,47 @@ function computeItemsNominal(items: Array<Record<string, unknown>>): number {
   }, 0);
 }
 
+function cleanKeyToken(val: unknown): string {
+  return String(val ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export function resolvePhysicalStorageKey(record: Pick<ImportHistoryRecord, 'modul' | 'storage_key' | 'secondary_storage_key'>): string {
+  if (record.modul === 'Kanvas') {
+    return record.secondary_storage_key || PENJUALAN_STORAGE_KEY;
+  }
+  return record.storage_key || IMPORT_MODULE_STORAGE_KEYS[record.modul];
+}
+
+export function buildModuleRowDedupeKey(
+  modul: ImportModuleName,
+  row: Record<string, unknown>
+): string | null {
+  const noFaktur = cleanKeyToken(row.noFaktur);
+  if (modul === 'Delivery') {
+    const tglMuat = cleanKeyToken(row.tglMuat);
+    const pic = cleanKeyToken(row.pic);
+    const rit = cleanKeyToken(row.rit);
+    if (!noFaktur || noFaktur === '-') return null;
+    return `${tglMuat}|${pic}|${rit}|${noFaktur}`;
+  }
+  if (modul === 'Tanda Terima') {
+    const noTT = cleanKeyToken(row.noTandaTerima);
+    if (!noTT && (!noFaktur || noFaktur === '-')) return null;
+    return `${noTT}|${noFaktur}`;
+  }
+  if (modul === 'Kanvas') {
+    const noRekap = cleanKeyToken(row.noRekap);
+    if (!noFaktur || noFaktur === '-') return null;
+    return noRekap && noRekap !== '-' ? `${noRekap}||${noFaktur}` : noFaktur;
+  }
+  // Penjualan, Retur Full, Faktur Pending, List Kredit
+  if (!noFaktur || noFaktur === '-') return null;
+  return noFaktur;
+}
+
 export interface RecordBatchParams<T> {
   modul: ImportModuleName;
   fileName: string;
@@ -235,15 +280,292 @@ export function recordModuleImportBatch<
   };
 }
 
+export interface VerifiedModuleImportParams<T extends { id: string; import_batch_id?: string }> {
+  modul: ImportModuleName;
+  fileName: string;
+  importedItems: T[];
+  mode: ImportMode;
+  currentTargetItems?: T[];
+  storageKey?: string;
+  targetStorageKey?: string;
+  secondaryStorageKey?: string;
+  totalNominal?: number;
+  metaInfo?: string;
+  prepend?: boolean;
+  allowDuplicateDedupeKey?: boolean;
+  getDedupeKey?: (item: T) => string | null;
+  extraUpdates?: Record<string, unknown>;
+  onProgress?: (message: string) => void;
+}
+
+export interface VerifiedModuleImportResult<T> {
+  ok: boolean;
+  batchId: string;
+  taggedItems: T[];
+  updatedTargetItems: T[];
+  skippedDuplicatesInCommit: number;
+  record?: ImportHistoryRecord;
+  history: ImportHistoryRecord[];
+  verifiedCount: number;
+  expectedCount: number;
+  verifiedFromServer: boolean;
+  errorMessage?: string;
+}
+
+/**
+ * Anti-loss verified import commit pipeline for ALL modules:
+ * 1. Normalizes & tags imported rows with `import_batch_id`.
+ * 2. Deduplicates safely in `append` mode so existing rows are never duplicated.
+ * 3. Sequentially commits target collection via Firestore `writeBatch` (max 300 ops/batch)
+ *    with `await batch.commit()` BEFORE recording `skppf_import_history`.
+ * 4. Verifies persisted row count against Firestore server; if verification or commit fails,
+ *    returns `{ ok: false, errorMessage }` and does NOT log the batch as active!
+ */
+export async function executeVerifiedModuleImport<
+  T extends { id: string; import_batch_id?: string },
+>(params: VerifiedModuleImportParams<T>): Promise<VerifiedModuleImportResult<T>> {
+  const {
+    modul,
+    fileName,
+    importedItems,
+    mode,
+    currentTargetItems,
+    storageKey,
+    targetStorageKey,
+    secondaryStorageKey,
+    totalNominal,
+    metaInfo,
+    prepend = true,
+    allowDuplicateDedupeKey = false,
+    getDedupeKey,
+    extraUpdates,
+    onProgress,
+  } = params;
+
+  const resolvedStorageKey = storageKey || IMPORT_MODULE_STORAGE_KEYS[modul];
+  const resolvedSecondaryKey =
+    secondaryStorageKey ?? (modul === 'Kanvas' ? PENJUALAN_STORAGE_KEY : undefined);
+  const physicalTargetKey =
+    targetStorageKey ||
+    (modul === 'Kanvas' ? resolvedSecondaryKey || PENJUALAN_STORAGE_KEY : resolvedStorageKey);
+
+  const existingItems = (
+    currentTargetItems ?? (readStorageArray(physicalTargetKey) as unknown as T[])
+  );
+  const currentHistory = loadImportHistory();
+  const batchId = generateImportBatchId(currentHistory);
+  const nowIso = new Date().toISOString();
+  const cleanFileName = fileName?.trim() || 'File Import';
+
+  // Deduplicate incoming rows cleanly in append mode
+  let rowsToCommit: T[] = importedItems;
+  let skippedDuplicatesInCommit = 0;
+
+  if (mode === 'append') {
+    const existingIds = new Set(existingItems.map((r) => String(r.id ?? '').trim()).filter(Boolean));
+    const existingKeys = new Set<string>();
+    if (!allowDuplicateDedupeKey) {
+      existingItems.forEach((r) => {
+        const k = getDedupeKey
+          ? getDedupeKey(r)
+          : buildModuleRowDedupeKey(modul, r as unknown as Record<string, unknown>);
+        if (k) existingKeys.add(k);
+      });
+    }
+
+    const deduped: T[] = [];
+    importedItems.forEach((item) => {
+      const rid = String(item.id ?? '').trim();
+      if (rid && existingIds.has(rid)) {
+        skippedDuplicatesInCommit += 1;
+        return;
+      }
+      if (!allowDuplicateDedupeKey) {
+        const k = getDedupeKey
+          ? getDedupeKey(item)
+          : buildModuleRowDedupeKey(modul, item as unknown as Record<string, unknown>);
+        if (k && existingKeys.has(k)) {
+          skippedDuplicatesInCommit += 1;
+          return;
+        }
+        if (k) existingKeys.add(k);
+      }
+      if (rid) existingIds.add(rid);
+      deduped.push(item);
+    });
+    rowsToCommit = deduped;
+  }
+
+  if (rowsToCommit.length === 0 && mode !== 'replace') {
+    return {
+      ok: true,
+      batchId,
+      taggedItems: [],
+      updatedTargetItems: existingItems,
+      skippedDuplicatesInCommit,
+      history: currentHistory,
+      verifiedCount: 0,
+      expectedCount: 0,
+      verifiedFromServer: false,
+    };
+  }
+
+  const taggedItems = rowsToCommit.map((item) => ({
+    ...item,
+    import_batch_id: batchId,
+  }));
+
+  const serializedItems = taggedItems.map(
+    (item) => ({ ...(item as unknown as Record<string, unknown>) })
+  );
+  const resolvedNominal =
+    typeof totalNominal === 'number' ? totalNominal : computeItemsNominal(serializedItems);
+
+  const record: ImportHistoryRecord = {
+    id: batchId,
+    batch_id: batchId,
+    modul,
+    module: modul,
+    storage_key: resolvedStorageKey,
+    secondary_storage_key: resolvedSecondaryKey,
+    nama_file: cleanFileName,
+    fileName: cleanFileName,
+    waktu_import: nowIso,
+    timestamp: nowIso,
+    jumlah_baris: taggedItems.length,
+    importedCount: taggedItems.length,
+    mode,
+    totalNominal: resolvedNominal,
+    importedIds: taggedItems.map((item) => item.id),
+    previousSnapshot:
+      mode === 'replace'
+        ? existingItems.map((row) => ({ ...(row as unknown as Record<string, unknown>) }))
+        : [],
+    importedItems: serializedItems,
+    status: 'active',
+    metaInfo,
+  };
+
+  const nextTargetItems: T[] =
+    mode === 'replace'
+      ? [...taggedItems]
+      : prepend
+        ? [...taggedItems, ...existingItems]
+        : [...existingItems, ...taggedItems];
+
+  const nextHistory = [record, ...currentHistory];
+
+  const commitRes = await commitVerifiedImportToFirestore({
+    targetStorageKey: physicalTargetKey,
+    nextTargetItems,
+    expectedBatchId: batchId,
+    expectedImportedIds: taggedItems.map((item) => item.id),
+    expectedImportedCount: taggedItems.length,
+    nextImportHistory: nextHistory,
+    extraUpdates,
+    onProgress,
+  });
+
+  if (!commitRes.ok) {
+    return {
+      ok: false,
+      batchId,
+      taggedItems: [],
+      updatedTargetItems: existingItems,
+      skippedDuplicatesInCommit,
+      history: currentHistory,
+      verifiedCount: commitRes.verifiedBatchRows,
+      expectedCount: commitRes.expectedBatchRows,
+      verifiedFromServer: commitRes.verifiedFromServer,
+      errorMessage:
+        commitRes.errorMessage ||
+        'Gagal menyimpan & memverifikasi data import ke Firebase. Riwayat import tidak dicatat.',
+    };
+  }
+
+  return {
+    ok: true,
+    batchId,
+    taggedItems,
+    updatedTargetItems: nextTargetItems,
+    skippedDuplicatesInCommit,
+    record,
+    history: nextHistory,
+    verifiedCount: commitRes.verifiedBatchRows,
+    expectedCount: commitRes.expectedBatchRows,
+    verifiedFromServer: commitRes.verifiedFromServer,
+  };
+}
+
 export interface ExecuteImportResult {
   updatedPenjualan: PenjualanItem[];
   record: ImportHistoryRecord;
   history: ImportHistoryRecord[];
 }
 
+export interface ExecuteVerifiedPenjualanImportResult {
+  ok: boolean;
+  updatedPenjualan: PenjualanItem[];
+  taggedItems: PenjualanItem[];
+  record?: ImportHistoryRecord;
+  history: ImportHistoryRecord[];
+  verifiedCount: number;
+  expectedCount: number;
+  verifiedFromServer: boolean;
+  errorMessage?: string;
+}
+
 /**
- * Commit an Excel/CSV Penjualan import to skppf_penjualan with `import_batch_id`
- * and record a rollback-capable entry in skppf_import_history.
+ * Verified async Penjualan import commit: awaits all Firestore batches & server verification
+ * before updating local cache, screen state, and `skppf_import_history`.
+ */
+export async function executeVerifiedPenjualanImport(params: {
+  fileName: string;
+  importedItems: PenjualanItem[];
+  mode: ImportMode;
+  allowDuplicateFaktur?: boolean;
+  extraUpdates?: Record<string, unknown>;
+  onProgress?: (message: string) => void;
+}): Promise<ExecuteVerifiedPenjualanImportResult> {
+  const {
+    fileName,
+    importedItems,
+    mode,
+    allowDuplicateFaktur = false,
+    extraUpdates,
+    onProgress,
+  } = params;
+  const currentPenjualan = loadPenjualanFromStorage();
+
+  const res = await executeVerifiedModuleImport<PenjualanItem>({
+    modul: 'Penjualan',
+    fileName,
+    importedItems,
+    mode,
+    currentTargetItems: currentPenjualan,
+    storageKey: PENJUALAN_STORAGE_KEY,
+    targetStorageKey: PENJUALAN_STORAGE_KEY,
+    prepend: true,
+    allowDuplicateDedupeKey: allowDuplicateFaktur,
+    extraUpdates,
+    onProgress,
+  });
+
+  return {
+    ok: res.ok,
+    updatedPenjualan: res.updatedTargetItems,
+    taggedItems: res.taggedItems,
+    record: res.record,
+    history: res.history,
+    verifiedCount: res.verifiedCount,
+    expectedCount: res.expectedCount,
+    verifiedFromServer: res.verifiedFromServer,
+    errorMessage: res.errorMessage,
+  };
+}
+
+/**
+ * Legacy synchronous wrapper kept for compatibility.
  */
 export function executePenjualanImport(params: {
   fileName: string;
@@ -271,6 +593,282 @@ export function executePenjualanImport(params: {
     updatedPenjualan,
     record,
     history,
+  };
+}
+
+export interface ImportBatchIntegrity {
+  expectedCount: number;
+  foundCount: number;
+  missingCount: number;
+  status: 'ok' | 'partial' | 'missing' | 'rolled_back';
+  canRestoreDirectly: boolean;
+  physicalStorageKey: string;
+}
+
+/**
+ * Cross-checks an import history entry against the actual physical target collection
+ * (e.g. `skppf_penjualan`, `skppf_delivery`, `skppf_tanda_terima`, etc.) to detect
+ * any batch whose data disappeared or was only partially persisted.
+ */
+export function checkImportBatchIntegrity(record: ImportHistoryRecord): ImportBatchIntegrity {
+  const physicalStorageKey = resolvePhysicalStorageKey(record);
+  const expectedCount =
+    record.jumlah_baris || record.importedItems.length || record.importedIds.length;
+
+  if (record.status === 'rolled_back') {
+    return {
+      expectedCount,
+      foundCount: 0,
+      missingCount: 0,
+      status: 'rolled_back',
+      canRestoreDirectly: false,
+      physicalStorageKey,
+    };
+  }
+
+  if (expectedCount <= 0) {
+    return {
+      expectedCount: 0,
+      foundCount: 0,
+      missingCount: 0,
+      status: 'ok',
+      canRestoreDirectly: false,
+      physicalStorageKey,
+    };
+  }
+
+  const physicalRows = readStorageArray(physicalStorageKey);
+  const batchId = record.batch_id || record.id;
+
+  const physicalIdSet = new Set<string>();
+  const physicalKeySet = new Set<string>();
+  let rowsWithMatchingBatchId = 0;
+
+  physicalRows.forEach((row) => {
+    const rid = String(row.id ?? '').trim();
+    if (rid) physicalIdSet.add(rid);
+    if (String(row.import_batch_id ?? '').trim() === batchId) {
+      rowsWithMatchingBatchId += 1;
+    }
+    const dedupeKey = buildModuleRowDedupeKey(record.modul, row);
+    if (dedupeKey) physicalKeySet.add(dedupeKey);
+  });
+
+  let matchedCount = 0;
+  if (record.importedItems.length > 0) {
+    record.importedItems.forEach((item) => {
+      const rid = String(item.id ?? '').trim();
+      if (rid && physicalIdSet.has(rid)) {
+        matchedCount += 1;
+        return;
+      }
+      const dedupeKey = buildModuleRowDedupeKey(record.modul, item);
+      if (dedupeKey && physicalKeySet.has(dedupeKey)) {
+        matchedCount += 1;
+      }
+    });
+    matchedCount = Math.max(matchedCount, rowsWithMatchingBatchId);
+  } else if (record.importedIds.length > 0) {
+    record.importedIds.forEach((id) => {
+      if (id && physicalIdSet.has(id)) matchedCount += 1;
+    });
+    matchedCount = Math.max(matchedCount, rowsWithMatchingBatchId);
+  } else {
+    matchedCount = rowsWithMatchingBatchId;
+  }
+
+  const foundCount = Math.min(expectedCount, matchedCount);
+  const missingCount = Math.max(0, expectedCount - foundCount);
+  const status: ImportBatchIntegrity['status'] =
+    missingCount === 0 ? 'ok' : foundCount === 0 ? 'missing' : 'partial';
+
+  return {
+    expectedCount,
+    foundCount,
+    missingCount,
+    status,
+    canRestoreDirectly: missingCount > 0 && record.importedItems.length > 0,
+    physicalStorageKey,
+  };
+}
+
+export interface RestoreBatchResult {
+  ok: boolean;
+  restoredCount: number;
+  skippedExistingCount: number;
+  verifiedCount: number;
+  verifiedFromServer: boolean;
+  history: ImportHistoryRecord[];
+  errorMessage?: string;
+}
+
+/**
+ * Restores missing rows of a broken/vanished import batch directly from its logged
+ * `importedItems` snapshot, normalizing dates/numbers and skipping any existing invoice
+ * so zero duplicates are ever introduced.
+ */
+export async function restoreImportBatchFromHistory(
+  batchId: string,
+  onProgress?: (message: string) => void
+): Promise<RestoreBatchResult> {
+  const history = loadImportHistory();
+  const target = history.find((item) => item.batch_id === batchId || item.id === batchId);
+
+  if (!target) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      skippedExistingCount: 0,
+      verifiedCount: 0,
+      verifiedFromServer: false,
+      history,
+      errorMessage: 'Batch import tidak ditemukan di riwayat.',
+    };
+  }
+
+  if (target.importedItems.length === 0) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      skippedExistingCount: 0,
+      verifiedCount: 0,
+      verifiedFromServer: false,
+      history,
+      errorMessage:
+        'Salinan rincian baris tidak tersedia di log batch ini. Silakan pilih file Excel untuk import ulang.',
+    };
+  }
+
+  return reimportMissingRowsForBatch({
+    batchId: target.batch_id,
+    parsedItems: target.importedItems,
+    onProgress,
+  });
+}
+
+/**
+ * Re-imports missing rows for an existing active import batch (from either stored log snapshot
+ * or a re-uploaded Excel file), deduplicating against all existing physical rows and committing
+ * sequentially via Firestore writeBatch + post-import server verification.
+ */
+export async function reimportMissingRowsForBatch(params: {
+  batchId: string;
+  parsedItems: Array<Record<string, unknown>>;
+  fileName?: string;
+  onProgress?: (message: string) => void;
+}): Promise<RestoreBatchResult> {
+  const { batchId, parsedItems, onProgress } = params;
+  const history = loadImportHistory();
+  const target = history.find((item) => item.batch_id === batchId || item.id === batchId);
+
+  if (!target) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      skippedExistingCount: 0,
+      verifiedCount: 0,
+      verifiedFromServer: false,
+      history,
+      errorMessage: 'Batch import tidak ditemukan di riwayat.',
+    };
+  }
+
+  const physicalStorageKey = resolvePhysicalStorageKey(target);
+  const existingRows = readStorageArray(physicalStorageKey);
+
+  const existingIdSet = new Set<string>();
+  const existingKeySet = new Set<string>();
+  existingRows.forEach((row) => {
+    const rid = String(row.id ?? '').trim();
+    if (rid) existingIdSet.add(rid);
+    const k = buildModuleRowDedupeKey(target.modul, row);
+    if (k) existingKeySet.add(k);
+  });
+
+  const rowsToInsert: Array<Record<string, unknown>> = [];
+  let skippedExistingCount = 0;
+
+  parsedItems.forEach((rawRow, idx) => {
+    const normalizedRow = normalizeImportedRecordFields(rawRow);
+    const dedupeKey = buildModuleRowDedupeKey(target.modul, normalizedRow);
+    const rawId = String(normalizedRow.id ?? '').trim();
+    const rowId = rawId || `rec_${target.batch_id}_${idx}_${Date.now()}`;
+
+    if (
+      (rawId && existingIdSet.has(rawId)) ||
+      (dedupeKey && existingKeySet.has(dedupeKey))
+    ) {
+      skippedExistingCount += 1;
+      return;
+    }
+
+    existingIdSet.add(rowId);
+    if (dedupeKey) existingKeySet.add(dedupeKey);
+
+    rowsToInsert.push({
+      ...normalizedRow,
+      id: rowId,
+      import_batch_id: target.batch_id,
+    });
+  });
+
+  if (rowsToInsert.length === 0) {
+    return {
+      ok: true,
+      restoredCount: 0,
+      skippedExistingCount,
+      verifiedCount: 0,
+      verifiedFromServer: false,
+      history,
+    };
+  }
+
+  const nextTargetRows = [...rowsToInsert, ...existingRows];
+
+  // Refresh stored batch metadata if importedItems was empty or new rows were re-uploaded
+  const nextHistory = history.map((rec) => {
+    if (rec.batch_id !== target.batch_id) return rec;
+    const mergedIdSet = new Set([...rec.importedIds, ...rowsToInsert.map((r) => String(r.id))]);
+    const nextImportedItems =
+      rec.importedItems.length >= rowsToInsert.length ? rec.importedItems : rowsToInsert;
+    return {
+      ...rec,
+      status: 'active' as const,
+      importedIds: Array.from(mergedIdSet),
+      importedItems: nextImportedItems,
+    };
+  });
+
+  const commitRes = await commitVerifiedImportToFirestore({
+    targetStorageKey: physicalStorageKey,
+    nextTargetItems: nextTargetRows,
+    expectedBatchId: target.batch_id,
+    expectedImportedIds: rowsToInsert.map((r) => String(r.id)),
+    expectedImportedCount: rowsToInsert.length,
+    nextImportHistory: nextHistory,
+    onProgress,
+  });
+
+  if (!commitRes.ok) {
+    return {
+      ok: false,
+      restoredCount: 0,
+      skippedExistingCount,
+      verifiedCount: commitRes.verifiedBatchRows,
+      verifiedFromServer: commitRes.verifiedFromServer,
+      history,
+      errorMessage:
+        commitRes.errorMessage || 'Gagal memulihkan & memverifikasi data batch di Firebase.',
+    };
+  }
+
+  return {
+    ok: true,
+    restoredCount: rowsToInsert.length,
+    skippedExistingCount,
+    verifiedCount: commitRes.verifiedBatchRows,
+    verifiedFromServer: commitRes.verifiedFromServer,
+    history: nextHistory,
   };
 }
 

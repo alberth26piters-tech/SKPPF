@@ -1,6 +1,8 @@
 import {
   collection,
   doc,
+  getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -168,6 +170,7 @@ interface ChunkPacket {
 let isApplyingRemoteSnapshot = false;
 let firestoreWriteAllowed = false;
 const debounceTimers = new Map<string, number>();
+const activeCommitKeys = new Set<string>();
 
 /**
  * Enforce role-based write guard at the sync layer:
@@ -540,15 +543,12 @@ async function writeKeyToFirestore(
     const writesNeeded = dirtyPackets.length + obsoleteIndices.length;
 
     try {
-      // Firestore batch limit is 500 ops; chunk writes are typically 1–4 docs
-      const batch = writeBatch(db);
+      const ops: Array<{ docId: string; payload: Record<string, unknown> }> = [];
 
       dirtyPackets.forEach((pkt) => {
-        const docId = makeChunkDocId(key, pkt.chunkIndex);
-        const ref = doc(db, SKPPF_FIRESTORE_COLLECTION, docId);
-        batch.set(
-          ref,
-          {
+        ops.push({
+          docId: makeChunkDocId(key, pkt.chunkIndex),
+          payload: {
             storageKey: key,
             key,
             isChunk: true,
@@ -562,16 +562,13 @@ async function writeKeyToFirestore(
             updatedAtIso: nowIso,
             updatedBySession: SESSION_ID,
           },
-          { merge: true }
-        );
+        });
       });
 
       obsoleteIndices.forEach((obsoleteIdx) => {
-        const docId = makeChunkDocId(key, obsoleteIdx);
-        const ref = doc(db, SKPPF_FIRESTORE_COLLECTION, docId);
-        batch.set(
-          ref,
-          {
+        ops.push({
+          docId: makeChunkDocId(key, obsoleteIdx),
+          payload: {
             storageKey: key,
             key,
             isChunk: true,
@@ -585,11 +582,20 @@ async function writeKeyToFirestore(
             updatedAtIso: nowIso,
             updatedBySession: SESSION_ID,
           },
-          { merge: true }
-        );
+        });
       });
 
-      await batch.commit();
+      // Commit sequentially in safe 300-doc batches (below Firestore 500-op batch limit)
+      const MAX_BATCH_DOCS = 300;
+      for (let i = 0; i < ops.length; i += MAX_BATCH_DOCS) {
+        const slice = ops.slice(i, i + MAX_BATCH_DOCS);
+        const batch = writeBatch(db);
+        slice.forEach((op) => {
+          const ref = doc(db, SKPPF_FIRESTORE_COLLECTION, op.docId);
+          batch.set(ref, op.payload, { merge: true });
+        });
+        await batch.commit();
+      }
 
       // Update local chunk store & persisted hashes
       const nextMap = new Map<number, unknown[]>();
@@ -688,8 +694,24 @@ function recomputeCachedChunkCount(): void {
  */
 export function notifySkppfStorageChange(key: string): void {
   if (isApplyingRemoteSnapshot) return;
-  if (!firestoreWriteAllowed) return;
+  if (activeCommitKeys.has(key)) return;
   if (!SYNCED_KEY_SET.has(key)) return;
+
+  // Keep in-memory chunk cache immediately synchronized with localStorage so no incoming
+  // snapshot can ever reassemble stale chunks over a recent local save/import.
+  if (CHUNKED_SKPPF_KEYS.has(key)) {
+    const { exists, parsed } = readLocalKeyValue(key);
+    if (exists && Array.isArray(parsed)) {
+      const orderMode = getOrderModeForKey(key);
+      const packets = partitionArrayIntoChunks(parsed, orderMode);
+      const map = new Map<number, unknown[]>();
+      packets.forEach((p) => map.set(p.chunkIndex, p.items));
+      memoryChunkMap.set(key, map);
+      memoryChunkMeta.set(key, { totalChunks: packets.length, orderMode });
+    }
+  }
+
+  if (!firestoreWriteAllowed) return;
 
   const existingTimer = debounceTimers.get(key);
   if (existingTimer !== undefined) {
@@ -769,6 +791,11 @@ function applyIncomingDocsToLocal(
           : (parsedChunkId?.chunkIndex ?? -1);
       if (!SYNCED_KEY_SET.has(storageKey) || chunkIndex < 0) continue;
 
+      // Never let a delayed/older snapshot overwrite a key currently being imported or pending local write
+      if (!isFullResetPull && (activeCommitKeys.has(storageKey) || debounceTimers.has(storageKey))) {
+        continue;
+      }
+
       const totalChunks = Math.max(1, Number(data.totalChunks) || 1);
       const orderMode: ChunkOrderMode =
         data.orderMode === 'tail-first' || data.orderMode === 'head-first'
@@ -820,6 +847,9 @@ function applyIncomingDocsToLocal(
     // Compact single-doc or legacy non-chunked document (`skppf_data/{storageKey}`)
     const storageKey = String(data.storageKey ?? data.key ?? entry.id);
     if (!SYNCED_KEY_SET.has(storageKey)) continue;
+    if (!isFullResetPull && (activeCommitKeys.has(storageKey) || debounceTimers.has(storageKey))) {
+      continue;
+    }
     if (data.value !== undefined) {
       singleDocUpdates.set(storageKey, data.value);
     }
@@ -1511,4 +1541,470 @@ export async function commitStorageKeysInChunkedBatches(
     updatedKeys,
   };
 }
+
+export interface CommitVerifiedImportParams {
+  targetStorageKey: string;
+  nextTargetItems: unknown[];
+  expectedBatchId?: string;
+  expectedImportedIds?: string[];
+  expectedImportedCount: number;
+  nextImportHistory?: unknown[];
+  extraUpdates?: Record<string, unknown>;
+  maxOpsPerBatch?: number;
+  onProgress?: (message: string) => void;
+}
+
+export interface CommitVerifiedImportResult {
+  ok: boolean;
+  verifiedTotalRows: number;
+  verifiedBatchRows: number;
+  expectedBatchRows: number;
+  totalBatches: number;
+  totalOps: number;
+  verifiedFromServer: boolean;
+  errorMessage?: string;
+}
+
+function safeSetLocalStorageWithQuotaRecovery(key: string, serialized: string): boolean {
+  try {
+    localStorage.setItem(key, serialized);
+    return true;
+  } catch {
+    // Attempt to reclaim space from rolled_back previousSnapshots in skppf_import_history
+    try {
+      const rawHistory = localStorage.getItem(IMPORT_HISTORY_STORAGE_KEY);
+      if (rawHistory) {
+        const parsed = JSON.parse(rawHistory);
+        if (Array.isArray(parsed)) {
+          const compacted = parsed.map((rec: Record<string, unknown>, idx: number) => {
+            if (rec && rec.status === 'rolled_back') {
+              return { ...rec, previousSnapshot: [], importedItems: [] };
+            }
+            if (idx >= 25 && rec && Array.isArray(rec.previousSnapshot)) {
+              return { ...rec, previousSnapshot: [] };
+            }
+            return rec;
+          });
+          localStorage.setItem(IMPORT_HISTORY_STORAGE_KEY, JSON.stringify(compacted));
+        }
+      }
+      localStorage.setItem(key, serialized);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Atomic, anti-loss Import commit pipeline for ALL modules:
+ * 1. Locks target & history keys so incoming `onSnapshot` listeners CANNOT overwrite local state during import.
+ * 2. Sequentially writes target data in `writeBatch` chunks (max 300 docs/batch) with `await batch.commit()`.
+ * 3. Automatically verifies post-import persistence by reading back committed chunk docs from Firestore server
+ *    and verifying the exact row count of the imported batch before marking the import as succeeded.
+ * 4. ONLY AFTER target data is confirmed saved & verified, commits `skppf_import_history` and updates
+ *    `localStorage`, `memoryChunkMap`, and hash registry atomically.
+ */
+export async function commitVerifiedImportToFirestore(
+  params: CommitVerifiedImportParams
+): Promise<CommitVerifiedImportResult> {
+  const {
+    targetStorageKey,
+    nextTargetItems,
+    expectedBatchId,
+    expectedImportedIds = [],
+    expectedImportedCount,
+    nextImportHistory,
+    extraUpdates,
+    maxOpsPerBatch = 300,
+    onProgress,
+  } = params;
+
+  if (!SYNCED_KEY_SET.has(targetStorageKey)) {
+    return {
+      ok: false,
+      verifiedTotalRows: 0,
+      verifiedBatchRows: 0,
+      expectedBatchRows: expectedImportedCount,
+      totalBatches: 0,
+      totalOps: 0,
+      verifiedFromServer: false,
+      errorMessage: `Kunci penyimpanan "${targetStorageKey}" tidak terdaftar dalam sinkronisasi Firebase.`,
+    };
+  }
+
+  const safeBatchSize = Math.min(350, Math.max(50, Math.round(maxOpsPerBatch)));
+  const lockedKeys = new Set<string>([targetStorageKey]);
+  if (nextImportHistory !== undefined) {
+    lockedKeys.add(IMPORT_HISTORY_STORAGE_KEY);
+  }
+  if (extraUpdates) {
+    Object.keys(extraUpdates).forEach((k) => {
+      if (SYNCED_KEY_SET.has(k)) lockedKeys.add(k);
+    });
+  }
+
+  // Acquire snapshot lock & cancel any pending debounced writes on locked keys
+  lockedKeys.forEach((k) => {
+    activeCommitKeys.add(k);
+    const existingTimer = debounceTimers.get(k);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+      debounceTimers.delete(k);
+    }
+  });
+
+  const nowIso = new Date().toISOString();
+  const registry = loadHashRegistry();
+
+  interface PreparedOp {
+    docId: string;
+    payload: Record<string, unknown>;
+  }
+
+  interface PreparedState {
+    key: string;
+    value: unknown;
+    isChunked: boolean;
+    orderMode: ChunkOrderMode;
+    packets?: ChunkPacket[];
+    singleDocHash?: string;
+  }
+
+  const buildOpsForEntries = (
+    entries: Array<[string, unknown]>
+  ): { ops: PreparedOp[]; states: PreparedState[] } => {
+    const ops: PreparedOp[] = [];
+    const states: PreparedState[] = [];
+
+    for (const [key, rawValue] of entries) {
+      const prevMeta = registry[key];
+      if (CHUNKED_SKPPF_KEYS.has(key)) {
+        const arr = Array.isArray(rawValue) ? rawValue : [];
+        const orderMode = getOrderModeForKey(key);
+        const packets = partitionArrayIntoChunks(arr, orderMode);
+        const prevTotalChunks = Math.max(
+          prevMeta?.totalChunks ?? 0,
+          memoryChunkMeta.get(key)?.totalChunks ?? 0
+        );
+
+        packets.forEach((pkt) => {
+          ops.push({
+            docId: makeChunkDocId(key, pkt.chunkIndex),
+            payload: {
+              storageKey: key,
+              key,
+              isChunk: true,
+              chunkIndex: pkt.chunkIndex,
+              totalChunks: packets.length,
+              orderMode,
+              items: pkt.items,
+              chunkHash: pkt.hash,
+              deleted: false,
+              updatedAt: serverTimestamp(),
+              updatedAtIso: nowIso,
+              updatedBySession: SESSION_ID,
+            },
+          });
+        });
+
+        if (prevTotalChunks > packets.length) {
+          for (let obsoleteIdx = packets.length; obsoleteIdx < prevTotalChunks; obsoleteIdx += 1) {
+            ops.push({
+              docId: makeChunkDocId(key, obsoleteIdx),
+              payload: {
+                storageKey: key,
+                key,
+                isChunk: true,
+                chunkIndex: obsoleteIdx,
+                totalChunks: packets.length,
+                orderMode,
+                items: [],
+                chunkHash: 'deleted',
+                deleted: true,
+                updatedAt: serverTimestamp(),
+                updatedAtIso: nowIso,
+                updatedBySession: SESSION_ID,
+              },
+            });
+          }
+        }
+
+        states.push({
+          key,
+          value: arr,
+          isChunked: true,
+          orderMode,
+          packets,
+        });
+      } else {
+        const sanitizedVal =
+          rawValue === null || rawValue === undefined
+            ? STRING_STORAGE_KEYS.has(key)
+              ? ''
+              : null
+            : sanitizeForFirestore(rawValue);
+        const singleDocHash = fastHashString(JSON.stringify(sanitizedVal));
+        ops.push({
+          docId: key,
+          payload: {
+            storageKey: key,
+            key,
+            isChunk: false,
+            value: sanitizedVal,
+            chunkIndex: 0,
+            totalChunks: 1,
+            updatedAt: serverTimestamp(),
+            updatedAtIso: nowIso,
+            updatedBySession: SESSION_ID,
+          },
+        });
+        states.push({
+          key,
+          value: rawValue,
+          isChunked: false,
+          orderMode: 'head-first',
+          singleDocHash,
+        });
+      }
+    }
+
+    return { ops, states };
+  };
+
+  let totalBatches = 0;
+  let totalOps = 0;
+  let verifiedTotalRows = nextTargetItems.length;
+  let verifiedBatchRows = expectedImportedCount;
+  let verifiedFromServer = false;
+
+  try {
+    // 1. Prepare Stage 1 entries: target collection + any side-effect collections (NOT import history yet)
+    const stage1Entries: Array<[string, unknown]> = [[targetStorageKey, nextTargetItems]];
+    if (extraUpdates) {
+      Object.entries(extraUpdates).forEach(([k, v]) => {
+        if (SYNCED_KEY_SET.has(k) && k !== targetStorageKey && k !== IMPORT_HISTORY_STORAGE_KEY) {
+          stage1Entries.push([k, v]);
+        }
+      });
+    }
+
+    const stage1 = buildOpsForEntries(stage1Entries);
+    const targetPrepared = stage1.states.find((s) => s.key === targetStorageKey);
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+
+    if (firestoreWriteAllowed && isOnline) {
+      // 2. Commit Stage 1 sequentially in writeBatch chunks
+      const stage1Batches = Math.max(1, Math.ceil(stage1.ops.length / safeBatchSize));
+      for (let b = 0; b < stage1Batches; b += 1) {
+        const slice = stage1.ops.slice(b * safeBatchSize, (b + 1) * safeBatchSize);
+        if (slice.length === 0) continue;
+        onProgress?.(`Menyimpan data ke Firebase (batch ${b + 1}/${stage1Batches})...`);
+        const batch = writeBatch(db);
+        slice.forEach((op) => {
+          batch.set(doc(db, SKPPF_FIRESTORE_COLLECTION, op.docId), op.payload, { merge: true });
+        });
+        await batch.commit();
+        sessionMetrics.serverWrites += slice.length;
+        trackFirestoreWrite(slice.length);
+        totalBatches += 1;
+        totalOps += slice.length;
+      }
+
+      // 3. Automatic Post-Import Verification against Firestore server
+      if (targetPrepared?.isChunked && targetPrepared.packets) {
+        onProgress?.('Memverifikasi kelengkapan data di server Firebase...');
+        const verifiedChunkMap = new Map<number, unknown[]>();
+        const expectedChunks = targetPrepared.packets.length;
+
+        for (let idx = 0; idx < expectedChunks; idx += 1) {
+          const docRef = doc(db, SKPPF_FIRESTORE_COLLECTION, makeChunkDocId(targetStorageKey, idx));
+          let snap;
+          try {
+            snap = await getDocFromServer(docRef);
+          } catch {
+            snap = await getDoc(docRef);
+          }
+          if (!snap.metadata.fromCache) {
+            sessionMetrics.serverReads += 1;
+            trackFirestoreRead(1);
+            verifiedFromServer = true;
+          }
+          if (snap.exists()) {
+            const d = snap.data() as Record<string, unknown>;
+            if (Array.isArray(d.items)) {
+              verifiedChunkMap.set(idx, d.items);
+            }
+          }
+        }
+
+        const verifiedItems = reassembleChunks(
+          verifiedChunkMap,
+          expectedChunks,
+          targetPrepared.orderMode
+        );
+        verifiedTotalRows = verifiedItems.length;
+
+        if (expectedImportedCount > 0) {
+          const expectedIdSet = new Set(expectedImportedIds.filter(Boolean));
+          verifiedBatchRows = verifiedItems.filter((rawRow) => {
+            if (!rawRow || typeof rawRow !== 'object') return false;
+            const r = rawRow as Record<string, unknown>;
+            if (expectedBatchId && String(r.import_batch_id ?? '').trim() === expectedBatchId) {
+              return true;
+            }
+            const rid = String(r.id ?? '').trim();
+            return Boolean(rid && expectedIdSet.has(rid));
+          }).length;
+
+          if (verifiedBatchRows < expectedImportedCount) {
+            return {
+              ok: false,
+              verifiedTotalRows,
+              verifiedBatchRows,
+              expectedBatchRows: expectedImportedCount,
+              totalBatches,
+              totalOps,
+              verifiedFromServer,
+              errorMessage: `Verifikasi pasca-import gagal: hanya ${verifiedBatchRows} dari ${expectedImportedCount} baris yang terkonfirmasi tersimpan di Firebase. Riwayat import tidak dicatat sebagai sukses — silakan ulangi import.`,
+            };
+          }
+        }
+      }
+    }
+
+    // 4. Target data verified! Now prepare & commit Stage 2 (`skppf_import_history`) if provided
+    const stage2 =
+      nextImportHistory !== undefined
+        ? buildOpsForEntries([[IMPORT_HISTORY_STORAGE_KEY, nextImportHistory]])
+        : { ops: [], states: [] };
+
+    if (firestoreWriteAllowed && isOnline && stage2.ops.length > 0) {
+      onProgress?.('Mencatat riwayat batch import ke Firebase...');
+      const stage2Batches = Math.max(1, Math.ceil(stage2.ops.length / safeBatchSize));
+      for (let b = 0; b < stage2Batches; b += 1) {
+        const slice = stage2.ops.slice(b * safeBatchSize, (b + 1) * safeBatchSize);
+        if (slice.length === 0) continue;
+        const batch = writeBatch(db);
+        slice.forEach((op) => {
+          batch.set(doc(db, SKPPF_FIRESTORE_COLLECTION, op.docId), op.payload, { merge: true });
+        });
+        await batch.commit();
+        sessionMetrics.serverWrites += slice.length;
+        trackFirestoreWrite(slice.length);
+        totalBatches += 1;
+        totalOps += slice.length;
+      }
+    }
+
+    // 5. Atomically persist target data + history to localStorage, memoryChunkMap, and hashRegistry
+    const allStates = [...stage1.states, ...stage2.states];
+    let localPersistOk = true;
+
+    isApplyingRemoteSnapshot = true;
+    try {
+      for (const item of allStates) {
+        const serialized = serializeForLocalStorage(item.key, item.value);
+        if (serialized === null) {
+          localStorage.removeItem(item.key);
+        } else {
+          const ok = safeSetLocalStorageWithQuotaRecovery(item.key, serialized);
+          if (!ok && item.key === targetStorageKey) {
+            localPersistOk = false;
+          }
+        }
+
+        if (item.isChunked && item.packets) {
+          const nextMap = new Map<number, unknown[]>();
+          const nextHashes: Record<string, string> = {};
+          item.packets.forEach((pkt) => {
+            nextMap.set(pkt.chunkIndex, pkt.items);
+            nextHashes[String(pkt.chunkIndex)] = pkt.hash;
+          });
+          memoryChunkMap.set(item.key, nextMap);
+          memoryChunkMeta.set(item.key, {
+            totalChunks: item.packets.length,
+            orderMode: item.orderMode,
+          });
+          registry[item.key] = {
+            totalChunks: item.packets.length,
+            orderMode: item.orderMode,
+            chunkHashes: nextHashes,
+          };
+        } else {
+          registry[item.key] = {
+            totalChunks: 1,
+            orderMode: 'head-first',
+            chunkHashes: {},
+            singleDocHash: item.singleDocHash,
+          };
+        }
+      }
+    } finally {
+      isApplyingRemoteSnapshot = false;
+    }
+
+    if (!localPersistOk) {
+      return {
+        ok: false,
+        verifiedTotalRows,
+        verifiedBatchRows,
+        expectedBatchRows: expectedImportedCount,
+        totalBatches,
+        totalOps,
+        verifiedFromServer,
+        errorMessage:
+          'Penyimpanan cache lokal browser penuh (QuotaExceeded). Hapus riwayat import lama atau jalankan Tutup Buku terlebih dahulu.',
+      };
+    }
+
+    saveHashRegistry(registry);
+    recomputeCachedChunkCount();
+    if (firestoreWriteAllowed && isOnline) {
+      advanceLastSyncAt(Date.now());
+      emitStateUpdate({
+        status: 'connected',
+        fromCache: false,
+        lastSyncedAt: nowIso,
+        errorMessage: null,
+      });
+    }
+
+    return {
+      ok: true,
+      verifiedTotalRows,
+      verifiedBatchRows,
+      expectedBatchRows: expectedImportedCount,
+      totalBatches,
+      totalOps,
+      verifiedFromServer,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `${SKPPF_FIRESTORE_COLLECTION}/${targetStorageKey}`);
+    let msg = 'Gagal menyimpan batch import ke Firebase Firestore.';
+    if (isPermissionDeniedError(error)) {
+      msg = `Akses tulis ke koleksi "${SKPPF_FIRESTORE_COLLECTION}" ditolak oleh Firestore Rules. Riwayat import tidak dicatat.`;
+    } else if (isOfflineNetworkError(error)) {
+      msg =
+        'Koneksi ke server Firebase terputus saat menyimpan batch import. Pastikan internet stabil lalu coba lagi.';
+    } else if (error instanceof Error && error.message) {
+      msg = `Gagal menyimpan import ke Firebase: ${error.message}`;
+    }
+    return {
+      ok: false,
+      verifiedTotalRows: 0,
+      verifiedBatchRows: 0,
+      expectedBatchRows: expectedImportedCount,
+      totalBatches,
+      totalOps,
+      verifiedFromServer,
+      errorMessage: msg,
+    };
+  } finally {
+    lockedKeys.forEach((k) => {
+      activeCommitKeys.delete(k);
+    });
+  }
+}
+
 

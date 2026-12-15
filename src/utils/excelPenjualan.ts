@@ -1,7 +1,8 @@
 import * as XLSX from 'xlsx';
 import { PenjualanItem } from '../types/penjualan';
 import { exportStyledExcel } from './excelStyled';
-import { generateId, getTodayISO, toCleanNumber } from './format';
+import { normalizeExcelDateToISO, normalizeExcelNumber } from './excelNormalize';
+import { generateId } from './format';
 
 export interface ParseResult {
   items: PenjualanItem[];
@@ -70,57 +71,11 @@ function parseWilayah(raw: unknown): string {
 }
 
 function parseExcelDateToISO(raw: unknown): string {
-  if (raw === null || raw === undefined || raw === '') {
-    return getTodayISO();
-  }
-
-  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    const y = raw.getFullYear();
-    const m = String(raw.getMonth() + 1).padStart(2, '0');
-    const d = String(raw.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const parsed = XLSX.SSF.parse_date_code(raw);
-    if (parsed && parsed.y && parsed.m && parsed.d) {
-      const y = String(parsed.y).padStart(4, '0');
-      const m = String(parsed.m).padStart(2, '0');
-      const d = String(parsed.d).padStart(2, '0');
-      return `${y}-${m}-${d}`;
-    }
-  }
-
-  const str = String(raw).trim();
-
-  // YYYY-MM-DD or YYYY/MM/DD
-  const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(str);
-  if (isoMatch) {
-    const [, y, m, d] = isoMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  // DD/MM/YYYY or DD-MM-YYYY
-  const dmyMatch = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(str);
-  if (dmyMatch) {
-    const [, d, m, y] = dmyMatch;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  // Fallback JS Date parse
-  const dt = new Date(str);
-  if (!Number.isNaN(dt.getTime())) {
-    const y = dt.getFullYear();
-    const m = String(dt.getMonth() + 1).padStart(2, '0');
-    const d = String(dt.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  return getTodayISO();
+  return normalizeExcelDateToISO(raw, true);
 }
 
 function parseNominal(raw: unknown): number {
-  return Math.max(0, Math.round(toCleanNumber(raw)));
+  return normalizeExcelNumber(raw, false);
 }
 
 /**
@@ -128,7 +83,7 @@ function parseNominal(raw: unknown): number {
  */
 export async function parsePenjualanFile(file: File): Promise<ParseResult> {
   const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
   const firstSheetName = workbook.SheetNames[0];
 
   if (!firstSheetName) {

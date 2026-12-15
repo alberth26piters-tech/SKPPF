@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { recordAuditLog } from '../../services/auditLogService';
 import { CLOUD_SYNC_EVENT_NAME, notifySkppfStorageChange } from '../../services/firestoreSync';
@@ -400,16 +400,19 @@ export function ReturFullModule() {
     );
   };
 
-  const handleImportReturFull = (
+  const handleImportReturFull = async (
     imported: ReturFullRecord[],
     mode: ImportMode,
     fileName: string,
     skippedDuplicates: number,
-    addedDivisiCount: number
-  ) => {
+    addedDivisiCount: number,
+    onProgress?: (msg: string) => void
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    const latestRetur = loadReturFullList();
+
     // Jika mode replace, pulihkan terlebih dahulu efek samping data Retur Full lama
     if (mode === 'replace') {
-      returList.forEach((oldItem) => {
+      latestRetur.forEach((oldItem) => {
         revertReturFullSideEffects(oldItem);
       });
     }
@@ -419,34 +422,50 @@ export function ReturFullModule() {
       return record;
     });
 
-    const { batchId, taggedItems } = recordModuleImportBatch<ReturFullRecord>({
+    const res = await executeVerifiedModuleImport<ReturFullRecord>({
       modul: 'Retur Full',
       fileName,
       importedItems: syncedImported,
       mode,
-      previousSnapshot: returList,
+      currentTargetItems: latestRetur,
       storageKey: RETUR_FULL_STORAGE_KEY,
+      targetStorageKey: RETUR_FULL_STORAGE_KEY,
+      prepend: true,
+      onProgress,
     });
-    const nextList = mode === 'replace' ? taggedItems : [...taggedItems, ...returList];
-    setReturList(nextList);
-    saveReturFullList(nextList);
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import Retur Full ke Firebase.',
+      };
+    }
+
+    setReturList(res.updatedTargetItems);
     setSyncVersion((v) => v + 1);
 
-    const totalImported = taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
-    void recordAuditLog({
-      modul: 'Retur',
-      aksi: 'IMPORT',
-      referensi: `${batchId} · ${fileName}`,
-      ringkasanPerubahan: `Import ${taggedItems.length} baris Retur Full (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalImported)})`,
-    });
+    const totalImported = res.taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+    if (res.taggedItems.length > 0 || mode === 'replace') {
+      void recordAuditLog({
+        modul: 'Retur',
+        aksi: 'IMPORT',
+        referensi: `${res.batchId} · ${fileName}`,
+        ringkasanPerubahan: `Import ${res.taggedItems.length} baris Retur Full (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalImported)})`,
+      });
+    }
 
     const notes: string[] = [];
+    if (res.verifiedFromServer) {
+      notes.push(`terverifikasi ${res.verifiedCount}/${res.expectedCount} di server`);
+    }
     if (skippedDuplicates > 0) notes.push(`${skippedDuplicates} duplikat dilewati`);
     if (addedDivisiCount > 0) notes.push(`+${addedDivisiCount} divisi baru`);
     const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
     triggerNotice(
-      `${taggedItems.length} data Retur Full berhasil diimport (${batchId})${suffix}.`
+      `${res.taggedItems.length} data Retur Full berhasil diimport (${res.batchId})${suffix}.`
     );
+    return { ok: true };
   };
 
   const handleExportExcel = () => {

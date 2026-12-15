@@ -21,7 +21,7 @@ import {
   loadFakturPendingStatusMap,
   upsertFakturPendingStatus,
 } from '../../data/fakturPendingStorage';
-import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import {
   deleteOpeningPendingItem,
@@ -393,44 +393,68 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
     triggerNotice(`Data Saldo Awal pending ${row.noFaktur} berhasil dihapus.`);
   };
 
-  const handleImportOpeningPending = (
+  const handleImportOpeningPending = async (
     imported: OpeningPendingItem[],
     mode: 'append' | 'replace',
     fileName: string,
     skippedDuplicates: number,
-    addedDivisiCount?: number
-  ) => {
-    if (!canEditOperational) return;
+    addedDivisiCount?: number,
+    onProgress?: (msg: string) => void
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!canEditOperational) return { ok: false, errorMessage: 'Akses edit tidak diizinkan.' };
     const safeMode: 'append' | 'replace' = canDeleteData ? mode : 'append';
-    const { batchId, taggedItems } = recordModuleImportBatch<OpeningPendingItem>({
+    const latestOpening = loadOpeningPendingItems();
+
+    const res = await executeVerifiedModuleImport<OpeningPendingItem>({
       modul: 'Faktur Pending',
       fileName,
       importedItems: imported,
       mode: safeMode,
-      previousSnapshot: openingPendingList,
+      currentTargetItems: latestOpening,
       storageKey: FAKTUR_PENDING_AWAL_STORAGE_KEY,
+      targetStorageKey: FAKTUR_PENDING_AWAL_STORAGE_KEY,
+      prepend: false,
+      onProgress,
     });
-    const nextList = safeMode === 'replace' ? taggedItems : [...openingPendingList, ...taggedItems];
-    saveOpeningPendingItems(nextList);
-    setOpeningPendingList(nextList);
-    const totalPendingImported = taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
-    void recordAuditLog({
-      modul: 'Pending',
-      aksi: 'IMPORT',
-      referensi: `${batchId} · ${fileName}`,
-      ringkasanPerubahan: `Import ${taggedItems.length} Faktur Pending Saldo Awal (Mode: ${safeMode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalPendingImported)})`,
-    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          res.errorMessage ||
+          'Gagal menyimpan & memverifikasi import Faktur Pending ke Firebase.',
+      };
+    }
+
+    setOpeningPendingList(res.updatedTargetItems);
+    const totalPendingImported = res.taggedItems.reduce(
+      (s, r) => s + (Number(r.jumlah) || 0),
+      0
+    );
+    if (res.taggedItems.length > 0 || safeMode === 'replace') {
+      void recordAuditLog({
+        modul: 'Pending',
+        aksi: 'IMPORT',
+        referensi: `${res.batchId} · ${fileName}`,
+        ringkasanPerubahan: `Import ${res.taggedItems.length} Faktur Pending Saldo Awal (Mode: ${safeMode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(totalPendingImported)})`,
+      });
+    }
     if (addedDivisiCount && addedDivisiCount > 0) {
       setMasterDivisi(loadMasterDivisi());
     }
-    const dupInfo = skippedDuplicates > 0 ? ` (${skippedDuplicates} duplikat dilewati)` : '';
-    const divInfo =
-      addedDivisiCount && addedDivisiCount > 0
-        ? ` · ${addedDivisiCount} divisi baru ditambahkan`
-        : '';
+    const notes: string[] = [];
+    if (res.verifiedFromServer) {
+      notes.push(`terverifikasi ${res.verifiedCount}/${res.expectedCount} di server`);
+    }
+    if (skippedDuplicates > 0) notes.push(`${skippedDuplicates} duplikat dilewati`);
+    if (addedDivisiCount && addedDivisiCount > 0) {
+      notes.push(`${addedDivisiCount} divisi baru ditambahkan`);
+    }
+    const suffix = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
     triggerNotice(
-      `Berhasil mengimport ${taggedItems.length} Faktur Pending Saldo Awal (${batchId})${dupInfo}${divInfo}.`
+      `Berhasil mengimport ${res.taggedItems.length} Faktur Pending Saldo Awal (${res.batchId})${suffix}.`
     );
+    return { ok: true };
   };
 
   const handleExportExcel = () => {

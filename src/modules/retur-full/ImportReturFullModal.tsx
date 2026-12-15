@@ -1,14 +1,15 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
   addMissingDivisiToMaster,
   findUnregisteredDivisi,
 } from '../../data/masterDataStorage';
 import { ImportMode } from '../../types/importHistory';
+import { normalizeExcelDateToISO, normalizeExcelNumber } from '../../utils/excelNormalize';
 import { exportStyledExcel } from '../../utils/excelStyled';
-import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO, toCleanNumber } from '../../utils/format';
+import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
 import type { ReturFullRecord } from './ReturFullModule';
 
 const RETUR_FULL_HEADERS = [
@@ -63,34 +64,18 @@ function normalizeHeader(raw: string): string {
 }
 
 function parseExcelDate(raw: unknown): string {
-  if (raw === null || raw === undefined || raw === '') return getTodayISO();
-  if (raw instanceof Date && !Number.isNaN(raw.getTime())) {
-    const y = raw.getFullYear();
-    const m = String(raw.getMonth() + 1).padStart(2, '0');
-    const d = String(raw.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const p = XLSX.SSF.parse_date_code(raw);
-    if (p && p.y && p.m && p.d) {
-      return `${String(p.y).padStart(4, '0')}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`;
-    }
-  }
-  const str = String(raw).trim();
-  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(str);
-  if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
-  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(str);
-  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
-  return getTodayISO();
+  return normalizeExcelDateToISO(raw, true);
 }
 
 function parseNominal(raw: unknown): number {
-  return Math.max(0, Math.round(toCleanNumber(raw)));
+  return normalizeExcelNumber(raw, false);
 }
 
-async function parseReturFullFile(file: File): Promise<{ items: ReturFullRecord[]; skipped: number }> {
+export async function parseReturFullFile(
+  file: File
+): Promise<{ items: ReturFullRecord[]; skipped: number }> {
   const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+  const wb = XLSX.read(buf, { type: 'array', cellDates: false });
   const sheet = wb.Sheets[wb.SheetNames[0]];
   if (!sheet) return { items: [], skipped: 0 };
 
@@ -149,8 +134,9 @@ interface ImportReturFullModalProps {
     mode: ImportMode,
     fileName: string,
     skippedDuplicates: number,
-    addedDivisiCount: number
-  ) => void;
+    addedDivisiCount: number,
+    onProgress?: (msg: string) => void
+  ) => Promise<{ ok: boolean; errorMessage?: string } | void> | void;
 }
 
 export function ImportReturFullModal({
@@ -167,6 +153,8 @@ export function ImportReturFullModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState('');
 
   const effectiveMode: ImportMode = canDeleteData ? mode : 'append';
 
@@ -231,21 +219,38 @@ export function ImportReturFullModal({
     if (file) void processFile(file);
   };
 
-  const handleConfirm = () => {
-    if (itemsToImport.length === 0) return;
-    const divisiCandidates = itemsToImport.map((r) => r.divisi).filter((d) => d && d !== '-');
-    const missingDivisi = findUnregisteredDivisi(divisiCandidates);
-    if (missingDivisi.length > 0) {
-      addMissingDivisiToMaster(missingDivisi);
+  const handleConfirm = async () => {
+    if (itemsToImport.length === 0 || isSubmitting) return;
+    setErrorMsg('');
+    setIsSubmitting(true);
+    setSubmitProgress('Menyiapkan batch import Retur Full ke Firebase...');
+    try {
+      const divisiCandidates = itemsToImport.map((r) => r.divisi).filter((d) => d && d !== '-');
+      const missingDivisi = findUnregisteredDivisi(divisiCandidates);
+      if (missingDivisi.length > 0) {
+        addMissingDivisiToMaster(missingDivisi);
+      }
+      const res = await onImport(
+        itemsToImport,
+        effectiveMode,
+        fileName || 'Import_Retur_Full.xlsx',
+        duplicateCount,
+        missingDivisi.length,
+        (msg) => setSubmitProgress(msg)
+      );
+      if (res && res.ok === false) {
+        setErrorMsg(
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import Retur Full ke Firebase.'
+        );
+        return;
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan import Retur Full.');
+    } finally {
+      setIsSubmitting(false);
+      setSubmitProgress('');
     }
-    onImport(
-      itemsToImport,
-      effectiveMode,
-      fileName || 'Import_Retur_Full.xlsx',
-      duplicateCount,
-      missingDivisi.length
-    );
-    onClose();
   };
 
   return (
@@ -403,23 +408,43 @@ export function ImportReturFullModal({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            type="button"
-            disabled={itemsToImport.length === 0}
-            onClick={handleConfirm}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md cursor-pointer"
-          >
-            <Upload className="w-4 h-4" />
-            Import {itemsToImport.length > 0 ? `(${itemsToImport.length} Baris)` : ''}
-          </button>
+        <div className="flex items-center justify-between gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
+          <div className="text-xs text-blue-800 font-medium flex items-center gap-2 min-h-[20px]">
+            {isSubmitting && (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{submitProgress || 'Menyimpan & memverifikasi ke Firebase...'}</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-300 rounded-md cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={itemsToImport.length === 0 || isSubmitting}
+              onClick={() => void handleConfirm()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed rounded-md cursor-pointer"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Menyimpan...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-4 h-4" />
+                  Import {itemsToImport.length > 0 ? `(${itemsToImport.length} Baris)` : ''}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

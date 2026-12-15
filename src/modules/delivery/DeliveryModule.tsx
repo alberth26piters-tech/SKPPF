@@ -22,7 +22,7 @@ import {
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage, saveDeliveryToStorage } from '../../data/deliveryStorage';
-import { recordModuleImportBatch } from '../../data/importHistoryStorage';
+import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { deleteSetoranPengantaranForDeliveries } from '../../data/setoranPengantaranStorage';
 import {
@@ -400,60 +400,73 @@ export function DeliveryModule() {
     triggerNotice(result.summaryMessage);
   };
 
-  const handleImportDelivery = (
+  const handleImportDelivery = async (
     importedItems: DeliveryItem[],
     mode: 'append' | 'replace',
     fileName: string,
     skippedDuplicates: number,
-    addedDivisiCount?: number
-  ) => {
+    addedDivisiCount?: number,
+    onProgress?: (msg: string) => void
+  ): Promise<{ ok: boolean; errorMessage?: string }> => {
+    const latestDeliveries = loadDeliveryFromStorage();
     let rowsToCommit: DeliveryItem[];
-    let removedSetoranCount = 0;
+    let removedDeliveries: DeliveryItem[] = [];
 
     if (mode === 'replace') {
       rowsToCommit = importedItems;
       const newKeys = new Set(rowsToCommit.map((row) => makeDeliveryDuplicateKey(row)));
-      const removedDeliveries = items.filter(
+      removedDeliveries = latestDeliveries.filter(
         (orig) => !newKeys.has(makeDeliveryDuplicateKey(orig))
       );
-      if (removedDeliveries.length > 0) {
-        removedSetoranCount = deleteSetoranPengantaranForDeliveries(removedDeliveries).removedCount;
-      }
     } else {
-      const existingKeys = new Set(items.map((row) => makeDeliveryDuplicateKey(row)));
+      const existingKeys = new Set(latestDeliveries.map((row) => makeDeliveryDuplicateKey(row)));
       rowsToCommit = importedItems.filter(
         (row) => !existingKeys.has(makeDeliveryDuplicateKey(row))
       );
     }
 
-    let updated: DeliveryItem[];
-    let batchBadge = '';
-
-    if (rowsToCommit.length > 0 || mode === 'replace') {
-      const { batchId, taggedItems } = recordModuleImportBatch<DeliveryItem>({
-        modul: 'Delivery',
-        fileName,
-        importedItems: rowsToCommit,
-        mode,
-        previousSnapshot: items,
-        storageKey: DELIVERY_STORAGE_KEY,
-      });
-      batchBadge = ` (${batchId})`;
-      updated = mode === 'replace' ? taggedItems : [...taggedItems, ...items];
-    } else {
-      updated = items;
+    if (rowsToCommit.length === 0 && mode !== 'replace') {
+      triggerNotice(`Seluruh data Delivery sudah terdaftar (${skippedDuplicates} duplikat dilewati).`);
+      return { ok: true };
     }
 
-    const actualAddedCount = rowsToCommit.length;
+    const res = await executeVerifiedModuleImport<DeliveryItem>({
+      modul: 'Delivery',
+      fileName,
+      importedItems: rowsToCommit,
+      mode,
+      currentTargetItems: latestDeliveries,
+      storageKey: DELIVERY_STORAGE_KEY,
+      targetStorageKey: DELIVERY_STORAGE_KEY,
+      prepend: true,
+      getDedupeKey: (row) => makeDeliveryDuplicateKey(row),
+      onProgress,
+    });
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import Delivery ke Firebase.',
+      };
+    }
+
+    let removedSetoranCount = 0;
+    if (mode === 'replace' && removedDeliveries.length > 0) {
+      removedSetoranCount = deleteSetoranPengantaranForDeliveries(removedDeliveries).removedCount;
+    }
+
+    const updated = res.updatedTargetItems;
+    const actualAddedCount = res.taggedItems.length;
+    const batchBadge = res.batchId ? ` (${res.batchId})` : '';
 
     setItems(updated);
-    saveDeliveryToStorage(updated);
     if (actualAddedCount > 0 || mode === 'replace') {
-      const importedTotal = rowsToCommit.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
+      const importedTotal = res.taggedItems.reduce((s, r) => s + (Number(r.jumlah) || 0), 0);
       void recordAuditLog({
         modul: 'Delivery',
         aksi: 'IMPORT',
-        referensi: `${batchBadge.replace(/[()]/g, '').trim() || 'IMPORT'} · ${fileName}`,
+        referensi: `${res.batchId || 'IMPORT'} · ${fileName}`,
         ringkasanPerubahan: `Import ${actualAddedCount} baris Delivery (Mode: ${mode === 'replace' ? 'Ganti Semua' : 'Tambah'}; Total: ${formatNominal(importedTotal)})`,
       });
     }
@@ -463,6 +476,9 @@ export function DeliveryModule() {
     setCurrentPage(1);
 
     const extraNotes: string[] = [];
+    if (res.verifiedFromServer) {
+      extraNotes.push(`terverifikasi ${res.verifiedCount}/${res.expectedCount} di server`);
+    }
     if (skippedDuplicates > 0) extraNotes.push(`${skippedDuplicates} duplikat dilewati`);
     if (addedDivisiCount && addedDivisiCount > 0) {
       extraNotes.push(`+${addedDivisiCount} Divisi ke Setup`);
@@ -472,6 +488,7 @@ export function DeliveryModule() {
     }
     const suffix = extraNotes.length > 0 ? ` (${extraNotes.join(', ')})` : '';
     triggerNotice(`${actualAddedCount} data Delivery berhasil diimport${batchBadge}${suffix}.`);
+    return { ok: true };
   };
 
   return (

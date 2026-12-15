@@ -6,6 +6,7 @@ import {
   ClipboardPaste,
   Download,
   FileSpreadsheet,
+  Loader2,
   ShieldAlert,
   Truck,
   Upload,
@@ -41,7 +42,10 @@ export interface PenjualanImportSubmitPayload {
 
 interface ImportPenjualanModalProps {
   onClose: () => void;
-  onImport: (payload: PenjualanImportSubmitPayload) => void;
+  onImport: (
+    payload: PenjualanImportSubmitPayload,
+    onProgress?: (msg: string) => void
+  ) => Promise<{ ok: boolean; errorMessage?: string } | void> | void;
 }
 
 type InputSourceTab = 'file' | 'paste';
@@ -60,6 +64,8 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
   const [errorMsg, setErrorMsg] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState('');
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [autoAddDivisi, setAutoAddDivisi] = useState(true);
   const [previewTab, setPreviewTab] = useState<PreviewTab>('valid');
@@ -200,22 +206,44 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
     setPreviewTab('valid');
   };
 
-  const handleConfirmImport = () => {
-    if (validItems.length === 0 && quarantinedItems.length === 0) return;
-    let addedDivisiCount = 0;
-    if (autoAddDivisi && unregisteredDivisi.length > 0 && validItems.length > 0) {
-      addMissingDivisiToMaster(unregisteredDivisi);
-      addedDivisiCount = unregisteredDivisi.length;
+  const handleConfirmImport = async () => {
+    if ((validItems.length === 0 && quarantinedItems.length === 0) || isSubmitting) return;
+    setErrorMsg('');
+    setIsSubmitting(true);
+    setSubmitProgress('Menyiapkan batch import ke Firebase...');
+    try {
+      let addedDivisiCount = 0;
+      if (autoAddDivisi && unregisteredDivisi.length > 0 && validItems.length > 0) {
+        addMissingDivisiToMaster(unregisteredDivisi);
+        addedDivisiCount = unregisteredDivisi.length;
+      }
+      const res = await onImport(
+        {
+          validItems,
+          quarantinedItems,
+          mode: importMode,
+          fileName: fileName || (sourceTab === 'paste' ? 'Paste Data Penjualan' : 'File Import'),
+          addedDivisiCount,
+          autoAddDivisi,
+        },
+        (msg) => setSubmitProgress(msg)
+      );
+      if (res && res.ok === false) {
+        setErrorMsg(
+          res.errorMessage ||
+            'Gagal menyimpan & memverifikasi data import ke Firebase. Riwayat import tidak dicatat.'
+        );
+        return;
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Terjadi kesalahan saat menyimpan data import.'
+      );
+    } finally {
+      setIsSubmitting(false);
+      setSubmitProgress('');
     }
-    onImport({
-      validItems,
-      quarantinedItems,
-      mode: importMode,
-      fileName: fileName || (sourceTab === 'paste' ? 'Paste Data Penjualan' : 'File Import'),
-      addedDivisiCount,
-      autoAddDivisi,
-    });
-    onClose();
   };
 
   const totalValidNominal = validItems.reduce((sum, item) => sum + item.jumlah, 0);
@@ -250,9 +278,10 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
           </div>
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
             aria-label="Tutup modal import"
-            className="w-8 h-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 transition-colors cursor-pointer shrink-0"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-md text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -710,41 +739,57 @@ export function ImportPenjualanModal({ onClose, onImport }: ImportPenjualanModal
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md transition-colors cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            type="button"
-            disabled={!canSubmit}
-            onClick={handleConfirmImport}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white rounded-md transition-colors cursor-pointer disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed ${
-              validItems.length === 0 && quarantinedItems.length > 0
-                ? 'bg-amber-600 hover:bg-amber-700'
-                : 'bg-blue-700 hover:bg-blue-800'
-            }`}
-          >
-            {validItems.length === 0 && quarantinedItems.length > 0 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-3.5 border-t border-slate-200 bg-slate-50 shrink-0">
+          <div className="text-xs text-blue-800 font-medium flex items-center gap-2 min-h-[20px]">
+            {isSubmitting && (
               <>
-                <ShieldAlert className="w-4 h-4" />
-                Tinjau {quarantinedItems.length} Faktur Dobel (Karantina)
-              </>
-            ) : quarantinedItems.length > 0 ? (
-              <>
-                <Upload className="w-4 h-4" />
-                Import {validItems.length} Valid &amp; Tinjau {quarantinedItems.length} Dobel
-              </>
-            ) : (
-              <>
-                <Upload className="w-4 h-4" />
-                Import {validItems.length > 0 ? `(${validItems.length} Data)` : 'Data'}
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{submitProgress || 'Menyimpan & memverifikasi ke Firebase...'}</span>
               </>
             )}
-          </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed border border-slate-300 rounded-md transition-colors cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              disabled={!canSubmit || isSubmitting}
+              onClick={() => void handleConfirmImport()}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white rounded-md transition-colors cursor-pointer disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed ${
+                validItems.length === 0 && quarantinedItems.length > 0
+                  ? 'bg-amber-600 hover:bg-amber-700'
+                  : 'bg-blue-700 hover:bg-blue-800'
+              }`}
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Menyimpan &amp; Verifikasi...
+                </>
+              ) : validItems.length === 0 && quarantinedItems.length > 0 ? (
+                <>
+                  <ShieldAlert className="w-4 h-4" />
+                  Tinjau {quarantinedItems.length} Faktur Dobel (Karantina)
+                </>
+              ) : quarantinedItems.length > 0 ? (
+                <>
+                  <Upload className="w-4 h-4" />
+                  Import {validItems.length} Valid &amp; Tinjau {quarantinedItems.length} Dobel
+                </>
+              ) : (
+                <>
+                  <Upload className="w-4 h-4" />
+                  Import {validItems.length > 0 ? `(${validItems.length} Data)` : 'Data'}
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

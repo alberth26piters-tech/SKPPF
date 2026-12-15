@@ -1,5 +1,5 @@
 import { ChangeEvent, DragEvent, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import {
   addMissingDivisiToMaster,
@@ -23,8 +23,9 @@ interface ImportListKreditModalProps {
     mode: 'append' | 'replace',
     fileName: string,
     skippedDuplicates: number,
-    addedDivisiCount?: number
-  ) => void;
+    addedDivisiCount?: number,
+    onProgress?: (msg: string) => void
+  ) => Promise<{ ok: boolean; errorMessage?: string } | void> | void;
 }
 
 export function ImportListKreditModal({
@@ -43,6 +44,8 @@ export function ImportListKreditModal({
   const [errorMsg, setErrorMsg] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitProgress, setSubmitProgress] = useState('');
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [autoAddDivisi, setAutoAddDivisi] = useState(true);
 
@@ -129,16 +132,39 @@ export function ImportListKreditModal({
     }
   };
 
-  const handleConfirmImport = () => {
-    if (itemsToImport.length === 0) return;
-    let addedDivisiCount = 0;
-    if (autoAddDivisi && unregisteredDivisi.length > 0) {
-      addMissingDivisiToMaster(unregisteredDivisi);
-      addedDivisiCount = unregisteredDivisi.length;
+  const handleConfirmImport = async () => {
+    if (itemsToImport.length === 0 || isSubmitting) return;
+    setErrorMsg('');
+    setIsSubmitting(true);
+    setSubmitProgress('Menyiapkan batch import List Kredit ke Firebase...');
+    try {
+      let addedDivisiCount = 0;
+      if (autoAddDivisi && unregisteredDivisi.length > 0) {
+        addMissingDivisiToMaster(unregisteredDivisi);
+        addedDivisiCount = unregisteredDivisi.length;
+      }
+      const totalDupSkipped = existingDuplicateCount + intraFileDuplicates;
+      const res = await onImport(
+        itemsToImport,
+        effectiveMode,
+        fileName,
+        totalDupSkipped,
+        addedDivisiCount,
+        (msg) => setSubmitProgress(msg)
+      );
+      if (res && res.ok === false) {
+        setErrorMsg(
+          res.errorMessage || 'Gagal menyimpan & memverifikasi import List Kredit ke Firebase.'
+        );
+        return;
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan import List Kredit.');
+    } finally {
+      setIsSubmitting(false);
+      setSubmitProgress('');
     }
-    const totalDupSkipped = existingDuplicateCount + intraFileDuplicates;
-    onImport(itemsToImport, effectiveMode, fileName, totalDupSkipped, addedDivisiCount);
-    onClose();
   };
 
   const totalPreviewJumlah = itemsToImport.reduce(
@@ -405,24 +431,42 @@ export function ImportListKreditModal({
           )}
         </div>
 
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md transition-colors cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            type="button"
-            onClick={handleConfirmImport}
-            disabled={itemsToImport.length === 0}
-            className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
-          >
-            {itemsToImport.length > 0
-              ? `Simpan ${itemsToImport.length} Data Kredit`
-              : 'Simpan Data'}
-          </button>
+        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2.5 shrink-0">
+          <div className="text-xs text-blue-800 font-medium flex items-center gap-2 min-h-[20px]">
+            {isSubmitting && (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>{submitProgress || 'Menyimpan & memverifikasi ke Firebase...'}</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 disabled:opacity-50 border border-slate-300 rounded-md transition-colors cursor-pointer"
+            >
+              Batal
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmImport()}
+              disabled={itemsToImport.length === 0 || isSubmitting}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Menyimpan...
+                </>
+              ) : itemsToImport.length > 0 ? (
+                `Simpan ${itemsToImport.length} Data Kredit`
+              ) : (
+                'Simpan Data'
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>
