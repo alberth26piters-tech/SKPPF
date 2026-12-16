@@ -30,6 +30,7 @@ import { diffAndLogRecordList, recordAuditLog } from '../../services/auditLogSer
 import {
   buildTTLockedInvoiceLookup,
   isInvoiceTTLocked,
+  recalculatePenjualanForTandaTerimaChanges,
   syncTandaTerimaSelesaiFlagsToParents,
   TandaTerimaFakturSelesaiDecision,
 } from '../../services/konfirmasiSelesaiService';
@@ -40,6 +41,8 @@ import {
   isTandaTerimaConfirmedSelesai,
   JenisTandaTerima,
   TandaTerimaItem,
+  TT_STATUS_AKTIF,
+  TT_STATUS_FINAL_SIAP_KIRIM,
 } from '../../types/tandaTerima';
 import { isBranchInAllowedList, resolveRecordCabang } from '../../utils/branchAccess';
 import { formatDateDDMMYYYY, formatNominal, generateId } from '../../utils/format';
@@ -105,13 +108,11 @@ export function EditTandaTerimaDrawer({
     homebaseCabang,
     canCrossBranchSetoran,
   } = useAuth();
-  const canToggleCrossBranch =
-    canCrossBranchSetoran && allowedOperationalBranches.length === 1;
+  const canToggleCrossBranch = Boolean(canCrossBranchSetoran);
   const creatorCabang: CabangWilayah =
     homebaseCabang !== 'ALL'
       ? homebaseCabang
       : allowedOperationalBranches[0] ?? 'PS';
-  const otherBranchLabel = creatorCabang === 'PS' ? 'Morowali (MW)' : 'Poso (PS)';
 
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
   const [snapshotAllTT, setSnapshotAllTT] = useState<TandaTerimaItem[]>(() => allItems);
@@ -119,7 +120,9 @@ export function EditTandaTerimaDrawer({
 
   const [mode, setMode] = useState<JenisTandaTerima>('REKAP');
   const [detectedInitialMode, setDetectedInitialMode] = useState<JenisTandaTerima>('REKAP');
-  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(false);
+  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(
+    allowedOperationalBranches.length >= 2
+  );
   const [noTandaTerima, setNoTandaTerima] = useState<string>('');
   const [tglTandaTerima, setTglTandaTerima] = useState<string>('');
   const [headerNamaToko, setHeaderNamaToko] = useState<string>('');
@@ -204,7 +207,9 @@ export function EditTandaTerimaDrawer({
         };
       });
 
-      setAllowCrossBranch(matchingRows.some((r) => r.isLintasCabang));
+      setAllowCrossBranch(
+        allowedOperationalBranches.length >= 2 || matchingRows.some((r) => r.isLintasCabang)
+      );
       setDraftRows(initialDrafts);
       setAddFakturPickerValue('');
       setAddRekapPickerValue('');
@@ -321,15 +326,16 @@ export function EditTandaTerimaDrawer({
 
   // Invoices eligible to be added as follow-up rows (NOT TT-locked, NOT already in this TT, within branch scope unless cross-branch enabled)
   const addableInvoices = useMemo(() => {
-    const restrictBranch =
-      allowedOperationalBranches.length < 2 && !(allowCrossBranch && canCrossBranchSetoran);
+    const allowAllBranches = allowCrossBranch && canCrossBranchSetoran;
     return penjualanList.filter((inv) => {
-      if (restrictBranch) {
+      if (!allowAllBranches) {
         const invCabang = resolveRecordCabang({
           posoMw: inv.posoMw,
           divisi: inv.divisi,
         });
-        if (!isBranchInAllowedList(invCabang, allowedOperationalBranches)) {
+        if (allowedOperationalBranches.length >= 2) {
+          if (invCabang !== creatorCabang) return false;
+        } else if (!isBranchInAllowedList(invCabang, allowedOperationalBranches)) {
           return false;
         }
       }
@@ -346,6 +352,7 @@ export function EditTandaTerimaDrawer({
     allowedOperationalBranches,
     allowCrossBranch,
     canCrossBranchSetoran,
+    creatorCabang,
   ]);
 
   const getAvailableSisaForPenjualan = (inv: PenjualanItem): number => {
@@ -659,7 +666,7 @@ export function EditTandaTerimaDrawer({
         isConfirmedSelesai: effectiveSelesai,
         isConfirmedTT: effectiveSelesai,
         isTTLocked: effectiveSelesai,
-        status: effectiveSelesai ? 'Selesai' : 'Aktif / Berjalan',
+        status: effectiveSelesai ? TT_STATUS_FINAL_SIAP_KIRIM : TT_STATUS_AKTIF,
         confirmedSelesaiAt: effectiveSelesai
           ? row.confirmedSelesaiAt || nowIso
           : undefined,
@@ -719,7 +726,7 @@ export function EditTandaTerimaDrawer({
       confirmed: isTandaTerimaConfirmedSelesai(row),
     }));
 
-    const { updatedTandaTerimaList, confirmedFakturs, unconfirmedFakturs } =
+    const { updatedTandaTerimaList: afterDecisionTT, confirmedFakturs, unconfirmedFakturs } =
       syncTandaTerimaSelesaiFlagsToParents({
         decisions,
         noTandaTerima: trimmedNoTT,
@@ -727,6 +734,26 @@ export function EditTandaTerimaDrawer({
         currentTandaTerimaList: nextFullList,
         logAudit: false,
       });
+
+    // 2b. Recalculate clamped balance & status for ALL affected invoices (both kept AND removed rows!)
+    const allAffectedIds = new Set<string>();
+    const allAffectedFakturs = new Set<string>();
+    [...originalGroupRows, ...finalizedGroupRows].forEach((r) => {
+      if (r.penjualanId) allAffectedIds.add(r.penjualanId);
+      if (r.noFaktur && r.noFaktur.trim() && r.noFaktur.trim() !== '-') {
+        allAffectedFakturs.add(r.noFaktur.trim());
+      }
+    });
+
+    const recalcRes = recalculatePenjualanForTandaTerimaChanges({
+      targetPenjualanIds: Array.from(allAffectedIds),
+      targetFakturs: Array.from(allAffectedFakturs),
+      currentTandaTerimaList: afterDecisionTT,
+      actor: session,
+      logAudit: false,
+      reason: `Edit Tanda Terima ${trimmedNoTT}`,
+    });
+    const updatedTandaTerimaList = recalcRes.updatedTandaTerimaList;
 
     // 3. Record detailed audit logs to skppf_audit_logs
     diffAndLogRecordList({
@@ -989,15 +1016,21 @@ export function EditTandaTerimaDrawer({
                       : 'Tambah Faktur Susulan dari No Rekap (PL... / RSC...)'}
                   </div>
                   {canToggleCrossBranch && (
-                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-violet-200 bg-violet-50/70 text-[11px] font-semibold text-violet-900 cursor-pointer select-none">
+                    <label
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11px] font-semibold cursor-pointer select-none transition-colors ${
+                        allowCrossBranch
+                          ? 'border-violet-300 bg-violet-50 text-violet-900'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
                       <input
                         type="checkbox"
                         checked={allowCrossBranch}
                         onChange={(e) => setAllowCrossBranch(e.target.checked)}
-                        className="w-3.5 h-3.5 rounded border-slate-400 text-violet-700 focus:ring-violet-600 cursor-pointer"
+                        className="w-3.5 h-3.5 rounded border-slate-400 accent-violet-700 cursor-pointer"
                       />
                       <ArrowLeftRight className="w-3 h-3 text-violet-700 shrink-0" />
-                      Tarik Faktur Lintas Cabang ({otherBranchLabel})
+                      Tarik Faktur Lintas Cabang (PS / MW)
                     </label>
                   )}
                 </div>

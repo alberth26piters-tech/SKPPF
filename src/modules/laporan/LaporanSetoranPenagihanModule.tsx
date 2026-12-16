@@ -20,12 +20,15 @@ import {
   TablePagination,
 } from '../../components/TablePagination';
 import { useAuth } from '../../context/AuthContext';
+import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
+  CabangWilayah,
   DivisiDefaultKasMap,
   loadDivisiDefaultKasMap,
   loadMasterKas,
   resolveAutoKasValue,
 } from '../../data/masterDataStorage';
+import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadSetoranPenagihanFromStorage,
   saveSetoranPenagihanToStorage,
@@ -34,6 +37,8 @@ import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
+import { DeliveryItem } from '../../types/delivery';
+import { PenjualanItem } from '../../types/penjualan';
 import {
   computePelunasanTotal,
   getPenagihanTagihanNominal,
@@ -43,11 +48,14 @@ import {
 import {
   filterAllowedKasOptions,
   isBranchInAllowedList,
+  isExactBranchMatch,
+  normalizeCabangWilayah,
   resolveActiveSettlementWilayah,
+  resolveExactRecordCabang,
   resolveRecordCabang,
 } from '../../utils/branchAccess';
 import { exportLaporanSetoranPenagihanToExcel } from '../../utils/excelExports';
-import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import {
   buildDisplaySetoranPenagihanRows,
@@ -75,6 +83,172 @@ const LAP_SETORAN_PENAGIHAN_AUDIT_FIELDS: AuditFieldDef<SetoranPenagihanItem>[] 
   { key: 'keterangan', label: 'Keterangan', type: 'text' },
 ];
 
+function normalizeIsoDate(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return s;
+}
+
+function hasAnyPenagihanSettlement(row: SetoranPenagihanItem): boolean {
+  return (
+    (Number(row.retur) || 0) > 0 ||
+    (Number(row.tunai) || 0) > 0 ||
+    (Number(row.transfer) || 0) > 0 ||
+    (Number(row.cek) || 0) > 0 ||
+    (Number(row.aje) || 0) !== 0
+  );
+}
+
+function makePenagihanRekapPicKey(
+  row: Pick<SetoranPenagihanItem, 'noRekap' | 'pic' | 'divisi'>
+): string {
+  const rekap = (row.noRekap || '').trim().toLowerCase();
+  if (!rekap || rekap === '-') return '';
+  return [
+    rekap,
+    (row.pic || '').trim().toLowerCase(),
+    (row.divisi || '').trim().toLowerCase(),
+  ].join('::');
+}
+
+function buildPenagihanLookupContext(
+  items: readonly SetoranPenagihanItem[],
+  deliveries: readonly DeliveryItem[],
+  penjualanList: readonly PenjualanItem[]
+) {
+  const deliveryById = new Map<string, DeliveryItem>();
+  const deliveryByFaktur = new Map<string, DeliveryItem>();
+  deliveries.forEach((d) => {
+    deliveryById.set(d.id, d);
+    const fk = (d.noFaktur || '').trim().toLowerCase();
+    if (fk && fk !== '-' && !deliveryByFaktur.has(fk)) {
+      deliveryByFaktur.set(fk, d);
+    }
+  });
+
+  const penjualanPosoById = new Map<string, string>();
+  const penjualanPosoByFaktur = new Map<string, string>();
+  penjualanList.forEach((p) => {
+    const pm = (p.posoMw || '').trim();
+    if (!pm) return;
+    penjualanPosoById.set(p.id, pm);
+    const fk = (p.noFaktur || '').trim().toLowerCase();
+    if (fk && fk !== '-') {
+      penjualanPosoByFaktur.set(fk, pm);
+    }
+  });
+
+  const resolveDirectBranch = (item: SetoranPenagihanItem): CabangWilayah | null => {
+    if (item.isLintasCabang) {
+      const penyetor = normalizeCabangWilayah(item.cabangPenyetor);
+      if (penyetor) return penyetor;
+      return resolveExactRecordCabang({
+        cabang: item.cabang,
+        kas: item.kas,
+        divisi: item.divisi,
+      });
+    }
+
+    const fk = (item.noFaktur || '').trim().toLowerCase();
+    const linkedDlv =
+      (item.deliveryId ? deliveryById.get(item.deliveryId) : undefined) ??
+      (fk && fk !== '-' ? deliveryByFaktur.get(fk) : undefined);
+    const linkedPenjualanPoso =
+      (linkedDlv?.penjualanId ? penjualanPosoById.get(linkedDlv.penjualanId) : undefined) ??
+      (fk && fk !== '-' ? penjualanPosoByFaktur.get(fk) : undefined);
+
+    return resolveExactRecordCabang({
+      posoMw: linkedPenjualanPoso || linkedDlv?.posoMw,
+      cabang: linkedPenjualanPoso ? undefined : linkedDlv?.cabang || item.cabang,
+      kas: item.kas,
+      divisi: item.divisi,
+    });
+  };
+
+  const siblingDateByGroup = new Map<string, string>();
+  const siblingDateByTT = new Map<string, string>();
+  const siblingDateByRekapPic = new Map<string, string>();
+
+  const siblingBranchByGroup = new Map<string, CabangWilayah>();
+  const siblingBranchByTT = new Map<string, CabangWilayah>();
+  const siblingBranchByRekapPic = new Map<string, CabangWilayah>();
+
+  items.forEach((item) => {
+    const dateKey = normalizeIsoDate(item.tglSetor);
+    const groupKey = (item.rekapGroupId || '').trim().toLowerCase();
+    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    const rekapPicKey = makePenagihanRekapPicKey(item);
+
+    if (dateKey) {
+      if (groupKey && (!siblingDateByGroup.has(groupKey) || dateKey > siblingDateByGroup.get(groupKey)!)) {
+        siblingDateByGroup.set(groupKey, dateKey);
+      }
+      if (ttKey && ttKey !== '-' && (!siblingDateByTT.has(ttKey) || dateKey > siblingDateByTT.get(ttKey)!)) {
+        siblingDateByTT.set(ttKey, dateKey);
+      }
+      if (rekapPicKey && (!siblingDateByRekapPic.has(rekapPicKey) || dateKey > siblingDateByRekapPic.get(rekapPicKey)!)) {
+        siblingDateByRekapPic.set(rekapPicKey, dateKey);
+      }
+    }
+
+    const directBranch = resolveDirectBranch(item);
+    if (directBranch) {
+      if (groupKey && !siblingBranchByGroup.has(groupKey)) {
+        siblingBranchByGroup.set(groupKey, directBranch);
+      }
+      if (ttKey && ttKey !== '-' && !siblingBranchByTT.has(ttKey)) {
+        siblingBranchByTT.set(ttKey, directBranch);
+      }
+      if (rekapPicKey && !siblingBranchByRekapPic.has(rekapPicKey)) {
+        siblingBranchByRekapPic.set(rekapPicKey, directBranch);
+      }
+    }
+  });
+
+  const getEffectiveTglSetor = (item: SetoranPenagihanItem): string => {
+    const own = normalizeIsoDate(item.tglSetor);
+    if (own) return own;
+    const groupKey = (item.rekapGroupId || '').trim().toLowerCase();
+    if (groupKey && siblingDateByGroup.has(groupKey)) {
+      return siblingDateByGroup.get(groupKey)!;
+    }
+    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    if (ttKey && ttKey !== '-' && siblingDateByTT.has(ttKey)) {
+      return siblingDateByTT.get(ttKey)!;
+    }
+    const rekapPicKey = makePenagihanRekapPicKey(item);
+    return (rekapPicKey && siblingDateByRekapPic.get(rekapPicKey)) || '';
+  };
+
+  const getEffectiveBranch = (item: SetoranPenagihanItem): CabangWilayah | null => {
+    const direct = resolveDirectBranch(item);
+    if (direct) return direct;
+    const groupKey = (item.rekapGroupId || '').trim().toLowerCase();
+    if (groupKey && siblingBranchByGroup.has(groupKey)) {
+      return siblingBranchByGroup.get(groupKey)!;
+    }
+    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    if (ttKey && ttKey !== '-' && siblingBranchByTT.has(ttKey)) {
+      return siblingBranchByTT.get(ttKey)!;
+    }
+    const rekapPicKey = makePenagihanRekapPicKey(item);
+    return (rekapPicKey ? siblingBranchByRekapPic.get(rekapPicKey) : undefined) ?? null;
+  };
+
+  return {
+    getEffectiveTglSetor,
+    getEffectiveBranch,
+  };
+}
+
 export function LaporanSetoranPenagihanModule() {
   const {
     canEditOperational,
@@ -85,6 +259,12 @@ export function LaporanSetoranPenagihanModule() {
   } = useAuth();
   const [allStoredItems, setAllStoredItems] = useState<SetoranPenagihanItem[]>(() =>
     loadSetoranPenagihanFromStorage()
+  );
+  const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>(() =>
+    loadDeliveryFromStorage()
+  );
+  const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>(() =>
+    loadPenjualanFromStorage()
   );
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
   const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
@@ -109,6 +289,8 @@ export function LaporanSetoranPenagihanModule() {
 
   const handleSilentRefresh = useCallback(() => {
     setAllStoredItems(loadSetoranPenagihanFromStorage());
+    setDeliveryList(loadDeliveryFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
     setMasterKas(loadMasterKas());
     setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
   }, []);
@@ -145,8 +327,16 @@ export function LaporanSetoranPenagihanModule() {
     [allowedKasList]
   );
 
+  const lookupContext = useMemo(
+    () => buildPenagihanLookupContext(allStoredItems, deliveryList, penjualanList),
+    [allStoredItems, deliveryList, penjualanList]
+  );
+
   const isPenagihanInAllowedScope = useCallback(
-    (item: SetoranPenagihanItem) => {
+    (
+      item: SetoranPenagihanItem,
+      ctx: ReturnType<typeof buildPenagihanLookupContext> = lookupContext
+    ) => {
       if (allowedOperationalBranches.length >= 2) return true;
       const kasLower = (item.kas || '').trim().toLowerCase();
       if (kasLower && allowedKasSet.size > 0 && allowedKasSet.has(kasLower)) {
@@ -158,26 +348,25 @@ export function LaporanSetoranPenagihanModule() {
       ) {
         return true;
       }
-      const cabang = resolveRecordCabang({
-        cabang: item.cabang,
-        divisi: item.divisi,
-        kas: item.kas,
-      });
-      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+      return isExactBranchMatch(ctx.getEffectiveBranch(item), allowedOperationalBranches);
     },
-    [allowedOperationalBranches, allowedKasSet]
+    [allowedOperationalBranches, allowedKasSet, lookupContext]
   );
 
   const scopedStoredItems = useMemo(
-    () => allStoredItems.filter(isPenagihanInAllowedScope),
+    () =>
+      allStoredItems.filter(
+        (item) => isPenagihanInAllowedScope(item) && hasAnyPenagihanSettlement(item)
+      ),
     [allStoredItems, isPenagihanInAllowedScope]
   );
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor & PIC terpilih
   const { picOptions, divisiOptions } = useMemo(() => {
     const dateMatched = scopedStoredItems.filter((item) => {
-      if (tglSetorStart && item.tglSetor < tglSetorStart) return false;
-      if (tglSetorEnd && item.tglSetor > tglSetorEnd) return false;
+      const effSetor = lookupContext.getEffectiveTglSetor(item);
+      if (tglSetorStart && (!effSetor || effSetor < tglSetorStart)) return false;
+      if (tglSetorEnd && (!effSetor || effSetor > tglSetorEnd)) return false;
       return true;
     });
 
@@ -203,7 +392,7 @@ export function LaporanSetoranPenagihanModule() {
     const divisis = Array.from(divisiSet).sort((a, b) => a.localeCompare(b, 'id'));
 
     return { picOptions: pics, divisiOptions: divisis };
-  }, [scopedStoredItems, tglSetorStart, tglSetorEnd, selectedPic]);
+  }, [scopedStoredItems, lookupContext, tglSetorStart, tglSetorEnd, selectedPic]);
 
   // Auto-reset PIC / Divisi jika nilai terpilih tidak lagi tersedia pada rentang Tgl Setor baru
   useEffect(() => {
@@ -238,28 +427,43 @@ export function LaporanSetoranPenagihanModule() {
 
   const handleSearch = () => {
     const latestData = loadSetoranPenagihanFromStorage();
+    const latestDeliveries = loadDeliveryFromStorage();
+    const latestPenjualan = loadPenjualanFromStorage();
     setAllStoredItems(latestData);
+    setDeliveryList(latestDeliveries);
+    setPenjualanList(latestPenjualan);
 
-    const filtered = latestData.filter((row) => {
-      if (!isPenagihanInAllowedScope(row)) return false;
-      if (tglSetorStart && row.tglSetor < tglSetorStart) return false;
-      if (tglSetorEnd && row.tglSetor > tglSetorEnd) return false;
+    const freshContext = buildPenagihanLookupContext(
+      latestData,
+      latestDeliveries,
+      latestPenjualan
+    );
+
+    const filtered: SetoranPenagihanItem[] = [];
+    latestData.forEach((row) => {
+      if (!isPenagihanInAllowedScope(row, freshContext)) return;
+      if (!hasAnyPenagihanSettlement(row)) return;
+      const effSetor = freshContext.getEffectiveTglSetor(row);
+      if (tglSetorStart && (!effSetor || effSetor < tglSetorStart)) return;
+      if (tglSetorEnd && (!effSetor || effSetor > tglSetorEnd)) return;
       if (selectedPic && row.pic.trim().toLowerCase() !== selectedPic.trim().toLowerCase()) {
-        return false;
+        return;
       }
       if (
         selectedDivisi &&
         row.divisi.trim().toLowerCase() !== selectedDivisi.trim().toLowerCase()
       ) {
-        return false;
+        return;
       }
       if (
         selectedKas &&
         (row.kas || '').trim().toLowerCase() !== selectedKas.trim().toLowerCase()
       ) {
-        return false;
+        return;
       }
-      return true;
+      filtered.push(
+        effSetor && effSetor !== row.tglSetor ? { ...row, tglSetor: effSetor } : row
+      );
     });
 
     // Group Tanda Terima Rekap (baru & lama belum dilunasi per faktur) menjadi 1 baris per No TT,
@@ -354,6 +558,7 @@ export function LaporanSetoranPenagihanModule() {
 
       return {
         ...row,
+        tglSetor: normalizeIsoDate(row.tglSetor) || getTodayISO(),
         pic: row.pic.trim() || '-',
         kas: row.kas.trim(),
         retur,
@@ -487,6 +692,9 @@ export function LaporanSetoranPenagihanModule() {
         }
 
         if (isSettlementField) {
+          if (!normalizeIsoDate(next.tglSetor)) {
+            next.tglSetor = getTodayISO();
+          }
           next.kas = resolveAutoKasValue({
             divisi: next.divisi,
             tunai: Number(next.tunai) || 0,

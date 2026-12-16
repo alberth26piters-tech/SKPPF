@@ -36,7 +36,12 @@ import {
   isInvoiceTTLocked,
 } from '../../services/konfirmasiSelesaiService';
 import { PenjualanItem } from '../../types/penjualan';
-import { JenisTandaTerima, TandaTerimaItem } from '../../types/tandaTerima';
+import {
+  JenisTandaTerima,
+  TandaTerimaItem,
+  TT_STATUS_AKTIF,
+  TT_STATUS_FINAL_SIAP_KIRIM,
+} from '../../types/tandaTerima';
 import { resolveRecordCabang } from '../../utils/branchAccess';
 import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
 import { buildInvoiceAllocationMap, normInvoiceKey } from '../../utils/partialInvoice';
@@ -79,19 +84,18 @@ export function AddTandaTerimaDrawer({
   onSave,
 }: AddTandaTerimaDrawerProps) {
   const { session, allowedOperationalBranches, homebaseCabang, canCrossBranchSetoran } = useAuth();
-  const canToggleCrossBranch =
-    canCrossBranchSetoran && allowedOperationalBranches.length === 1;
+  const canToggleCrossBranch = Boolean(canCrossBranchSetoran);
   const creatorCabang: CabangWilayah =
     homebaseCabang !== 'ALL'
       ? homebaseCabang
       : allowedOperationalBranches[0] ?? 'PS';
   const otherBranchCode: CabangWilayah = creatorCabang === 'PS' ? 'MW' : 'PS';
-  const otherBranchLabel = otherBranchCode === 'MW' ? 'Morowali (MW)' : 'Poso (PS)';
-  const creatorBranchLabel = creatorCabang === 'PS' ? 'Poso (PS)' : 'Morowali (MW)';
 
   const [activeTab, setActiveTab] = useState<InputSourceTab>('penjualan');
   const [pullMode, setPullMode] = useState<JenisTandaTerima>('REKAP');
-  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(false);
+  const [allowCrossBranch, setAllowCrossBranch] = useState<boolean>(
+    allowedOperationalBranches.length >= 2
+  );
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>([]);
   const [snapshotTTList, setSnapshotTTList] = useState<TandaTerimaItem[]>(existingItems);
   const [masterDivisi, setMasterDivisi] = useState<string[]>([]);
@@ -141,7 +145,7 @@ export function AddTandaTerimaDrawer({
 
     setActiveTab('penjualan');
     setPullMode('REKAP');
-    setAllowCrossBranch(false);
+    setAllowCrossBranch(allowedOperationalBranches.length >= 2);
     setSnapshotTTList(freshTT);
     setPenjualanList(loadPenjualanFromStorage());
     setMasterDivisi(divisiList);
@@ -204,15 +208,15 @@ export function AddTandaTerimaDrawer({
     [penjualanList, snapshotTTList]
   );
 
-  // Count of active invoices from other branch for cross-branch bridge helper
+  // Count of active invoices from other branch for cross-branch toggle badge
   const crossBranchInvoiceCount = useMemo(() => {
     if (!canToggleCrossBranch) return 0;
     return penjualanList.reduce((acc, inv) => {
       if (isInvoiceTTLocked(inv, lockedLookup)) return acc;
       const c = resolveRecordCabang({ posoMw: inv.posoMw, divisi: inv.divisi });
-      return !allowedOperationalBranches.includes(c) ? acc + 1 : acc;
+      return c !== creatorCabang ? acc + 1 : acc;
     }, 0);
-  }, [penjualanList, lockedLookup, canToggleCrossBranch, allowedOperationalBranches]);
+  }, [penjualanList, lockedLookup, canToggleCrossBranch, creatorCabang]);
 
   // Keep all invoices that are NOT locked for new Tanda Terima (`isTTLocked !== true`) + isolasi cabang (kecuali Lintas Cabang aktif)
   const availableInvoices = useMemo(
@@ -220,9 +224,11 @@ export function AddTandaTerimaDrawer({
       penjualanList
         .filter((inv) => {
           if (isInvoiceTTLocked(inv, lockedLookup)) return false;
-          if (allowedOperationalBranches.length >= 2) return true;
           if (allowCrossBranch && canCrossBranchSetoran) return true;
           const c = resolveRecordCabang({ posoMw: inv.posoMw, divisi: inv.divisi });
+          if (allowedOperationalBranches.length >= 2) {
+            return c === creatorCabang;
+          }
           return allowedOperationalBranches.includes(c);
         })
         .sort((a, b) => {
@@ -237,6 +243,7 @@ export function AddTandaTerimaDrawer({
       allowedOperationalBranches,
       allowCrossBranch,
       canCrossBranchSetoran,
+      creatorCabang,
     ]
   );
 
@@ -860,7 +867,7 @@ export function AddTandaTerimaDrawer({
         isConfirmedSelesai: effectiveSelesai,
         isConfirmedTT: effectiveSelesai,
         isTTLocked: effectiveSelesai,
-        status: effectiveSelesai ? 'Selesai' : 'Aktif / Berjalan',
+        status: effectiveSelesai ? TT_STATUS_FINAL_SIAP_KIRIM : TT_STATUS_AKTIF,
         cabang: isCrossBranch ? creatorCabang : sourceCabang,
         ...(isCrossBranch
           ? {
@@ -1040,42 +1047,6 @@ export function AddTandaTerimaDrawer({
                   </div>
                 </div>
 
-                {/* Jembatan Tarik Faktur Lintas Cabang (PS <-> MW) */}
-                {canToggleCrossBranch && (
-                  <div
-                    className={`rounded-md border px-3.5 py-2.5 transition-colors ${
-                      allowCrossBranch
-                        ? 'border-violet-300 bg-violet-50/70'
-                        : 'border-slate-200 bg-slate-50/60'
-                    }`}
-                  >
-                    <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={allowCrossBranch}
-                        onChange={(e) => setAllowCrossBranch(e.target.checked)}
-                        className="w-4 h-4 mt-0.5 rounded border-slate-400 text-violet-700 focus:ring-violet-600 cursor-pointer"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-violet-950">
-                            <ArrowLeftRight className="w-3.5 h-3.5 text-violet-700 shrink-0" />
-                            Tarik Faktur Lintas Cabang (PS / MW)
-                          </span>
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-white border border-violet-200 text-violet-800 tabular-nums">
-                            {crossBranchInvoiceCount} faktur {otherBranchLabel} aktif
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
-                          Aktifkan untuk mencari &amp; memecah faktur dari{' '}
-                          <strong>{otherBranchLabel}</strong> menjadi Tanda Terima milik{' '}
-                          <strong>{creatorBranchLabel}</strong> (otomatis tampil di Tanda Terima, Delivery, List Kredit, dan Setoran cabang Anda).
-                        </p>
-                      </div>
-                    </label>
-                  </div>
-                )}
-
                 {/* Header Form 2 Kolom: No Tanda Terima, Tanggal, No Faktur / No Rekap, Nama Toko (Editable!) */}
                 <div className="border border-slate-200 rounded-md p-4 bg-slate-50/40">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5 gap-y-3">
@@ -1133,12 +1104,38 @@ export function AddTandaTerimaDrawer({
                     {/* Dynamic Picker: No Faktur (mode FAKTUR) vs No Rekap (mode REKAP) */}
                     {pullMode === 'FAKTUR' ? (
                       <div>
-                        <label
-                          htmlFor="tt-no-faktur-picker"
-                          className="block text-xs font-semibold text-slate-800 mb-1"
-                        >
-                          Ketik atau pilih No Faktur (SI...) <span className="text-red-600">*</span>
-                        </label>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1">
+                          <label
+                            htmlFor="tt-no-faktur-picker"
+                            className="block text-xs font-semibold text-slate-800"
+                          >
+                            Ketik atau pilih No Faktur (SI...) <span className="text-red-600">*</span>
+                          </label>
+                          {canToggleCrossBranch && (
+                            <label
+                              title="Centang untuk menampilkan faktur aktif dari kedua cabang (Poso PS maupun Morowali MW)"
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer select-none transition-colors ${
+                                allowCrossBranch
+                                  ? 'border-violet-300 bg-violet-50 text-violet-900'
+                                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={allowCrossBranch}
+                                onChange={(e) => setAllowCrossBranch(e.target.checked)}
+                                className="w-3.5 h-3.5 rounded border-slate-400 accent-violet-700 cursor-pointer"
+                              />
+                              <ArrowLeftRight className="w-3 h-3 text-violet-700 shrink-0" />
+                              <span>Tarik Faktur Lintas Cabang (PS / MW)</span>
+                              {!allowCrossBranch && crossBranchInvoiceCount > 0 && (
+                                <span className="text-[10px] font-mono text-violet-700">
+                                  (+{crossBranchInvoiceCount} {otherBranchCode})
+                                </span>
+                              )}
+                            </label>
+                          )}
+                        </div>
                         <SearchableSelect
                           id="tt-no-faktur-picker"
                           label=""
@@ -1150,16 +1147,45 @@ export function AddTandaTerimaDrawer({
                         />
                         <p className="text-[11px] text-slate-500 mt-1">
                           Klik 1 atau beberapa No Faktur untuk menambahkannya ke tabel di bawah.
+                          {canToggleCrossBranch && allowCrossBranch
+                            ? ' Menampilkan faktur aktif dari cabang PS & MW.'
+                            : ''}
                         </p>
                       </div>
                     ) : (
                       <div>
-                        <label
-                          htmlFor="tt-no-rekap"
-                          className="block text-xs font-semibold text-slate-800 mb-1"
-                        >
-                          Ketik atau pilih No Rekap (PL... / RSC...) <span className="text-red-600">*</span>
-                        </label>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1">
+                          <label
+                            htmlFor="tt-no-rekap"
+                            className="block text-xs font-semibold text-slate-800"
+                          >
+                            Ketik atau pilih No Rekap (PL... / RSC...) <span className="text-red-600">*</span>
+                          </label>
+                          {canToggleCrossBranch && (
+                            <label
+                              title="Centang untuk menampilkan faktur & No Rekap aktif dari kedua cabang (Poso PS maupun Morowali MW)"
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold cursor-pointer select-none transition-colors ${
+                                allowCrossBranch
+                                  ? 'border-violet-300 bg-violet-50 text-violet-900'
+                                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={allowCrossBranch}
+                                onChange={(e) => setAllowCrossBranch(e.target.checked)}
+                                className="w-3.5 h-3.5 rounded border-slate-400 accent-violet-700 cursor-pointer"
+                              />
+                              <ArrowLeftRight className="w-3 h-3 text-violet-700 shrink-0" />
+                              <span>Tarik Faktur Lintas Cabang (PS / MW)</span>
+                              {!allowCrossBranch && crossBranchInvoiceCount > 0 && (
+                                <span className="text-[10px] font-mono text-violet-700">
+                                  (+{crossBranchInvoiceCount} {otherBranchCode})
+                                </span>
+                              )}
+                            </label>
+                          )}
+                        </div>
                         <SearchableSelect
                           id="tt-no-rekap"
                           label=""
@@ -1539,7 +1565,7 @@ export function AddTandaTerimaDrawer({
                                   <label
                                     title={
                                       canMarkSelesai
-                                        ? 'Centang Selesai untuk langsung mengunci nomor faktur saat disimpan'
+                                        ? 'Centang Selesai untuk menandai Final TT / Siap Kirim (tetap muncul di antrean Delivery)'
                                         : 'Sisa Alokasi masih > Rp 0, status otomatis Belum Selesai'
                                     }
                                     className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] font-semibold select-none transition-colors ${

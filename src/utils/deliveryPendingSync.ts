@@ -496,7 +496,7 @@ export function buildDeliveryAvailabilityContext(params: {
         if (ttFKey) blockedTandaTerimaFakturKeys.add(ttFKey);
       } else if (
         latestTT.state === 'pending' &&
-        !blockedActiveFakturs.has(fk) &&
+        !blockedTandaTerimaIds.has(ttId) &&
         !returFull.byFaktur.has(fk) &&
         !isManuallyMarkedDoneInFakturPending(latestTT.dlv.noFaktur, latestTT.setoran?.tglSetor)
       ) {

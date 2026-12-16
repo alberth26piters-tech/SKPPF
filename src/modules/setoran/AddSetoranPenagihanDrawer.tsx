@@ -875,8 +875,14 @@ export function AddSetoranPenagihanDrawer({
     const latestByDeliveryId = new Map(latestCandidates.map((c) => [c.deliveryId, c]));
 
     for (const row of stagedRows) {
+      const hasAnySettlement =
+        (Number(row.retur) || 0) > 0 ||
+        (Number(row.tunai) || 0) > 0 ||
+        (Number(row.transfer) || 0) > 0 ||
+        (Number(row.cek) || 0) > 0 ||
+        (Number(row.aje) || 0) !== 0;
       const totalPaid = computePelunasanTotal(row);
-      if (totalPaid <= 0) {
+      if (!hasAnySettlement) {
         setFormError(
           `Isi minimal satu nominal pelunasan (Retur/Tunai/Transfer/Cek/Aje) pada faktur ${row.noFaktur}.`
         );

@@ -2,6 +2,9 @@ import { CabangWilayah } from '../data/masterDataStorage';
 
 export type JenisTandaTerima = 'REKAP' | 'FAKTUR';
 
+export const TT_STATUS_FINAL_SIAP_KIRIM = 'Final TT / Siap Kirim' as const;
+export const TT_STATUS_AKTIF = 'Aktif / Berjalan' as const;
+
 export interface TandaTerimaItem {
   id: string;
   /** ISO date format YYYY-MM-DD (used for Periode filter) */
@@ -46,8 +49,8 @@ export interface TandaTerimaItem {
   isConfirmedTT?: boolean;
   /** Kunci khusus Tanda Terima agar faktur tidak ditarik ulang di form Tanda Terima baru (tidak memblokir Delivery) */
   isTTLocked?: boolean;
-  /** Status konfirmasi Tanda Terima ('Aktif / Berjalan' | 'Selesai') */
-  status?: 'Aktif / Berjalan' | 'Selesai' | string;
+  /** Status konfirmasi Tanda Terima ('Aktif / Berjalan' | 'Final TT / Siap Kirim' | 'Selesai' legacy) */
+  status?: 'Aktif / Berjalan' | 'Final TT / Siap Kirim' | 'Selesai' | string;
   /** Timestamp ISO saat Tanda Terima dikonfirmasi selesai */
   confirmedSelesaiAt?: string;
   /** Nama user yang mengonfirmasi Tanda Terima selesai */
@@ -61,11 +64,15 @@ export function isTandaTerimaConfirmedSelesai(
     | undefined
 ): boolean {
   if (!tt) return false;
+  const st = (tt.status || '').trim().toLowerCase();
   return (
     tt.isConfirmedSelesai === true ||
     tt.isConfirmedTT === true ||
     tt.isTTLocked === true ||
-    tt.status === 'Selesai'
+    st === 'final tt / siap kirim' ||
+    st === 'final tt' ||
+    st === 'siap kirim' ||
+    st === 'selesai'
   );
 }
 

@@ -20,7 +20,12 @@ import {
 } from '../types/penjualan';
 import { computePelunasanTotal, SetoranPenagihanItem } from '../types/setoranPenagihan';
 import { computeSetoranSaldo, SetoranPengantaranItem } from '../types/setoranPengantaran';
-import { isTandaTerimaConfirmedSelesai, TandaTerimaItem } from '../types/tandaTerima';
+import {
+  isTandaTerimaConfirmedSelesai,
+  TandaTerimaItem,
+  TT_STATUS_AKTIF,
+  TT_STATUS_FINAL_SIAP_KIRIM,
+} from '../types/tandaTerima';
 import { getDeliverySjLabel } from '../utils/fakturMenyusulSync';
 import { formatNominal } from '../utils/format';
 import { buildInvoiceAllocationMap, normInvoiceKey } from '../utils/partialInvoice';
@@ -83,20 +88,61 @@ export function buildTTLockedInvoiceLookup(params?: {
     }
   };
 
+  // Compute active TT allocations so orphan/stale flags on Penjualan with 0 active TT NEVER hide an invoice!
+  const allocationMap = buildInvoiceAllocationMap(penjualanList, tandaTerimaList);
+  const activeTTById = new Set<string>();
+  const activeTTByFaktur = new Set<string>();
+
+  tandaTerimaList.forEach((tt) => {
+    if (tt.penjualanId && tt.penjualanId.trim()) {
+      activeTTById.add(tt.penjualanId.trim());
+    }
+    const fk = normInvoiceKey(tt.noFaktur);
+    if (fk && fk !== '-') {
+      activeTTByFaktur.add(fk);
+    }
+  });
+
   penjualanList.forEach((inv) => {
-    if (isPenjualanTTLocked(inv)) {
-      lockFaktur(inv.id, inv.noFaktur, 'No Faktur sudah ditandai Selesai pada Tanda Terima');
+    const stLower = (inv.status || '').trim().toLowerCase();
+    if (stLower === 'retur full') {
+      lockFaktur(inv.id, inv.noFaktur, 'No Faktur berstatus Retur Full');
+      return;
+    }
+
+    const fk = normInvoiceKey(inv.noFaktur);
+    const alloc = allocationMap.get(inv.id);
+    const hasActiveTT =
+      (alloc?.entries.length ?? 0) > 0 ||
+      activeTTById.has(inv.id) ||
+      Boolean(fk && fk !== '-' && activeTTByFaktur.has(fk));
+
+    // If ZERO active Tanda Terima exist for this invoice, ignore any stale Selesai/lock flag so it immediately reappears!
+    if (!hasActiveTT) return;
+
+    const sisaNominal = alloc?.sisaNominal ?? Math.max(0, Number(inv.jumlah) || 0);
+    if (sisaNominal <= 0 && isPenjualanTTLocked(inv)) {
+      lockFaktur(inv.id, inv.noFaktur, 'No Faktur sudah ditandai Final TT / Selesai pada Tanda Terima');
     }
   });
 
   tandaTerimaList.forEach((tt) => {
-    if (isTandaTerimaConfirmedSelesai(tt)) {
-      lockFaktur(
-        tt.penjualanId,
-        tt.noFaktur,
-        `Tanda Terima ${tt.noTandaTerima} sudah dicentang Selesai`
-      );
-    }
+    if (!isTandaTerimaConfirmedSelesai(tt)) return;
+    const fk = normInvoiceKey(tt.noFaktur);
+    const linkedInv = penjualanList.find(
+      (inv) =>
+        (tt.penjualanId && inv.id === tt.penjualanId) ||
+        (fk && fk !== '-' && normInvoiceKey(inv.noFaktur) === fk)
+    );
+    const alloc = linkedInv ? allocationMap.get(linkedInv.id) : undefined;
+    // If parent invoice still has remaining unallocated balance > 0 (e.g. another TT piece was deleted), do NOT lock!
+    if (alloc && alloc.sisaNominal > 0) return;
+
+    lockFaktur(
+      tt.penjualanId ?? linkedInv?.id,
+      tt.noFaktur,
+      `Tanda Terima ${tt.noTandaTerima} sudah dicentang Selesai`
+    );
   });
 
   return { lockedPenjualanIds, lockedFakturKeys, reasonByFakturKey };
@@ -105,11 +151,19 @@ export function buildTTLockedInvoiceLookup(params?: {
 export function isInvoiceTTLocked(
   inv: Pick<
     PenjualanItem,
-    'id' | 'noFaktur' | 'isTTLocked' | 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'
+    | 'id'
+    | 'noFaktur'
+    | 'isTTLocked'
+    | 'isConfirmedSelesai'
+    | 'isConfirmedFaktur'
+    | 'ttSelesai'
+    | 'isSelesai'
+    | 'isTandaTerimaSelesai'
+    | 'status'
   >,
   lookup: LockedInvoiceLookup
 ): boolean {
-  if (isPenjualanTTLocked(inv)) return true;
+  if ((inv.status || '').trim().toLowerCase() === 'retur full') return true;
   if (inv.id && lookup.lockedPenjualanIds.has(inv.id)) return true;
   const fk = normInvoiceKey(inv.noFaktur);
   return Boolean(fk && fk !== '-' && lookup.lockedFakturKeys.has(fk));
@@ -629,7 +683,8 @@ export function setTandaTerimaConfirmedSelesai(params: {
         ...row,
         isConfirmedSelesai: true,
         isConfirmedTT: true,
-        status: 'Selesai',
+        isTTLocked: true,
+        status: TT_STATUS_FINAL_SIAP_KIRIM,
         confirmedSelesaiAt: nowIso,
         confirmedSelesaiBy: actorName,
       };
@@ -638,7 +693,8 @@ export function setTandaTerimaConfirmedSelesai(params: {
       ...row,
       isConfirmedSelesai: false,
       isConfirmedTT: false,
-      status: 'Aktif / Berjalan',
+      isTTLocked: false,
+      status: TT_STATUS_AKTIF,
       confirmedSelesaiAt: undefined,
       confirmedSelesaiBy: undefined,
     };
@@ -650,8 +706,8 @@ export function setTandaTerimaConfirmedSelesai(params: {
     aksi: 'EDIT',
     referensi: `${target.noTandaTerima} / ${target.noFaktur} (${target.namaToko})`,
     ringkasanPerubahan: params.confirmed
-      ? `Konfirmasi manual Tanda Terima selesai (Manual: Rp ${formatNominal(target.jumlahManual)} vs Faktur: Rp ${formatNominal(target.jumlahFaktur)}; No Faktur dikunci)`
-      : `Batalkan Konfirmasi Selesai Tanda Terima: Selesai → Aktif / Berjalan (No Faktur ${target.noFaktur} dibuka kembali)`,
+      ? `Konfirmasi Tanda Terima Final TT / Siap Kirim (Manual: Rp ${formatNominal(target.jumlahManual)} vs Faktur: Rp ${formatNominal(target.jumlahFaktur)}; siap dijadwalkan di Delivery)`
+      : `Batalkan Final TT / Siap Kirim Tanda Terima → Aktif / Berjalan (No Faktur ${target.noFaktur} dibuka kembali)`,
   });
 
   return { updatedList, target };
@@ -764,6 +820,7 @@ export function setPenjualanConfirmedSelesai(params: {
   const shouldLockTT = params.lockTandaTerima ?? hasLinkedTT;
   const shouldLockFM = params.lockFakturMenyusul ?? hasLinkedFM;
 
+  const allocationMap = buildInvoiceAllocationMap(list, ttList);
   const updatedList: PenjualanItem[] = list.map((row) => {
     const isMatch =
       row.id === params.penjualanId ||
@@ -771,15 +828,31 @@ export function setPenjualanConfirmedSelesai(params: {
         targetFakturKey !== '-' &&
         normInvoiceKey(row.noFaktur) === targetFakturKey);
     if (!isMatch) return row;
+    if ((row.status || '').trim().toLowerCase() === 'retur full') return row;
+
+    const rowAlloc = allocationMap.get(row.id);
+    const nilaiFaktur = Math.max(0, Math.round(Number(row.jumlah) || 0));
+    const alokasiTT = Math.max(0, Math.round(rowAlloc?.allocatedManual ?? 0));
+    const sisaSaldoTT = Math.max(0, nilaiFaktur - alokasiTT);
+    const excessTT = Math.max(0, alokasiTT - nilaiFaktur);
+    const rowHasTT = (rowAlloc?.entries.length ?? 0) > 0;
 
     if (params.confirmed) {
       return {
         ...row,
         isConfirmedSelesai: true,
         isConfirmedFaktur: true,
+        ttSelesai: shouldLockTT ? true : row.ttSelesai,
+        isSelesai: true,
+        isTandaTerimaSelesai: shouldLockTT ? true : row.isTandaTerimaSelesai,
         isTTLocked: shouldLockTT ? true : row.isTTLocked,
         isFMLocked: shouldLockFM ? true : row.isFMLocked,
-        status: 'Selesai',
+        status: shouldLockTT && !shouldLockFM ? TT_STATUS_FINAL_SIAP_KIRIM : 'Selesai',
+        alokasiTT,
+        sisaSaldoTT,
+        sisaAlokasi: sisaSaldoTT,
+        sisaSaldo: sisaSaldoTT,
+        excessTT,
         confirmedSelesaiAt: nowIso,
         confirmedSelesaiBy: actorName,
       };
@@ -788,9 +861,17 @@ export function setPenjualanConfirmedSelesai(params: {
       ...row,
       isConfirmedSelesai: false,
       isConfirmedFaktur: false,
+      ttSelesai: false,
+      isSelesai: false,
+      isTandaTerimaSelesai: false,
       isTTLocked: false,
       isFMLocked: false,
-      status: 'Aktif / Berjalan',
+      status: !rowHasTT ? 'Open' : sisaSaldoTT > 0 ? 'Sebagian TT' : TT_STATUS_AKTIF,
+      alokasiTT,
+      sisaSaldoTT,
+      sisaAlokasi: sisaSaldoTT,
+      sisaSaldo: sisaSaldoTT,
+      excessTT,
       confirmedSelesaiAt: undefined,
       confirmedSelesaiBy: undefined,
     };
@@ -810,27 +891,39 @@ export function setPenjualanConfirmedSelesai(params: {
       if (!sameParent) return tt;
 
       if (params.confirmed) {
-        if (isTandaTerimaConfirmedSelesai(tt) && tt.isTTLocked === true) return tt;
+        if (
+          isTandaTerimaConfirmedSelesai(tt) &&
+          tt.isTTLocked === true &&
+          tt.status === TT_STATUS_FINAL_SIAP_KIRIM
+        ) {
+          return tt;
+        }
         ttChanged = true;
         return {
           ...tt,
           isConfirmedSelesai: true,
           isConfirmedTT: true,
           isTTLocked: true,
-          status: 'Selesai',
+          status: TT_STATUS_FINAL_SIAP_KIRIM,
           confirmedSelesaiAt: nowIso,
           confirmedSelesaiBy: actorName,
         };
       }
 
-      if (!isTandaTerimaConfirmedSelesai(tt) && !tt.isTTLocked) return tt;
+      if (
+        !isTandaTerimaConfirmedSelesai(tt) &&
+        !tt.isTTLocked &&
+        tt.status === TT_STATUS_AKTIF
+      ) {
+        return tt;
+      }
       ttChanged = true;
       return {
         ...tt,
         isConfirmedSelesai: false,
         isConfirmedTT: false,
         isTTLocked: false,
-        status: 'Aktif / Berjalan',
+        status: TT_STATUS_AKTIF,
         confirmedSelesaiAt: undefined,
         confirmedSelesaiBy: undefined,
       };
@@ -950,45 +1043,117 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
   const confirmedFakturs: string[] = [];
   const unconfirmedFakturs: string[] = [];
 
-  // 1. Update parent `skppf_penjualan`
+  // 1. Update parent `skppf_penjualan` with clamped non-negative balance & Final TT / Open / Sebagian TT status
   const penjualanList = loadPenjualanFromStorage();
+  const ttSource = params.currentTandaTerimaList ?? loadTandaTerimaFromStorage();
+  const allocationMap = buildInvoiceAllocationMap(penjualanList, ttSource);
+
   let penjualanChanged = false;
   const updatedPenjualanList: PenjualanItem[] = penjualanList.map((inv) => {
     const fk = normInvoiceKey(inv.noFaktur);
     const hasPidDecision = decisionByPenjualanId.has(inv.id);
     const fkDecision = fk && fk !== '-' ? decisionByFakturKey.get(fk) : undefined;
     if (!hasPidDecision && !fkDecision) return inv;
+    if ((inv.status || '').trim().toLowerCase() === 'retur full') return inv;
 
     const targetConfirmed = hasPidDecision
       ? Boolean(decisionByPenjualanId.get(inv.id))
       : Boolean(fkDecision?.confirmed);
-    const currentlyConfirmed = isPenjualanConfirmedSelesai(inv) && inv.isTTLocked === true;
-    if (targetConfirmed === currentlyConfirmed && inv.isTTLocked === targetConfirmed) return inv;
 
-    penjualanChanged = true;
+    const alloc = allocationMap.get(inv.id);
+    const nilaiFaktur = Math.max(0, Math.round(Number(inv.jumlah) || 0));
+    const alokasiTT = Math.max(0, Math.round(alloc?.allocatedManual ?? 0));
+    const sisaSaldoTT = Math.max(0, nilaiFaktur - alokasiTT);
+    const excessTT = Math.max(0, alokasiTT - nilaiFaktur);
+    const ttCount = alloc?.entries.length ?? 0;
+
     if (targetConfirmed) {
-      confirmedFakturs.push(inv.noFaktur);
+      const nextStatus = TT_STATUS_FINAL_SIAP_KIRIM;
+      const alreadyMatching =
+        inv.isConfirmedSelesai === true &&
+        inv.isConfirmedFaktur === true &&
+        inv.ttSelesai === true &&
+        inv.isSelesai === true &&
+        inv.isTandaTerimaSelesai === true &&
+        inv.isTTLocked === true &&
+        inv.status === nextStatus &&
+        inv.alokasiTT === alokasiTT &&
+        inv.sisaSaldoTT === sisaSaldoTT &&
+        inv.sisaAlokasi === sisaSaldoTT &&
+        inv.sisaSaldo === sisaSaldoTT &&
+        inv.excessTT === excessTT;
+      if (alreadyMatching) return inv;
+
+      penjualanChanged = true;
+      if (!isPenjualanConfirmedSelesai(inv) || inv.isTTLocked !== true) {
+        confirmedFakturs.push(inv.noFaktur);
+      }
       return {
         ...inv,
         isConfirmedSelesai: true,
         isConfirmedFaktur: true,
+        ttSelesai: true,
+        isSelesai: true,
+        isTandaTerimaSelesai: true,
         // Strictly set Tanda Terima lock ONLY — NEVER set isFMLocked here so Delivery remains open
         isTTLocked: true,
-        status: 'Selesai',
-        confirmedSelesaiAt: nowIso,
-        confirmedSelesaiBy: actorName,
+        status: nextStatus,
+        alokasiTT,
+        sisaSaldoTT,
+        sisaAlokasi: sisaSaldoTT,
+        sisaSaldo: sisaSaldoTT,
+        excessTT,
+        confirmedSelesaiAt: inv.confirmedSelesaiAt || nowIso,
+        confirmedSelesaiBy: inv.confirmedSelesaiBy || actorName,
       };
     }
 
-    unconfirmedFakturs.push(inv.noFaktur);
+    // Unlocking TT: preserve FM confirmation only if isFMLocked is explicitly true
+    const keepFM = isPenjualanFMLocked(inv);
+    const nextStatus = keepFM
+      ? inv.status || 'Selesai'
+      : ttCount === 0
+        ? 'Open'
+        : sisaSaldoTT > 0
+          ? 'Sebagian TT'
+          : TT_STATUS_AKTIF;
+    const nextConfirmed = keepFM ? true : false;
+
+    const alreadyMatching =
+      inv.isTTLocked === false &&
+      inv.ttSelesai === false &&
+      inv.isTandaTerimaSelesai === false &&
+      inv.isSelesai === nextConfirmed &&
+      inv.isConfirmedSelesai === nextConfirmed &&
+      inv.isConfirmedFaktur === nextConfirmed &&
+      inv.status === nextStatus &&
+      inv.alokasiTT === alokasiTT &&
+      inv.sisaSaldoTT === sisaSaldoTT &&
+      inv.sisaAlokasi === sisaSaldoTT &&
+      inv.sisaSaldo === sisaSaldoTT &&
+      inv.excessTT === excessTT;
+    if (alreadyMatching) return inv;
+
+    penjualanChanged = true;
+    if (isPenjualanConfirmedSelesai(inv) || inv.isTTLocked === true) {
+      unconfirmedFakturs.push(inv.noFaktur);
+    }
     return {
       ...inv,
-      isConfirmedSelesai: false,
-      isConfirmedFaktur: false,
+      isConfirmedSelesai: nextConfirmed,
+      isConfirmedFaktur: nextConfirmed,
+      ttSelesai: false,
+      isSelesai: nextConfirmed,
+      isTandaTerimaSelesai: false,
       isTTLocked: false,
-      status: 'Aktif / Berjalan',
-      confirmedSelesaiAt: undefined,
-      confirmedSelesaiBy: undefined,
+      status: nextStatus,
+      alokasiTT,
+      sisaSaldoTT,
+      sisaAlokasi: sisaSaldoTT,
+      sisaSaldo: sisaSaldoTT,
+      excessTT,
+      confirmedSelesaiAt: keepFM ? inv.confirmedSelesaiAt : undefined,
+      confirmedSelesaiBy: keepFM ? inv.confirmedSelesaiBy : undefined,
     };
   });
 
@@ -997,7 +1162,6 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
   }
 
   // 2. Sync sibling `skppf_tanda_terima` rows belonging to the same parent `noFaktur`
-  const ttSource = params.currentTandaTerimaList ?? loadTandaTerimaFromStorage();
   let ttChanged = false;
   const updatedTandaTerimaList: TandaTerimaItem[] = ttSource.map((tt) => {
     const fk = normInvoiceKey(tt.noFaktur);
@@ -1008,27 +1172,41 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
     const targetConfirmed = hasPidDecision
       ? Boolean(decisionByPenjualanId.get(tt.penjualanId!))
       : Boolean(fkDecision?.confirmed);
-    const currentlyConfirmed = isTandaTerimaConfirmedSelesai(tt) && tt.isTTLocked === true;
-    if (targetConfirmed === currentlyConfirmed && tt.isTTLocked === targetConfirmed) return tt;
 
-    ttChanged = true;
     if (targetConfirmed) {
+      const alreadyMatching =
+        tt.isConfirmedSelesai === true &&
+        tt.isConfirmedTT === true &&
+        tt.isTTLocked === true &&
+        tt.status === TT_STATUS_FINAL_SIAP_KIRIM;
+      if (alreadyMatching) return tt;
+
+      ttChanged = true;
       return {
         ...tt,
         isConfirmedSelesai: true,
         isConfirmedTT: true,
         isTTLocked: true,
-        status: 'Selesai',
-        confirmedSelesaiAt: nowIso,
-        confirmedSelesaiBy: actorName,
+        status: TT_STATUS_FINAL_SIAP_KIRIM,
+        confirmedSelesaiAt: tt.confirmedSelesaiAt || nowIso,
+        confirmedSelesaiBy: tt.confirmedSelesaiBy || actorName,
       };
     }
+
+    const alreadyMatching =
+      tt.isConfirmedSelesai === false &&
+      tt.isConfirmedTT === false &&
+      tt.isTTLocked === false &&
+      tt.status === TT_STATUS_AKTIF;
+    if (alreadyMatching) return tt;
+
+    ttChanged = true;
     return {
       ...tt,
       isConfirmedSelesai: false,
       isConfirmedTT: false,
       isTTLocked: false,
-      status: 'Aktif / Berjalan',
+      status: TT_STATUS_AKTIF,
       confirmedSelesaiAt: undefined,
       confirmedSelesaiBy: undefined,
     };
@@ -1042,19 +1220,19 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
     const parts: string[] = [];
     if (confirmedFakturs.length > 0) {
       parts.push(
-        `Dicentang Selesai (${confirmedFakturs.length} faktur: ${confirmedFakturs.slice(0, 5).join(', ')}${confirmedFakturs.length > 5 ? ', ...' : ''})`
+        `Final TT / Siap Kirim (${confirmedFakturs.length} faktur: ${confirmedFakturs.slice(0, 5).join(', ')}${confirmedFakturs.length > 5 ? ', ...' : ''})`
       );
     }
     if (unconfirmedFakturs.length > 0) {
       parts.push(
-        `Dikembalikan Belum Selesai (${unconfirmedFakturs.length} faktur: ${unconfirmedFakturs.slice(0, 5).join(', ')}${unconfirmedFakturs.length > 5 ? ', ...' : ''})`
+        `Dibuka kembali (${unconfirmedFakturs.length} faktur: ${unconfirmedFakturs.slice(0, 5).join(', ')}${unconfirmedFakturs.length > 5 ? ', ...' : ''})`
       );
     }
     void recordAuditLog({
       modul: 'Tanda Terima',
       aksi: 'EDIT',
-      referensi: params.noTandaTerima || 'Sinkronisasi Status Selesai',
-      ringkasanPerubahan: `Sinkronisasi Status Selesai ke Nomor Induk Penjualan: ${parts.join(' | ')}`,
+      referensi: params.noTandaTerima || 'Sinkronisasi Status TT',
+      ringkasanPerubahan: `Sinkronisasi Status Tanda Terima ke Nomor Induk Penjualan: ${parts.join(' | ')}`,
     });
   }
 
@@ -1064,4 +1242,380 @@ export function syncTandaTerimaSelesaiFlagsToParents(params: {
     confirmedFakturs,
     unconfirmedFakturs,
   };
+}
+
+export interface PenjualanTTRecalculationResult {
+  totalScanned: number;
+  totalPenjualanUpdated: number;
+  unlockedToOpen: number;
+  updatedToPartial: number;
+  updatedToFinalTT: number;
+  updatedToAktif: number;
+  normalizedTTStatusCount: number;
+  unlockedFakturs: string[];
+  updatedPenjualanList: PenjualanItem[];
+  updatedTandaTerimaList: TandaTerimaItem[];
+}
+
+/**
+ * Deterministic reconciliation between `skppf_penjualan` and active `skppf_tanda_terima`:
+ * - Guarantees `sisaSaldoTT = Math.max(0, nilaiFaktur - alokasiTT)` (never negative!) while
+ *   keeping any excess manual amount intact on the Rekap TT document.
+ * - Whenever a Rekap TT is deleted/cancelled or a row is removed during Edit, restores linked
+ *   parent invoices with 0 active TT back to `status: 'Open'` and clears `isTTLocked` / `isConfirmedSelesai`.
+ * - Restores partially-allocated invoices (`sisaSaldoTT > 0`) to `status: 'Sebagian TT'` and unlocks
+ *   them so the remaining balance can be pulled into a new Tanda Terima.
+ * - Keeps confirmed fully-allocated invoices as `status: 'Final TT / Siap Kirim'` (NEVER `'Lunas'`).
+ * - Preserves `'Retur Full'` and separately confirmed `Faktur Menyusul` (`isFMLocked`) invoices.
+ */
+export function recalculatePenjualanForTandaTerimaChanges(params?: {
+  targetPenjualanIds?: string[];
+  targetFakturs?: string[];
+  syncAll?: boolean;
+  currentTandaTerimaList?: TandaTerimaItem[];
+  currentPenjualanList?: PenjualanItem[];
+  actor?: AuthSession | null;
+  logAudit?: boolean;
+  reason?: string;
+}): PenjualanTTRecalculationResult {
+  const syncAll = params?.syncAll === true;
+  const targetIdSet = new Set(
+    (params?.targetPenjualanIds ?? []).map((id) => String(id ?? '').trim()).filter(Boolean)
+  );
+  const targetFakturSet = new Set(
+    (params?.targetFakturs ?? [])
+      .map((f) => normInvoiceKey(f))
+      .filter((k) => Boolean(k) && k !== '-')
+  );
+
+  const penjualanList = params?.currentPenjualanList ?? loadPenjualanFromStorage();
+  const rawTTList = params?.currentTandaTerimaList ?? loadTandaTerimaFromStorage();
+  const actorName = resolveActorName(params?.actor);
+  const nowIso = new Date().toISOString();
+
+  // First normalize TT rows:
+  // 1) Any confirmed TT row storing legacy 'Selesai' or erroneous 'Lunas' -> 'Final TT / Siap Kirim'
+  // 2) Compute invoice allocation so if a partial invoice still has a stale lock on a remaining TT row, unlock it cleanly.
+  const initialAllocMap = buildInvoiceAllocationMap(penjualanList, rawTTList);
+  const partialUnlockedPenjualanIds = new Set<string>();
+  const partialUnlockedFakturKeys = new Set<string>();
+
+  penjualanList.forEach((inv) => {
+    const isTargeted =
+      syncAll ||
+      targetIdSet.has(inv.id) ||
+      (normInvoiceKey(inv.noFaktur) !== '' &&
+        normInvoiceKey(inv.noFaktur) !== '-' &&
+        targetFakturSet.has(normInvoiceKey(inv.noFaktur)));
+    if (!isTargeted) return;
+    const alloc = initialAllocMap.get(inv.id);
+    if (alloc && alloc.entries.length > 0 && alloc.sisaNominal > 0) {
+      partialUnlockedPenjualanIds.add(inv.id);
+      const fk = normInvoiceKey(inv.noFaktur);
+      if (fk && fk !== '-') partialUnlockedFakturKeys.add(fk);
+    }
+  });
+
+  let ttChanged = false;
+  let normalizedTTStatusCount = 0;
+  const updatedTandaTerimaList: TandaTerimaItem[] = rawTTList.map((tt) => {
+    const fk = normInvoiceKey(tt.noFaktur);
+    const isTargeted =
+      syncAll ||
+      (tt.penjualanId ? targetIdSet.has(tt.penjualanId) : false) ||
+      (fk !== '' && fk !== '-' && targetFakturSet.has(fk));
+    if (!isTargeted) return tt;
+
+    const isPartiallyAllocatedParent =
+      (tt.penjualanId ? partialUnlockedPenjualanIds.has(tt.penjualanId) : false) ||
+      (fk !== '' && fk !== '-' && partialUnlockedFakturKeys.has(fk));
+
+    if (isPartiallyAllocatedParent) {
+      if (
+        tt.isConfirmedSelesai ||
+        tt.isConfirmedTT ||
+        tt.isTTLocked ||
+        tt.status !== TT_STATUS_AKTIF
+      ) {
+        ttChanged = true;
+        normalizedTTStatusCount += 1;
+        return {
+          ...tt,
+          isConfirmedSelesai: false,
+          isConfirmedTT: false,
+          isTTLocked: false,
+          status: TT_STATUS_AKTIF,
+          confirmedSelesaiAt: undefined,
+          confirmedSelesaiBy: undefined,
+        };
+      }
+      return tt;
+    }
+
+    const stLower = (tt.status || '').trim().toLowerCase();
+    const shouldNormalizeToFinalTT =
+      isTandaTerimaConfirmedSelesai(tt) || stLower === 'lunas' || stLower === 'selesai';
+
+    if (shouldNormalizeToFinalTT) {
+      if (
+        tt.status !== TT_STATUS_FINAL_SIAP_KIRIM ||
+        tt.isConfirmedSelesai !== true ||
+        tt.isConfirmedTT !== true ||
+        tt.isTTLocked !== true
+      ) {
+        ttChanged = true;
+        normalizedTTStatusCount += 1;
+        return {
+          ...tt,
+          isConfirmedSelesai: true,
+          isConfirmedTT: true,
+          isTTLocked: true,
+          status: TT_STATUS_FINAL_SIAP_KIRIM,
+          confirmedSelesaiAt: tt.confirmedSelesaiAt || nowIso,
+          confirmedSelesaiBy: tt.confirmedSelesaiBy || actorName,
+        };
+      }
+    }
+    return tt;
+  });
+
+  if (ttChanged) {
+    saveTandaTerimaToStorage(updatedTandaTerimaList);
+  }
+
+  // Recompute allocation map against the normalized TT list + check active Setoran & linked FM Delivery
+  const allocationMap = buildInvoiceAllocationMap(penjualanList, updatedTandaTerimaList);
+  const deliveryList = loadDeliveryFromStorage();
+  const setoranPengantaranList = loadSetoranPengantaranFromStorage();
+  const setoranPenagihanList = loadSetoranPenagihanFromStorage();
+
+  const activeSetoranFakturs = new Set<string>();
+  setoranPengantaranList.forEach((sp) => {
+    const fk = normInvoiceKey(sp.noFaktur);
+    if (fk && fk !== '-') activeSetoranFakturs.add(fk);
+  });
+  setoranPenagihanList.forEach((spn) => {
+    const fk = normInvoiceKey(spn.noFaktur);
+    if (fk && fk !== '-') activeSetoranFakturs.add(fk);
+  });
+
+  const activeFMDeliveryIds = new Set<string>();
+  const activeFMDeliveryFakturs = new Set<string>();
+  deliveryList.forEach((dlv) => {
+    if (!isLinkedFromFakturMenyusul(dlv)) return;
+    if (dlv.penjualanId && dlv.penjualanId.trim()) {
+      activeFMDeliveryIds.add(dlv.penjualanId.trim());
+    }
+    const fk = normInvoiceKey(dlv.noFaktur);
+    if (fk && fk !== '-') activeFMDeliveryFakturs.add(fk);
+    if (dlv.merged_into_faktur) {
+      dlv.merged_into_faktur
+        .split(',')
+        .map((p) => normInvoiceKey(p))
+        .filter((k) => Boolean(k) && k !== '-')
+        .forEach((k) => activeFMDeliveryFakturs.add(k));
+    }
+  });
+
+  let totalScanned = 0;
+  let totalPenjualanUpdated = 0;
+  let unlockedToOpen = 0;
+  let updatedToPartial = 0;
+  let updatedToFinalTT = 0;
+  let updatedToAktif = 0;
+  const unlockedFakturs: string[] = [];
+
+  const updatedPenjualanList: PenjualanItem[] = penjualanList.map((inv) => {
+    const fk = normInvoiceKey(inv.noFaktur);
+    const isTargeted =
+      syncAll ||
+      targetIdSet.has(inv.id) ||
+      (fk !== '' && fk !== '-' && targetFakturSet.has(fk));
+    if (!isTargeted) return inv;
+
+    totalScanned += 1;
+
+    // Never overwrite Retur Full status
+    if ((inv.status || '').trim().toLowerCase() === 'retur full') {
+      return inv;
+    }
+
+    const alloc = allocationMap.get(inv.id);
+    const entries = alloc?.entries ?? [];
+    const ttCount = entries.length;
+    const nilaiFaktur = Math.max(0, Math.round(Number(inv.jumlah) || 0));
+    const alokasiTT = Math.max(0, Math.round(alloc?.allocatedManual ?? 0));
+    // Clamp sisaSaldoTT >= 0 so parent invoice balance NEVER goes negative when manual TT > nilaiFaktur
+    const sisaSaldoTT = Math.max(0, nilaiFaktur - alokasiTT);
+    const excessTT = Math.max(0, alokasiTT - nilaiFaktur);
+    const hasConfirmedTT = entries.some((entry) => isTandaTerimaConfirmedSelesai(entry));
+    const hasLinkedFM =
+      activeFMDeliveryIds.has(inv.id) ||
+      Boolean(fk && fk !== '-' && activeFMDeliveryFakturs.has(fk));
+    const hasSetoran = Boolean(fk && fk !== '-' && activeSetoranFakturs.has(fk));
+    // Keep FM lock only if there is actually a linked FM delivery (or Setoran); otherwise clear stale orphan lock!
+    const keepFM = isPenjualanFMLocked(inv) && (hasLinkedFM || hasSetoran);
+
+    let nextStatus: PenjualanItem['status'];
+    let nextTTLocked = false;
+    let nextFMLocked = keepFM ? true : false;
+    let nextConfirmed = false;
+    let nextTTSelesai = false;
+    let nextConfirmedAt = inv.confirmedSelesaiAt;
+    let nextConfirmedBy = inv.confirmedSelesaiBy;
+
+    if (ttCount === 0) {
+      // No active Tanda Terima left -> clear all TT selesai flags & restore to Open (unless genuinely FM-locked)
+      nextTTLocked = false;
+      nextTTSelesai = false;
+      if (keepFM) {
+        nextConfirmed = true;
+        nextStatus = inv.status || 'Selesai';
+      } else {
+        nextConfirmed = false;
+        nextStatus = 'Open';
+        nextConfirmedAt = undefined;
+        nextConfirmedBy = undefined;
+      }
+    } else if (sisaSaldoTT > 0) {
+      // Partial active Tanda Terima -> Sebagian TT & unlocked so remaining balance can be pulled
+      nextTTLocked = false;
+      nextTTSelesai = false;
+      if (keepFM) {
+        nextConfirmed = true;
+        nextStatus = inv.status || 'Selesai';
+      } else {
+        nextConfirmed = false;
+        nextStatus = 'Sebagian TT';
+        nextConfirmedAt = undefined;
+        nextConfirmedBy = undefined;
+      }
+    } else if (hasConfirmedTT) {
+      // Fully allocated (or excess manual) & checked Selesai -> Final TT / Siap Kirim (NEVER Lunas)
+      nextTTLocked = true;
+      nextTTSelesai = true;
+      nextConfirmed = true;
+      nextStatus = TT_STATUS_FINAL_SIAP_KIRIM;
+      nextConfirmedAt = inv.confirmedSelesaiAt || nowIso;
+      nextConfirmedBy = inv.confirmedSelesaiBy || actorName;
+    } else {
+      // Fully allocated but awaiting Selesai check
+      nextTTLocked = false;
+      nextTTSelesai = false;
+      if (keepFM) {
+        nextConfirmed = true;
+        nextStatus = inv.status || 'Selesai';
+      } else {
+        nextConfirmed = false;
+        nextStatus = TT_STATUS_AKTIF;
+        nextConfirmedAt = undefined;
+        nextConfirmedBy = undefined;
+      }
+    }
+
+    const wasLockedOrConfirmed =
+      inv.isTTLocked === true ||
+      inv.isConfirmedSelesai === true ||
+      inv.isConfirmedFaktur === true ||
+      inv.ttSelesai === true ||
+      inv.isSelesai === true ||
+      inv.isTandaTerimaSelesai === true ||
+      ['selesai', 'lunas', 'final tt / siap kirim', 'final tt'].includes(
+        (inv.status || '').trim().toLowerCase()
+      );
+
+    const unchanged =
+      inv.status === nextStatus &&
+      inv.isTTLocked === nextTTLocked &&
+      Boolean(inv.isFMLocked) === nextFMLocked &&
+      inv.isConfirmedSelesai === nextConfirmed &&
+      inv.isConfirmedFaktur === nextConfirmed &&
+      inv.ttSelesai === nextTTSelesai &&
+      inv.isSelesai === nextConfirmed &&
+      inv.isTandaTerimaSelesai === nextTTSelesai &&
+      inv.alokasiTT === alokasiTT &&
+      inv.sisaSaldoTT === sisaSaldoTT &&
+      inv.sisaAlokasi === sisaSaldoTT &&
+      inv.sisaSaldo === sisaSaldoTT &&
+      inv.excessTT === excessTT &&
+      inv.confirmedSelesaiAt === nextConfirmedAt &&
+      inv.confirmedSelesaiBy === nextConfirmedBy;
+
+    if (unchanged) return inv;
+
+    totalPenjualanUpdated += 1;
+    if (nextStatus === 'Open') {
+      unlockedToOpen += 1;
+      if (wasLockedOrConfirmed) unlockedFakturs.push(inv.noFaktur);
+    } else if (nextStatus === 'Sebagian TT') {
+      updatedToPartial += 1;
+      if (wasLockedOrConfirmed) unlockedFakturs.push(inv.noFaktur);
+    } else if (nextStatus === TT_STATUS_FINAL_SIAP_KIRIM) {
+      updatedToFinalTT += 1;
+    } else if (nextStatus === TT_STATUS_AKTIF) {
+      updatedToAktif += 1;
+      if (wasLockedOrConfirmed) unlockedFakturs.push(inv.noFaktur);
+    }
+
+    return {
+      ...inv,
+      status: nextStatus,
+      isTTLocked: nextTTLocked,
+      isFMLocked: nextFMLocked,
+      isConfirmedSelesai: nextConfirmed,
+      isConfirmedFaktur: nextConfirmed,
+      ttSelesai: nextTTSelesai,
+      isSelesai: nextConfirmed,
+      isTandaTerimaSelesai: nextTTSelesai,
+      alokasiTT,
+      sisaSaldoTT,
+      sisaAlokasi: sisaSaldoTT,
+      sisaSaldo: sisaSaldoTT,
+      excessTT,
+      confirmedSelesaiAt: nextConfirmedAt,
+      confirmedSelesaiBy: nextConfirmedBy,
+    };
+  });
+
+  if (totalPenjualanUpdated > 0) {
+    savePenjualanToStorage(updatedPenjualanList);
+  }
+
+  if (params?.logAudit && (totalPenjualanUpdated > 0 || normalizedTTStatusCount > 0)) {
+    void recordAuditLog({
+      modul: 'Penjualan',
+      aksi: 'EDIT',
+      referensi: params.reason || 'Sinkronisasi Status & Saldo Faktur',
+      ringkasanPerubahan: `Sinkronisasi ${totalScanned} faktur Penjualan: ${totalPenjualanUpdated} diperbarui (Open: ${unlockedToOpen}, Sebagian TT: ${updatedToPartial}, Final TT / Siap Kirim: ${updatedToFinalTT}, Aktif: ${updatedToAktif}); ${normalizedTTStatusCount} baris Tanda Terima dinormalisasi.`,
+    });
+  }
+
+  return {
+    totalScanned,
+    totalPenjualanUpdated,
+    unlockedToOpen,
+    updatedToPartial,
+    updatedToFinalTT,
+    updatedToAktif,
+    normalizedTTStatusCount,
+    unlockedFakturs,
+    updatedPenjualanList,
+    updatedTandaTerimaList,
+  };
+}
+
+/**
+ * Full-database recovery action ("Sinkronkan Ulang Status & Saldo Faktur") callable
+ * from Penjualan or Setup to repair any previously locked/stale invoices or legacy statuses.
+ */
+export function syncAllPenjualanStatusAndSaldoFromTandaTerima(params?: {
+  actor?: AuthSession | null;
+  logAudit?: boolean;
+}): PenjualanTTRecalculationResult {
+  return recalculatePenjualanForTandaTerimaChanges({
+    syncAll: true,
+    actor: params?.actor ?? null,
+    logAudit: params?.logAudit ?? true,
+    reason: 'Sinkronkan Ulang Status & Saldo Faktur (Semua Data)',
+  });
 }

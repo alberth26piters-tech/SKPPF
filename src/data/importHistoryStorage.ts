@@ -18,6 +18,7 @@ import {
   commitVerifiedImportToFirestore,
   notifySkppfStorageChange,
 } from '../services/firestoreSync';
+import { recalculatePenjualanForTandaTerimaChanges } from '../services/konfirmasiSelesaiService';
 import { normalizeImportedRecordFields } from '../utils/excelNormalize';
 
 function normalizeModuleName(raw: unknown): ImportModuleName {
@@ -1213,6 +1214,14 @@ export function rollbackImportBatch(recordId: string): UniversalRollbackResult {
     }
 
     writeStorageArray(target.storage_key, nextRows);
+
+    if (target.modul === 'Tanda Terima') {
+      recalculatePenjualanForTandaTerimaChanges({
+        syncAll: true,
+        logAudit: false,
+        reason: `Rollback Import Tanda Terima ${batchId}`,
+      });
+    }
 
     summaryMessage =
       target.mode === 'replace'

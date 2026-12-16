@@ -459,13 +459,14 @@ export function AddDeliveryDrawer({
       });
     });
 
-    // 1. Category A: Nomor Tanda Terima (hanya tampilkan faktur tersisa/pending; sembunyikan TT jika semua sudah dimuat/selesai)
+    // 1. Category A: Nomor Tanda Terima (Final TT / Siap Kirim & Aktif tetap muncul sampai item TT ini sendiri dimuat/selesai)
     const ttGroups = new Map<string, TandaTerimaItem[]>();
     tandaTerimaList.forEach((tt) => {
       const linkedP =
         (tt.penjualanId ? penjualanLookup.byId.get(tt.penjualanId) : undefined) ??
         penjualanLookup.byFaktur.get(normSyncKey(tt.noFaktur));
-      if (!isRowAllowedByBranch(linkedP?.posoMw, tt.divisi || linkedP?.divisi, tt.cabang)) {
+      const branchPosoMw = tt.isLintasCabang && tt.cabang ? undefined : linkedP?.posoMw;
+      if (!isRowAllowedByBranch(branchPosoMw, tt.divisi || linkedP?.divisi, tt.cabang)) {
         return;
       }
       const key = tt.noTandaTerima.trim();
@@ -484,15 +485,13 @@ export function AddDeliveryDrawer({
         const normF = normSyncKey(tt.noFaktur);
         if (!normF) return;
 
-        // Skip Retur Full (NOTE: isTTLocked / Status Selesai di Tanda Terima TIDAK memblokir Input Pengantaran!)
+        // Skip Retur Full (NOTE: Final TT / Siap Kirim, isTTLocked, maupun saldo manual > faktur TIDAK memblokir antrean Delivery!)
         if (
           (tt.penjualanId && availability.returFull.byPenjualanId.has(tt.penjualanId)) ||
           availability.returFull.byFaktur.has(normF)
         ) {
           return;
         }
-        // Skip jika faktur sedang dalam pengantaran aktif
-        if (availability.blockedActiveFakturs.has(normF)) return;
 
         // Cek apakah item TT ini sedang berstatus Pending siap muat ulang
         const pendingTT = availability.pendingByTandaTerimaId.get(tt.id);
@@ -502,12 +501,11 @@ export function AddDeliveryDrawer({
           return;
         }
 
-        // Skip jika item TT ini sudah dimuat/selesai, atau faktur sudah selesai penuh via non-TT
+        // Skip HANYA jika item TT spesifik ini sendiri (berdasarkan tandaTerimaId atau kunci noTT::noFaktur) sudah dimuat / selesai
         const ttFKey = makeTTFakturKey(noTT, tt.noFaktur);
         if (
           availability.blockedTandaTerimaIds.has(tt.id) ||
-          (ttFKey && availability.blockedTandaTerimaFakturKeys.has(ttFKey)) ||
-          availability.blockedSettledFakturs.has(normF)
+          (ttFKey && availability.blockedTandaTerimaFakturKeys.has(ttFKey))
         ) {
           return;
         }
@@ -573,6 +571,9 @@ export function AddDeliveryDrawer({
       const storePreview =
         uniqueStores.slice(0, 2).join(', ') + (uniqueStores.length > 2 ? ', ...' : '');
       const extraTags: string[] = [];
+      if (groupItems.every((tt) => tt.isConfirmedSelesai || tt.isTTLocked || tt.status === 'Final TT / Siap Kirim' || tt.status === 'Selesai')) {
+        extraTags.push('Final TT / Siap Kirim');
+      }
       if (isSubset) {
         extraTags.push(`${groupItems.length - eligibleRows.length} sudah dimuat/selesai`);
       }

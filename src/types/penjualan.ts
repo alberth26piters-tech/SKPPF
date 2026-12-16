@@ -21,12 +21,35 @@ export interface PenjualanItem {
   isConfirmedSelesai?: boolean;
   /** Alias eksplisit konfirmasi selesai faktur induk (disinkronkan dengan isConfirmedSelesai) */
   isConfirmedFaktur?: boolean;
+  /** Alias penanda selesai Tanda Terima (selalu di-reset ke false saat TT dibatalkan/dihapus) */
+  ttSelesai?: boolean;
+  /** Alias penanda selesai umum (selalu di-reset ke false saat TT dibatalkan/dihapus) */
+  isSelesai?: boolean;
+  /** Alias penanda selesai Tanda Terima (selalu di-reset ke false saat TT dibatalkan/dihapus) */
+  isTandaTerimaSelesai?: boolean;
   /** Kunci khusus Tanda Terima: HANYA menyembunyikan faktur dari form pembuatan/edit Tanda Terima baru (tidak memblokir Delivery) */
   isTTLocked?: boolean;
   /** Kunci khusus Faktur Menyusul: HANYA dikontrol dari Konfirmasi Selesai Faktur Menyusul di Beranda */
   isFMLocked?: boolean;
-  /** Status konfirmasi faktur induk ('Aktif / Berjalan' | 'Selesai') */
-  status?: 'Aktif / Berjalan' | 'Selesai' | string;
+  /** Status konfirmasi faktur induk ('Open' | 'Sebagian TT' | 'Final TT / Siap Kirim' | 'Aktif / Berjalan' | 'Selesai' | 'Retur Full') */
+  status?:
+    | 'Open'
+    | 'Sebagian TT'
+    | 'Final TT / Siap Kirim'
+    | 'Aktif / Berjalan'
+    | 'Selesai'
+    | 'Retur Full'
+    | string;
+  /** Total nominal manual Tanda Terima aktif yang tertaut pada faktur ini */
+  alokasiTT?: number;
+  /** Sisa saldo faktur induk setelah dikurangi alokasi Tanda Terima (dijamin >= 0, tidak pernah minus) */
+  sisaSaldoTT?: number;
+  /** Alias sisa alokasi Tanda Terima aktif (disinkronkan dengan sisaSaldoTT, dijamin >= 0) */
+  sisaAlokasi?: number;
+  /** Alias sisa saldo faktur induk (disinkronkan dengan sisaSaldoTT, dijamin >= 0) */
+  sisaSaldo?: number;
+  /** Selisih lebih nominal manual Tanda Terima di atas nilai faktur asli (informasi saja, saldo faktur tetap 0) */
+  excessTT?: number;
   /** Timestamp ISO saat faktur dikonfirmasi selesai secara manual */
   confirmedSelesaiAt?: string;
   /** Nama user yang mengonfirmasi faktur selesai */
@@ -34,10 +57,31 @@ export interface PenjualanItem {
 }
 
 export function isPenjualanConfirmedSelesai(
-  inv: Pick<PenjualanItem, 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'> | null | undefined
+  inv:
+    | Pick<
+        PenjualanItem,
+        | 'isConfirmedSelesai'
+        | 'isConfirmedFaktur'
+        | 'ttSelesai'
+        | 'isSelesai'
+        | 'isTandaTerimaSelesai'
+        | 'status'
+      >
+    | null
+    | undefined
 ): boolean {
   if (!inv) return false;
-  return inv.isConfirmedSelesai === true || inv.isConfirmedFaktur === true || inv.status === 'Selesai';
+  const st = (inv.status || '').trim().toLowerCase();
+  return (
+    inv.isConfirmedSelesai === true ||
+    inv.isConfirmedFaktur === true ||
+    inv.ttSelesai === true ||
+    inv.isSelesai === true ||
+    inv.isTandaTerimaSelesai === true ||
+    st === 'selesai' ||
+    st === 'final tt / siap kirim' ||
+    st === 'final tt'
+  );
 }
 
 /**
@@ -45,7 +89,16 @@ export function isPenjualanConfirmedSelesai(
  */
 export function isPenjualanTTLocked(
   inv:
-    | Pick<PenjualanItem, 'isTTLocked' | 'isConfirmedSelesai' | 'isConfirmedFaktur' | 'status'>
+    | Pick<
+        PenjualanItem,
+        | 'isTTLocked'
+        | 'isConfirmedSelesai'
+        | 'isConfirmedFaktur'
+        | 'ttSelesai'
+        | 'isSelesai'
+        | 'isTandaTerimaSelesai'
+        | 'status'
+      >
     | null
     | undefined
 ): boolean {

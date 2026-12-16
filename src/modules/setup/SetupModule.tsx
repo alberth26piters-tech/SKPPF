@@ -38,6 +38,10 @@ import {
   LegacyBranchSyncResult,
   syncAllLegacyDocumentBranches,
 } from '../../services/branchSyncService';
+import {
+  PenjualanTTRecalculationResult,
+  syncAllPenjualanStatusAndSaldoFromTandaTerima,
+} from '../../services/konfirmasiSelesaiService';
 import { CLOUD_SYNC_EVENT_NAME } from '../../services/firestoreSync';
 import { MenuKey } from '../../types/navigation';
 import { DEFAULT_COMPANY_NAME } from '../../types/penjualan';
@@ -829,7 +833,7 @@ export function SetupModule({
   onDatabaseChanged,
   onNavigateMenu,
 }: SetupModuleProps) {
-  const { isAdministrator, canDeleteData, canManageUsers } = useAuth();
+  const { session, isAdministrator, canDeleteData, canManageUsers } = useAuth();
   const [activeTab, setActiveTab] = useState<SetupTab>('general');
   const [nameInput, setNameInput] = useState(companyName);
   const [companyError, setCompanyError] = useState('');
@@ -837,6 +841,9 @@ export function SetupModule({
   const [isSyncingBranches, setIsSyncingBranches] = useState(false);
   const [lastBranchSyncResult, setLastBranchSyncResult] =
     useState<LegacyBranchSyncResult | null>(null);
+  const [isSyncingPenjualanStatus, setIsSyncingPenjualanStatus] = useState(false);
+  const [lastPenjualanSyncResult, setLastPenjualanSyncResult] =
+    useState<PenjualanTTRecalculationResult | null>(null);
 
   const [divisiList, setDivisiList] = useState<string[]>(() => loadMasterDivisi());
   const [kasList, setKasList] = useState<string[]>(() => loadMasterKas());
@@ -992,6 +999,30 @@ export function SetupModule({
       }
     } finally {
       setIsSyncingBranches(false);
+    }
+  };
+
+  const handleSyncPenjualanStatusAndSaldo = () => {
+    if (!isAdministrator || isSyncingPenjualanStatus) return;
+    setIsSyncingPenjualanStatus(true);
+    try {
+      const result = syncAllPenjualanStatusAndSaldoFromTandaTerima({
+        actor: session,
+        logAudit: true,
+      });
+      setLastPenjualanSyncResult(result);
+      if (result.totalPenjualanUpdated > 0 || result.normalizedTTStatusCount > 0) {
+        handleDatabaseChanged();
+        triggerNotice(
+          `Sinkronisasi selesai: ${result.totalPenjualanUpdated} faktur Penjualan & ${result.normalizedTTStatusCount} Tanda Terima diperbarui.`
+        );
+      } else {
+        triggerNotice(
+          `Pemeriksaan selesai (${result.totalScanned} faktur) — seluruh status & saldo sudah sinkron.`
+        );
+      }
+    } finally {
+      setIsSyncingPenjualanStatus(false);
     }
   };
 
@@ -1526,6 +1557,76 @@ export function SetupModule({
                             <span>Setoran: <strong>{lastBranchSyncResult.setoranFixed}</strong></span>
                             <span>Pending: <strong>{lastBranchSyncResult.pendingFixed}</strong></span>
                             <span>Kredit: <strong>{lastBranchSyncResult.kreditFixed}</strong></span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* 2c. Utilitas Sinkronkan Ulang Status & Saldo Faktur (Penjualan <-> Tanda Terima) */}
+            {isAdministrator && (
+              <section className="border border-slate-200 rounded-lg bg-white overflow-hidden">
+                <div className="flex items-center justify-between gap-2.5 px-4 py-3 bg-slate-50 border-b border-slate-200">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <RotateCcw className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Sinkronkan Ulang Status &amp; Saldo Faktur (Penjualan &harr; Tanda Terima)
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-semibold text-slate-600 bg-slate-200/70 px-2 py-0.5 rounded shrink-0">
+                    Pemulihan Faktur Terkunci
+                  </span>
+                </div>
+
+                <div className="p-4 sm:p-5 space-y-3">
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <p className="text-xs text-slate-600 leading-relaxed max-w-3xl">
+                      Memindai seluruh faktur <strong>Penjualan</strong> terhadap daftar{' '}
+                      <strong>Tanda Terima</strong> aktif: mengembalikan faktur yang tidak lagi memiliki
+                      Tanda Terima ke status <strong>Open</strong> (membuka kunci agar bisa ditarik ulang),
+                      menjaga sisa saldo faktur tidak pernah minus ketika nominal manual TT lebih besar,
+                      dan menormalisasi status Tanda Terima selesai menjadi{' '}
+                      <strong>Final TT / Siap Kirim</strong> agar tetap muncul di antrean Delivery.
+                    </p>
+
+                    <button
+                      type="button"
+                      onClick={handleSyncPenjualanStatusAndSaldo}
+                      disabled={isSyncingPenjualanStatus}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-4 h-4 shrink-0 ${isSyncingPenjualanStatus ? 'animate-spin' : ''}`}
+                      />
+                      {isSyncingPenjualanStatus
+                        ? 'Menyinkronkan...'
+                        : 'Sinkronkan Ulang Status & Saldo Faktur'}
+                    </button>
+                  </div>
+
+                  {lastPenjualanSyncResult && (
+                    <div className="rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+                      {lastPenjualanSyncResult.totalPenjualanUpdated === 0 &&
+                      lastPenjualanSyncResult.normalizedTTStatusCount === 0 ? (
+                        <span className="font-medium text-emerald-700">
+                          Pemeriksaan selesai ({lastPenjualanSyncResult.totalScanned} faktur dipindai) — seluruh status &amp; saldo faktur sudah sinkron (0 perubahan).
+                        </span>
+                      ) : (
+                        <div className="space-y-1">
+                          <div className="font-semibold text-emerald-800">
+                            Sinkronisasi selesai ({lastPenjualanSyncResult.totalScanned} faktur dipindai):{' '}
+                            {lastPenjualanSyncResult.totalPenjualanUpdated} faktur Penjualan &amp;{' '}
+                            {lastPenjualanSyncResult.normalizedTTStatusCount} baris Tanda Terima diperbarui ke Firebase:
+                          </div>
+                          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600 tabular-nums">
+                            <span>Dipulihkan ke Open: <strong>{lastPenjualanSyncResult.unlockedToOpen}</strong></span>
+                            <span>Sebagian TT: <strong>{lastPenjualanSyncResult.updatedToPartial}</strong></span>
+                            <span>Final TT / Siap Kirim: <strong>{lastPenjualanSyncResult.updatedToFinalTT}</strong></span>
+                            <span>Aktif / Menunggu Centang: <strong>{lastPenjualanSyncResult.updatedToAktif}</strong></span>
+                            <span>TT Dinormalisasi: <strong>{lastPenjualanSyncResult.normalizedTTStatusCount}</strong></span>
                           </div>
                         </div>
                       )}

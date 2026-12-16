@@ -36,7 +36,10 @@ import {
   recordAuditLog,
   recordAuditLogsBatch,
 } from '../../services/auditLogService';
-import { syncTandaTerimaSelesaiFlagsToParents } from '../../services/konfirmasiSelesaiService';
+import {
+  recalculatePenjualanForTandaTerimaChanges,
+  syncTandaTerimaSelesaiFlagsToParents,
+} from '../../services/konfirmasiSelesaiService';
 import { isPenjualanTTLocked, PenjualanItem } from '../../types/penjualan';
 import {
   detectTandaTerimaJenis,
@@ -461,6 +464,21 @@ export function TandaTerimaModule() {
         logAudit: true,
       });
       finalItems = syncRes.updatedTandaTerimaList;
+    }
+
+    // Recalculate clamped non-negative balance & status for ALL newly linked Penjualan invoices
+    if (newEntries.length > 0) {
+      const recalc = recalculatePenjualanForTandaTerimaChanges({
+        targetPenjualanIds: newEntries
+          .map((e) => e.penjualanId)
+          .filter((id): id is string => Boolean(id)),
+        targetFakturs: newEntries.map((e) => e.noFaktur),
+        currentTandaTerimaList: finalItems,
+        actor: session,
+        logAudit: false,
+        reason: `Tambah Tanda Terima ${newEntries[0]?.noTandaTerima ?? ''}`,
+      });
+      finalItems = recalc.updatedTandaTerimaList;
       setPenjualanRefreshTick((t) => t + 1);
     }
 
@@ -526,7 +544,24 @@ export function TandaTerimaModule() {
       };
     }
 
-    setItems(res.updatedTargetItems);
+    // Recalculate parent Penjualan statuses & clamped balances against imported Tanda Terima
+    const importRecalc = recalculatePenjualanForTandaTerimaChanges({
+      syncAll: mode === 'replace',
+      targetPenjualanIds:
+        mode === 'replace'
+          ? undefined
+          : res.taggedItems
+              .map((r) => r.penjualanId)
+              .filter((id): id is string => Boolean(id)),
+      targetFakturs: mode === 'replace' ? undefined : res.taggedItems.map((r) => r.noFaktur),
+      currentTandaTerimaList: res.updatedTargetItems,
+      actor: session,
+      logAudit: false,
+      reason: `Import Tanda Terima (${res.batchId})`,
+    });
+
+    setItems(importRecalc.updatedTandaTerimaList);
+    setPenjualanRefreshTick((t) => t + 1);
     const totalManual = res.taggedItems.reduce((s, r) => s + (Number(r.jumlahManual) || 0), 0);
     if (res.taggedItems.length > 0 || mode === 'replace') {
       void recordAuditLog({
@@ -559,69 +594,40 @@ export function TandaTerimaModule() {
     const remainingItems = latestAll.filter((r) => !idsToDelete.has(r.id));
     saveTandaTerimaToStorage(remainingItems);
 
-    // Release parent isTTLocked for any invoice in this deleted TT that has NO other confirmed TT rows left
-    const stillLockedIds = new Set<string>();
-    const stillLockedFakturs = new Set<string>();
-    remainingItems.forEach((r) => {
-      if (!isTandaTerimaConfirmedSelesai(r)) return;
-      if (r.penjualanId) stillLockedIds.add(r.penjualanId);
-      const fk = normInvoiceKey(r.noFaktur);
-      if (fk && fk !== '-') stillLockedFakturs.add(fk);
+    // Unconditionally recalculate ALL linked invoices from the deleted Rekap TT against remaining active TT rows
+    const deletedPenjualanIds = deleteTargetGroup.rows
+      .map((r) => r.penjualanId)
+      .filter((id): id is string => Boolean(id));
+    const deletedFakturs = deleteTargetGroup.rows.map((r) => r.noFaktur);
+
+    const recalcRes = recalculatePenjualanForTandaTerimaChanges({
+      targetPenjualanIds: deletedPenjualanIds,
+      targetFakturs: deletedFakturs,
+      currentTandaTerimaList: remainingItems,
+      actor: session,
+      logAudit: false,
+      reason: `Pembatalan / Hapus Tanda Terima ${deleteTargetGroup.noTandaTerima}`,
     });
 
-    const unlockDecisions: Array<{
-      penjualanId?: string;
-      noFaktur: string;
-      confirmed: boolean;
-    }> = [];
-    const seenUnlock = new Set<string>();
-
-    deleteTargetGroup.rows.forEach((r) => {
-      const fk = normInvoiceKey(r.noFaktur);
-      const key = r.penjualanId || fk;
-      if (!key || seenUnlock.has(key)) return;
-      seenUnlock.add(key);
-
-      const stillHasOtherConfirmedTT =
-        (r.penjualanId && stillLockedIds.has(r.penjualanId)) ||
-        (fk && fk !== '-' && stillLockedFakturs.has(fk));
-
-      if (!stillHasOtherConfirmedTT && isRowEffectivelySelesai(r)) {
-        unlockDecisions.push({
-          penjualanId: r.penjualanId,
-          noFaktur: r.noFaktur,
-          confirmed: false,
-        });
-      }
-    });
-
-    let finalItems = remainingItems;
-    if (unlockDecisions.length > 0) {
-      const syncRes = syncTandaTerimaSelesaiFlagsToParents({
-        decisions: unlockDecisions,
-        noTandaTerima: deleteTargetGroup.noTandaTerima,
-        actor: session,
-        currentTandaTerimaList: remainingItems,
-        logAudit: false,
-      });
-      finalItems = syncRes.updatedTandaTerimaList;
-      setPenjualanRefreshTick((t) => t + 1);
-    }
-
-    setItems(finalItems);
+    setPenjualanRefreshTick((t) => t + 1);
+    setItems(recalcRes.updatedTandaTerimaList);
 
     void recordAuditLog({
       modul: 'Tanda Terima',
       aksi: 'HAPUS',
       referensi: `${deleteTargetGroup.noTandaTerima} (${deleteTargetGroup.totalFakturCount} faktur)`,
-      ringkasanPerubahan: `Dokumen Tanda Terima dihapus (${deleteTargetGroup.jenisTT === 'REKAP' ? 'Rekap' : 'Faktur'}; Tgl: ${formatDateDDMMYYYY(deleteTargetGroup.tglTandaTerima)}; Total Manual: ${formatNominal(deleteTargetGroup.totalManual)}; Faktur: ${deleteTargetGroup.fakturList.slice(0, 5).join(', ')}${deleteTargetGroup.fakturList.length > 5 ? ` +${deleteTargetGroup.fakturList.length - 5} lainnya` : ''})`,
+      ringkasanPerubahan: `Dokumen Tanda Terima dihapus (${deleteTargetGroup.jenisTT === 'REKAP' ? 'Rekap' : 'Faktur'}; Tgl: ${formatDateDDMMYYYY(deleteTargetGroup.tglTandaTerima)}; Total Manual: ${formatNominal(deleteTargetGroup.totalManual)}; ${recalcRes.unlockedToOpen} faktur dikembalikan ke Open, ${recalcRes.updatedToPartial} ke Sebagian TT; Faktur: ${deleteTargetGroup.fakturList.slice(0, 5).join(', ')}${deleteTargetGroup.fakturList.length > 5 ? ` +${deleteTargetGroup.fakturList.length - 5} lainnya` : ''})`,
     });
 
     const deletedNoTT = deleteTargetGroup.noTandaTerima;
     const deletedCount = deleteTargetGroup.totalFakturCount;
     setDeleteTargetGroup(null);
+    const unlockSuffix =
+      recalcRes.unlockedToOpen > 0 || recalcRes.updatedToPartial > 0
+        ? ` · ${recalcRes.unlockedToOpen + recalcRes.updatedToPartial} faktur Penjualan disinkronkan kembali (${recalcRes.unlockedToOpen} Open${recalcRes.updatedToPartial > 0 ? `, ${recalcRes.updatedToPartial} Sebagian TT` : ''}).`
+        : '.';
     triggerNotice(
-      `Tanda Terima ${deletedNoTT} (${deletedCount} faktur) berhasil dihapus.`
+      `Tanda Terima ${deletedNoTT} (${deletedCount} faktur) berhasil dihapus${unlockSuffix}`
     );
   };
 
@@ -1017,7 +1023,7 @@ export function TandaTerimaModule() {
                                 <div className="space-y-1">
                                   <span className="inline-flex items-center gap-1.5 rounded bg-emerald-50 border border-emerald-300 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800 whitespace-nowrap">
                                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                                    Selesai ({grp.totalFakturCount}/{grp.totalFakturCount} Faktur)
+                                    Final TT / Siap Kirim ({grp.totalFakturCount}/{grp.totalFakturCount} Faktur)
                                   </span>
                                   {grp.totalManual > grp.totalFakturNominal &&
                                     grp.totalFakturNominal > 0 && (
@@ -1026,7 +1032,7 @@ export function TandaTerimaModule() {
                                         {formatNominal(
                                           grp.totalManual - grp.totalFakturNominal
                                         )}{' '}
-                                        dari nilai faktur awal
+                                        dari nilai faktur awal (tetap siap di Delivery)
                                       </div>
                                     )}
                                 </div>

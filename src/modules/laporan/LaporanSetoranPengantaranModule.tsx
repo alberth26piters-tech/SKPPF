@@ -22,11 +22,13 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
+  CabangWilayah,
   DivisiDefaultKasMap,
   loadDivisiDefaultKasMap,
   loadMasterKas,
   resolveAutoKasValue,
 } from '../../data/masterDataStorage';
+import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
@@ -36,6 +38,7 @@ import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import { DeliveryItem } from '../../types/delivery';
+import { PenjualanItem } from '../../types/penjualan';
 import {
   computeSetoranSaldo,
   SetoranNumericField,
@@ -43,13 +46,15 @@ import {
 } from '../../types/setoranPengantaran';
 import {
   filterAllowedKasOptions,
-  isBranchInAllowedList,
+  isExactBranchMatch,
+  normalizeCabangWilayah,
   resolveActiveSettlementWilayah,
+  resolveExactRecordCabang,
   resolveRecordCabang,
 } from '../../utils/branchAccess';
 import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
-import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import {
   buildDisplaySetoranPengantaranRows,
@@ -80,6 +85,172 @@ const LAP_SETORAN_PENGANTARAN_AUDIT_FIELDS: AuditFieldDef<SetoranPengantaranItem
   { key: 'ketPending', label: 'Ket Pending', type: 'text' },
 ];
 
+function normalizeIsoDate(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return s;
+}
+
+function hasAnyPengantaranSettlement(row: SetoranPengantaranItem): boolean {
+  return (
+    (Number(row.tunai) || 0) > 0 ||
+    (Number(row.transfer) || 0) > 0 ||
+    (Number(row.cek) || 0) > 0 ||
+    (Number(row.pending) || 0) > 0 ||
+    (Number(row.retur) || 0) > 0 ||
+    (Number(row.kredit) || 0) > 0 ||
+    (Number(row.aje) || 0) !== 0
+  );
+}
+
+function makeMuatanSiblingKey(row: Pick<SetoranPengantaranItem, 'tglMuat' | 'pic' | 'dTeam' | 'rit' | 'divisi'>): string {
+  return [
+    normalizeIsoDate(row.tglMuat),
+    (row.pic || '').trim().toLowerCase(),
+    (row.dTeam || '').trim().toLowerCase(),
+    (row.rit || '').trim().toLowerCase(),
+    (row.divisi || '').trim().toLowerCase(),
+  ].join('::');
+}
+
+function buildPengantaranLookupContext(
+  items: readonly SetoranPengantaranItem[],
+  deliveries: readonly DeliveryItem[],
+  penjualanList: readonly PenjualanItem[]
+) {
+  const deliveryById = new Map<string, DeliveryItem>();
+  const deliveryByFaktur = new Map<string, DeliveryItem>();
+  deliveries.forEach((d) => {
+    deliveryById.set(d.id, d);
+    const fk = (d.noFaktur || '').trim().toLowerCase();
+    if (fk && fk !== '-' && !deliveryByFaktur.has(fk)) {
+      deliveryByFaktur.set(fk, d);
+    }
+  });
+
+  const penjualanPosoById = new Map<string, string>();
+  const penjualanPosoByFaktur = new Map<string, string>();
+  penjualanList.forEach((p) => {
+    const pm = (p.posoMw || '').trim();
+    if (!pm) return;
+    penjualanPosoById.set(p.id, pm);
+    const fk = (p.noFaktur || '').trim().toLowerCase();
+    if (fk && fk !== '-') {
+      penjualanPosoByFaktur.set(fk, pm);
+    }
+  });
+
+  const resolveDirectBranch = (item: SetoranPengantaranItem): CabangWilayah | null => {
+    if (item.isLintasCabang) {
+      const penyetor = normalizeCabangWilayah(item.cabangPenyetor);
+      if (penyetor) return penyetor;
+      return resolveExactRecordCabang({
+        cabang: item.cabang,
+        kas: item.kas,
+        divisi: item.divisi,
+      });
+    }
+
+    const fk = (item.noFaktur || '').trim().toLowerCase();
+    const linkedDlv =
+      (item.deliveryId ? deliveryById.get(item.deliveryId) : undefined) ??
+      (fk && fk !== '-' ? deliveryByFaktur.get(fk) : undefined);
+    const linkedPenjualanPoso =
+      (linkedDlv?.penjualanId ? penjualanPosoById.get(linkedDlv.penjualanId) : undefined) ??
+      (fk && fk !== '-' ? penjualanPosoByFaktur.get(fk) : undefined);
+
+    return resolveExactRecordCabang({
+      posoMw: linkedPenjualanPoso || linkedDlv?.posoMw,
+      cabang: linkedPenjualanPoso ? undefined : linkedDlv?.cabang || item.cabang,
+      kas: item.kas,
+      divisi: item.divisi,
+    });
+  };
+
+  const siblingDateByTT = new Map<string, string>();
+  const siblingDateByRekap = new Map<string, string>();
+  const siblingDateByMuatan = new Map<string, string>();
+
+  const siblingBranchByTT = new Map<string, CabangWilayah>();
+  const siblingBranchByRekap = new Map<string, CabangWilayah>();
+  const siblingBranchByMuatan = new Map<string, CabangWilayah>();
+
+  items.forEach((item) => {
+    const dateKey = normalizeIsoDate(item.tglSetor);
+    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    const rekapKey = (item.noRekap || '').trim().toLowerCase();
+    const muatanKey = makeMuatanSiblingKey(item);
+
+    if (dateKey) {
+      if (ttKey && ttKey !== '-' && (!siblingDateByTT.has(ttKey) || dateKey > siblingDateByTT.get(ttKey)!)) {
+        siblingDateByTT.set(ttKey, dateKey);
+      }
+      if (rekapKey && rekapKey !== '-' && (!siblingDateByRekap.has(rekapKey) || dateKey > siblingDateByRekap.get(rekapKey)!)) {
+        siblingDateByRekap.set(rekapKey, dateKey);
+      }
+      if (muatanKey && (!siblingDateByMuatan.has(muatanKey) || dateKey > siblingDateByMuatan.get(muatanKey)!)) {
+        siblingDateByMuatan.set(muatanKey, dateKey);
+      }
+    }
+
+    const directBranch = resolveDirectBranch(item);
+    if (directBranch) {
+      if (ttKey && ttKey !== '-' && !siblingBranchByTT.has(ttKey)) {
+        siblingBranchByTT.set(ttKey, directBranch);
+      }
+      if (rekapKey && rekapKey !== '-' && !siblingBranchByRekap.has(rekapKey)) {
+        siblingBranchByRekap.set(rekapKey, directBranch);
+      }
+      if (muatanKey && !siblingBranchByMuatan.has(muatanKey)) {
+        siblingBranchByMuatan.set(muatanKey, directBranch);
+      }
+    }
+  });
+
+  const getEffectiveTglSetor = (item: SetoranPengantaranItem): string => {
+    const own = normalizeIsoDate(item.tglSetor);
+    if (own) return own;
+    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    if (ttKey && ttKey !== '-' && siblingDateByTT.has(ttKey)) {
+      return siblingDateByTT.get(ttKey)!;
+    }
+    const rekapKey = (item.noRekap || '').trim().toLowerCase();
+    if (rekapKey && rekapKey !== '-' && siblingDateByRekap.has(rekapKey)) {
+      return siblingDateByRekap.get(rekapKey)!;
+    }
+    const muatanKey = makeMuatanSiblingKey(item);
+    return siblingDateByMuatan.get(muatanKey) || '';
+  };
+
+  const getEffectiveBranch = (item: SetoranPengantaranItem): CabangWilayah | null => {
+    const direct = resolveDirectBranch(item);
+    if (direct) return direct;
+    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    if (ttKey && ttKey !== '-' && siblingBranchByTT.has(ttKey)) {
+      return siblingBranchByTT.get(ttKey)!;
+    }
+    const rekapKey = (item.noRekap || '').trim().toLowerCase();
+    if (rekapKey && rekapKey !== '-' && siblingBranchByRekap.has(rekapKey)) {
+      return siblingBranchByRekap.get(rekapKey)!;
+    }
+    const muatanKey = makeMuatanSiblingKey(item);
+    return siblingBranchByMuatan.get(muatanKey) ?? null;
+  };
+
+  return {
+    getEffectiveTglSetor,
+    getEffectiveBranch,
+  };
+}
+
 export function LaporanSetoranPengantaranModule() {
   const {
     canEditOperational,
@@ -90,6 +261,10 @@ export function LaporanSetoranPengantaranModule() {
   } = useAuth();
   const [allStoredItems, setAllStoredItems] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
+  );
+  const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>(() => loadDeliveryFromStorage());
+  const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>(() =>
+    loadPenjualanFromStorage()
   );
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
   const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
@@ -117,6 +292,8 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleSilentRefresh = useCallback(() => {
     setAllStoredItems(loadSetoranPengantaranFromStorage());
+    setDeliveryList(loadDeliveryFromStorage());
+    setPenjualanList(loadPenjualanFromStorage());
     setMasterKas(loadMasterKas());
     setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
   }, []);
@@ -156,8 +333,16 @@ export function LaporanSetoranPengantaranModule() {
     [allowedKasList]
   );
 
+  const reportContext = useMemo(
+    () => buildPengantaranLookupContext(allStoredItems, deliveryList, penjualanList),
+    [allStoredItems, deliveryList, penjualanList]
+  );
+
   const isSetoranInAllowedScope = useCallback(
-    (item: SetoranPengantaranItem) => {
+    (
+      item: SetoranPengantaranItem,
+      ctx: ReturnType<typeof buildPengantaranLookupContext> = reportContext
+    ) => {
       if (allowedOperationalBranches.length >= 2) return true;
       const kasLower = (item.kas || '').trim().toLowerCase();
       if (kasLower && allowedKasSet.size > 0 && allowedKasSet.has(kasLower)) {
@@ -165,32 +350,33 @@ export function LaporanSetoranPengantaranModule() {
       }
       if (
         item.cabangPenyetor &&
-        isBranchInAllowedList(item.cabangPenyetor, allowedOperationalBranches)
+        isExactBranchMatch(normalizeCabangWilayah(item.cabangPenyetor), allowedOperationalBranches)
       ) {
         return true;
       }
-      const cabang = resolveRecordCabang({
-        cabang: item.cabang,
-        divisi: item.divisi,
-        kas: item.kas,
-      });
-      return isBranchInAllowedList(cabang, allowedOperationalBranches);
+      const resolvedBranch = ctx.getEffectiveBranch(item);
+      return isExactBranchMatch(resolvedBranch, allowedOperationalBranches);
     },
-    [allowedOperationalBranches, allowedKasSet]
+    [allowedOperationalBranches, allowedKasSet, reportContext]
   );
 
   const scopedStoredItems = useMemo(
-    () => allStoredItems.filter(isSetoranInAllowedScope),
-    [allStoredItems, isSetoranInAllowedScope]
+    () =>
+      allStoredItems.filter(
+        (item) => hasAnyPengantaranSettlement(item) && isSetoranInAllowedScope(item, reportContext)
+      ),
+    [allStoredItems, isSetoranInAllowedScope, reportContext]
   );
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor / Tgl Muat & pilihan induk
   const { picOptions, dTeamOptions, ritOptions, divisiOptions } = useMemo(() => {
     const dateMatched = scopedStoredItems.filter((item) => {
-      if (tglSetorStart && item.tglSetor < tglSetorStart) return false;
-      if (tglSetorEnd && item.tglSetor > tglSetorEnd) return false;
-      if (tglMuatStart && item.tglMuat < tglMuatStart) return false;
-      if (tglMuatEnd && item.tglMuat > tglMuatEnd) return false;
+      const effSetor = reportContext.getEffectiveTglSetor(item);
+      const effMuat = normalizeIsoDate(item.tglMuat);
+      if (tglSetorStart && (!effSetor || effSetor < tglSetorStart)) return false;
+      if (tglSetorEnd && (!effSetor || effSetor > tglSetorEnd)) return false;
+      if (tglMuatStart && (!effMuat || effMuat < tglMuatStart)) return false;
+      if (tglMuatEnd && (!effMuat || effMuat > tglMuatEnd)) return false;
       return true;
     });
 
@@ -253,6 +439,7 @@ export function LaporanSetoranPengantaranModule() {
     };
   }, [
     scopedStoredItems,
+    reportContext,
     tglSetorStart,
     tglSetorEnd,
     tglMuatStart,
@@ -323,35 +510,50 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleSearch = () => {
     const latestData = loadSetoranPengantaranFromStorage();
+    const latestDeliveries = loadDeliveryFromStorage();
+    const latestPenjualan = loadPenjualanFromStorage();
     setAllStoredItems(latestData);
+    setDeliveryList(latestDeliveries);
+    setPenjualanList(latestPenjualan);
 
-    const filtered = latestData.filter((row) => {
-      if (!isSetoranInAllowedScope(row)) return false;
-      if (tglSetorStart && row.tglSetor < tglSetorStart) return false;
-      if (tglSetorEnd && row.tglSetor > tglSetorEnd) return false;
-      if (tglMuatStart && row.tglMuat < tglMuatStart) return false;
-      if (tglMuatEnd && row.tglMuat > tglMuatEnd) return false;
+    const freshCtx = buildPengantaranLookupContext(latestData, latestDeliveries, latestPenjualan);
+
+    const filtered: SetoranPengantaranItem[] = [];
+    latestData.forEach((row) => {
+      // Tampilkan seluruh jenis penyelesaian (Tunai, Transfer, Cek, Pending, Retur, Kredit, maupun Aje)
+      if (!hasAnyPengantaranSettlement(row)) return;
+      if (!isSetoranInAllowedScope(row, freshCtx)) return;
+
+      const effSetor = freshCtx.getEffectiveTglSetor(row);
+      const effMuat = normalizeIsoDate(row.tglMuat);
+
+      if (tglSetorStart && (!effSetor || effSetor < tglSetorStart)) return;
+      if (tglSetorEnd && (!effSetor || effSetor > tglSetorEnd)) return;
+      if (tglMuatStart && (!effMuat || effMuat < tglMuatStart)) return;
+      if (tglMuatEnd && (!effMuat || effMuat > tglMuatEnd)) return;
       if (selectedPic && row.pic.trim().toLowerCase() !== selectedPic.trim().toLowerCase()) {
-        return false;
+        return;
       }
       if (selectedDTeam && row.dTeam.trim().toLowerCase() !== selectedDTeam.trim().toLowerCase()) {
-        return false;
+        return;
       }
       if (selectedRit && row.rit.trim().toLowerCase() !== selectedRit.trim().toLowerCase()) {
-        return false;
+        return;
       }
       if (
         selectedDivisi &&
         row.divisi.trim().toLowerCase() !== selectedDivisi.trim().toLowerCase()
       ) {
-        return false;
+        return;
       }
-      return true;
+
+      filtered.push(
+        effSetor && effSetor !== row.tglSetor ? { ...row, tglSetor: effSetor } : row
+      );
     });
 
-    const deliveryList = loadDeliveryFromStorage();
     const deliveryMetaById: Record<string, DeliveryItem> = {};
-    deliveryList.forEach((d) => {
+    latestDeliveries.forEach((d) => {
       deliveryMetaById[d.id] = d;
     });
     const tandaTerimaList = loadTandaTerimaFromStorage();
@@ -455,6 +657,7 @@ export function LaporanSetoranPengantaranModule() {
     if (!canEditOperational) return;
     const sanitizedDisplayRows: DisplaySetoranPengantaranRow[] = draftRows.map((row) => ({
       ...row,
+      tglSetor: normalizeIsoDate(row.tglSetor) || getTodayISO(),
       pending: Math.max(0, Math.round(Number(row.pending) || 0)),
       retur: Math.max(0, Math.round(Number(row.retur) || 0)),
       kredit: Math.max(0, Math.round(Number(row.kredit) || 0)),
@@ -472,12 +675,16 @@ export function LaporanSetoranPengantaranModule() {
     const updatedByDeliveryId = new Map<string, SetoranPengantaranItem>();
     const syncedDisplayRows: DisplaySetoranPengantaranRow[] = sanitizedDisplayRows.map((item) => {
       if (item.isTTRekapGroup && item.memberRows && item.memberRows.length > 0) {
-        const distributed = distributeSetoranPengantaranToMembers(item, item.tglSetor, {
-          tglMuat: item.tglMuat,
-          pic: item.pic,
-          dTeam: item.dTeam,
-          rit: item.rit,
-        });
+        const distributed = distributeSetoranPengantaranToMembers(
+          item,
+          item.tglSetor || getTodayISO(),
+          {
+            tglMuat: item.tglMuat,
+            pic: item.pic,
+            dTeam: item.dTeam,
+            rit: item.rit,
+          }
+        );
         distributed.forEach((child) => {
           updatedByDeliveryId.set(child.deliveryId, child);
         });

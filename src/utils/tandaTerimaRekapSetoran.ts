@@ -574,16 +574,17 @@ export function distributeSetoranPengantaranToMembers(
     }
   }
 
-  const groupHasCash = tunai > 0 || transfer > 0 || cek > 0;
-  const resolvedGroupDate = groupRow.tglSetor?.trim() || (groupHasCash ? fallbackDate : '');
+  const fallbackMemberDate =
+    sortedMembers.find((m) => m.tglSetor?.trim())?.tglSetor?.trim() || '';
+  const resolvedGroupDate =
+    groupRow.tglSetor?.trim() || fallbackDate?.trim() || fallbackMemberDate;
 
   return sortedMembers.map((member, idx) => {
     const a = allocs[idx];
-    const memberHasCash = a.tunai > 0 || a.transfer > 0 || a.cek > 0;
 
     return {
       ...member,
-      tglSetor: resolvedGroupDate || (memberHasCash ? fallbackDate : ''),
+      tglSetor: resolvedGroupDate || member.tglSetor?.trim() || fallbackDate?.trim() || '',
       tglMuat: member.tglMuat || muatanFallback.tglMuat,
       pic: member.pic || muatanFallback.pic,
       dTeam: member.dTeam || muatanFallback.dTeam,
@@ -1088,6 +1089,11 @@ export function expandDisplaySetoranPenagihanRow(
       ? displayRow.rekapGroupId
       : generateId('spg-grp');
 
+  const fallbackPgDate =
+    displayRow.tglSetor?.trim() ||
+    displayRow.memberRows.find((m) => m.tglSetor?.trim())?.tglSetor?.trim() ||
+    '';
+
   return distributeSetoranPenagihanToMembers({
     members: displayRow.memberRows.map((m) => ({
       id: m.id,
@@ -1105,7 +1111,7 @@ export function expandDisplaySetoranPenagihanRow(
     })),
     rekapGroupId: groupId,
     noTandaTerima: (displayRow.noTandaTerima || displayRow.noFaktur).trim(),
-    tglSetor: displayRow.tglSetor,
+    tglSetor: fallbackPgDate,
     pic: displayRow.pic,
     kas: displayRow.kas,
     keterangan: displayRow.keterangan || '',

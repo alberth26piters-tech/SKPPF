@@ -272,15 +272,19 @@ export function SetoranDetailPanel({
     }, 3400);
   };
 
-  // Changing the header Tgl Setor updates ONLY unsaved rows so previous-day saved rows keep their exact Tgl Setor
+  // Changing the header Tgl Setor updates unsaved rows and any legacy saved row with empty tglSetor
   const handleHeaderTglSetorChange = (nextDate: string) => {
     setTglSetor(nextDate);
     if (!nextDate) return;
     setRows((prev) =>
-      prev.map((r) => (savedRowIds.has(r.deliveryId) ? r : { ...r, tglSetor: nextDate }))
+      prev.map((r) =>
+        savedRowIds.has(r.deliveryId) && r.tglSetor?.trim() ? r : { ...r, tglSetor: nextDate }
+      )
     );
     setDraftRows((prev) =>
-      prev.map((r) => (savedRowIds.has(r.deliveryId) ? r : { ...r, tglSetor: nextDate }))
+      prev.map((r) =>
+        savedRowIds.has(r.deliveryId) && r.tglSetor?.trim() ? r : { ...r, tglSetor: nextDate }
+      )
     );
   };
 
@@ -1044,10 +1048,16 @@ export function SetoranDetailPanel({
       field === 'cek';
     const isSmartRow = smartTunaiIds.has(deliveryId);
 
+    const fallbackDate = tglSetor || getTodayISO();
+
     setDraftRows((prev) =>
       prev.map((row) => {
         if (row.deliveryId !== deliveryId) return row;
-        const nextRow: DisplaySetoranPengantaranRow = { ...row, [field]: num };
+        const nextRow: DisplaySetoranPengantaranRow = {
+          ...row,
+          [field]: num,
+          tglSetor: row.tglSetor?.trim() || fallbackDate,
+        };
 
         if (isExceptionField) {
           const oldVal = Number(row[field]) || 0;
@@ -1096,6 +1106,7 @@ export function SetoranDetailPanel({
         return next;
       });
     }
+    const fallbackDate = tglSetor || getTodayISO();
     setDraftRows((prev) =>
       prev.map((row) => {
         if (row.deliveryId !== deliveryId) return row;
@@ -1104,6 +1115,7 @@ export function SetoranDetailPanel({
         const nextRow: DisplaySetoranPengantaranRow = {
           ...row,
           [targetField]: nextVal,
+          tglSetor: row.tglSetor?.trim() || fallbackDate,
         };
         nextRow.kas = resolveAutoKasValue({
           divisi: nextRow.divisi,

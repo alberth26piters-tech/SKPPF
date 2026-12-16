@@ -32,6 +32,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { loadDeliveryFromStorage } from '../../data/deliveryStorage';
 import {
+  CabangWilayah,
   DIVISI_DEFAULT_KAS_STORAGE_KEY,
   DivisiDefaultKasMap,
   getDefaultKasForDivisi,
@@ -63,8 +64,11 @@ import {
 } from '../../types/setoranPenagihan';
 import {
   filterAllowedKasOptions,
+  isBranchInAllowedList,
+  isExactBranchMatch,
+  normalizeCabangWilayah,
   resolveActiveSettlementWilayah,
-  resolveRecordCabang,
+  resolveExactRecordCabang,
 } from '../../utils/branchAccess';
 import { exportSetoranPenagihanToExcel } from '../../utils/excelExports';
 import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
@@ -75,6 +79,20 @@ import {
   expandDisplaySetoranPenagihanRow,
 } from '../../utils/tandaTerimaRekapSetoran';
 import { AddSetoranPenagihanDrawer } from './AddSetoranPenagihanDrawer';
+
+function normalizeIsoDate(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+  }
+  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return s;
+}
 
 const YELLOW_SETTLEMENT_FIELDS: { key: PenagihanSettlementField; label: string }[] = [
   { key: 'retur', label: 'Retur' },
@@ -194,28 +212,95 @@ export function SetoranPenagihanModule() {
     [items]
   );
 
-  // Filter visibilitas cabang (Poso PS vs Morowali MW) sambil tetap menampilkan Setoran Lintas Cabang yang masuk ke Kas cabang ini
+  const allowedKasSet = useMemo(
+    () => new Set(allowedKasList.map((k) => k.trim().toLowerCase()).filter(Boolean)),
+    [allowedKasList]
+  );
+
+  const exactBranchLookup = useMemo(() => {
+    const deliveries = loadDeliveryFromStorage();
+    const penjualanList = loadPenjualanFromStorage();
+    const deliveryById = new Map<string, (typeof deliveries)[number]>();
+    const deliveryByFaktur = new Map<string, (typeof deliveries)[number]>();
+    deliveries.forEach((d) => {
+      deliveryById.set(d.id, d);
+      const fk = (d.noFaktur || '').trim().toLowerCase();
+      if (fk && fk !== '-' && !deliveryByFaktur.has(fk)) {
+        deliveryByFaktur.set(fk, d);
+      }
+    });
+
+    const penjualanPosoById = new Map<string, string>();
+    const penjualanPosoByFaktur = new Map<string, string>();
+    penjualanList.forEach((p) => {
+      const pm = (p.posoMw || '').trim();
+      if (!pm) return;
+      penjualanPosoById.set(p.id, pm);
+      const fk = (p.noFaktur || '').trim().toLowerCase();
+      if (fk && fk !== '-') {
+        penjualanPosoByFaktur.set(fk, pm);
+      }
+    });
+
+    const resolveItemBranch = (item: SetoranPenagihanItem): CabangWilayah | null => {
+      if (item.isLintasCabang) {
+        const penyetor = normalizeCabangWilayah(item.cabangPenyetor);
+        if (penyetor) return penyetor;
+      }
+      const fk = (item.noFaktur || '').trim().toLowerCase();
+      const linkedDlv =
+        (item.deliveryId ? deliveryById.get(item.deliveryId) : undefined) ??
+        (fk && fk !== '-' ? deliveryByFaktur.get(fk) : undefined);
+      const linkedPenjualanPoso =
+        (linkedDlv?.penjualanId ? penjualanPosoById.get(linkedDlv.penjualanId) : undefined) ??
+        (fk && fk !== '-' ? penjualanPosoByFaktur.get(fk) : undefined);
+      return resolveExactRecordCabang({
+        posoMw: linkedPenjualanPoso || linkedDlv?.posoMw,
+        cabang: linkedPenjualanPoso ? undefined : linkedDlv?.cabang || item.cabang,
+        kas: item.kas,
+        divisi: item.divisi,
+      });
+    };
+
+    return (row: DisplaySetoranPenagihanRow): CabangWilayah | null => {
+      const direct = resolveItemBranch(row);
+      if (direct) return direct;
+      if (row.memberRows?.length) {
+        for (const member of row.memberRows) {
+          const memberBranch = resolveItemBranch(member);
+          if (memberBranch) return memberBranch;
+        }
+      }
+      return null;
+    };
+  }, [items]);
+
+  // Filter visibilitas cabang (Poso PS vs Morowali MW) sambil tetap menampilkan Setoran Lintas Cabang & baris non-kas (Retur/Aje)
   const displayItems = useMemo(() => {
     if (allowedOperationalBranches.length >= 2) return allDisplayItems;
     return allDisplayItems.filter((row) => {
-      const rowCabang =
-        row.cabang || resolveRecordCabang({ divisi: row.divisi, kas: row.kas });
-      if (allowedOperationalBranches.includes(rowCabang)) return true;
-      if (row.cabangPenyetor && allowedOperationalBranches.includes(row.cabangPenyetor)) {
+      const kasLower = (row.kas || '').trim().toLowerCase();
+      if (kasLower && allowedKasSet.size > 0 && allowedKasSet.has(kasLower)) {
         return true;
       }
-      if (row.kas && allowedKasList.includes(row.kas)) return true;
-      return false;
+      if (
+        row.cabangPenyetor &&
+        isBranchInAllowedList(row.cabangPenyetor, allowedOperationalBranches)
+      ) {
+        return true;
+      }
+      return isExactBranchMatch(exactBranchLookup(row), allowedOperationalBranches);
     });
-  }, [allDisplayItems, allowedOperationalBranches, allowedKasList]);
+  }, [allDisplayItems, allowedOperationalBranches, allowedKasSet, exactBranchLookup]);
 
   const activeSource = isEditing ? draftItems : displayItems;
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor & PIC terpilih
   const { picOptions, divisiOptions } = useMemo(() => {
     const dateMatched = activeSource.filter((row) => {
-      if (startDate && row.tglSetor < startDate) return false;
-      if (endDate && row.tglSetor > endDate) return false;
+      const normDate = normalizeIsoDate(row.tglSetor);
+      if (startDate && (!normDate || normDate < startDate)) return false;
+      if (endDate && (!normDate || normDate > endDate)) return false;
       return true;
     });
 
@@ -281,8 +366,9 @@ export function SetoranPenagihanModule() {
         if (!matches) return false;
       }
 
-      if (startDate && row.tglSetor < startDate) return false;
-      if (endDate && row.tglSetor > endDate) return false;
+      const normDate = normalizeIsoDate(row.tglSetor);
+      if (startDate && (!normDate || normDate < startDate)) return false;
+      if (endDate && (!normDate || normDate > endDate)) return false;
       if (
         selectedPic &&
         row.pic.trim().toLowerCase() !== selectedPic.trim().toLowerCase()
@@ -477,6 +563,7 @@ export function SetoranPenagihanModule() {
 
       return {
         ...row,
+        tglSetor: normalizeIsoDate(row.tglSetor) || getTodayISO(),
         pic: row.pic.trim() || '-',
         kas: row.kas.trim(),
         keterangan: (row.keterangan || '').trim(),
@@ -593,6 +680,9 @@ export function SetoranPenagihanModule() {
         }
 
         if (isSettlementField) {
+          if (!normalizeIsoDate(next.tglSetor)) {
+            next.tglSetor = getTodayISO();
+          }
           next.kas = resolveAutoKasValue({
             divisi: next.divisi,
             tunai: Number(next.tunai) || 0,
