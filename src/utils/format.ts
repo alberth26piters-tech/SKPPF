@@ -74,12 +74,76 @@ export function formatNominal(value: number): string {
   }).format(safeValue);
 }
 
+function isValidYMD(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 1900 || year > 2150 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
 /**
- * Format ISO date string (YYYY-MM-DD) to DD/MM/YYYY
+ * Normalize ANY date string (`YYYY-MM-DD`, `YYYY/MM/DD`, ISO timestamp, `DD/MM/YYYY`,
+ * `DD-MM-YYYY`, `DD.MM.YYYY`, `MM/DD/YYYY` like `12/18/2026`, or 2-digit year variants)
+ * into strict internal ISO `YYYY-MM-DD` format for consistent storage, search, and reporting.
+ */
+export function normalizeDateISO(raw?: string | null): string {
+  const s = (raw ?? '').trim();
+  if (!s || s === '-') return '';
+
+  // 1. ISO YYYY-MM-DD or YYYY/MM/DD (with optional time suffix)
+  const iso = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s].*)?$/.exec(s);
+  if (iso) {
+    const y = Number(iso[1]);
+    const m = Number(iso[2]);
+    const d = Number(iso[3]);
+    if (isValidYMD(y, m, d)) {
+      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+    // Recover swapped YYYY-DD-MM if month > 12 and day <= 12 (e.g. legacy corrupted "2026-18-12")
+    if (m > 12 && d <= 12 && isValidYMD(y, d, m)) {
+      return `${String(y).padStart(4, '0')}-${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}`;
+    }
+  }
+
+  // 2. DD/MM/YYYY or MM/DD/YYYY (supports '/', '-', '.') with 2- or 4-digit year
+  const dmyOrMdy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})(?:\s.*)?$/.exec(s);
+  if (dmyOrMdy) {
+    const a = Number(dmyOrMdy[1]);
+    const b = Number(dmyOrMdy[2]);
+    const rawYear = Number(dmyOrMdy[3]);
+    const year = dmyOrMdy[3].length === 2 ? (rawYear >= 70 ? 1900 + rawYear : 2000 + rawYear) : rawYear;
+
+    // If second part > 12 and first <= 12 -> clearly MM/DD/YYYY (e.g. "12/18/2026")
+    if (b > 12 && a <= 12 && isValidYMD(year, a, b)) {
+      return `${String(year).padStart(4, '0')}-${String(a).padStart(2, '0')}-${String(b).padStart(2, '0')}`;
+    }
+    // If first part > 12 and second <= 12 -> clearly DD/MM/YYYY (e.g. "18/12/2026")
+    if (a > 12 && b <= 12 && isValidYMD(year, b, a)) {
+      return `${String(year).padStart(4, '0')}-${String(b).padStart(2, '0')}-${String(a).padStart(2, '0')}`;
+    }
+    // Both <= 12 -> Indonesian standard DD/MM/YYYY
+    if (isValidYMD(year, b, a)) {
+      return `${String(year).padStart(4, '0')}-${String(b).padStart(2, '0')}-${String(a).padStart(2, '0')}`;
+    }
+    if (isValidYMD(year, a, b)) {
+      return `${String(year).padStart(4, '0')}-${String(a).padStart(2, '0')}-${String(b).padStart(2, '0')}`;
+    }
+  }
+
+  return s;
+}
+
+/**
+ * Format ISO date string (YYYY-MM-DD or any supported date string) to DD/MM/YYYY
  */
 export function formatDateDDMMYYYY(isoDate: string): string {
   if (!isoDate) return '-';
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate.trim());
+  const normalized = normalizeDateISO(isoDate);
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(normalized);
   if (!match) return isoDate;
   const [, year, month, day] = match;
   return `${day}/${month}/${year}`;

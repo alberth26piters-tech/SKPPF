@@ -51,6 +51,7 @@ import {
   RETUR_FULL_STORAGE_KEY,
 } from '../types/storageKeys';
 import { trackFirestoreRead, trackFirestoreWrite } from './firebaseUsageTracker';
+import { idbGetEntry, idbSetValue } from './localIdbStore';
 
 const MASTER_DIVISI_STORAGE_KEY = 'skppf_master_divisi';
 const MASTER_KAS_STORAGE_KEY = 'skppf_master_kas';
@@ -196,6 +197,65 @@ export function setFirestoreWriteAllowed(allowed: boolean): void {
 const memoryChunkMap = new Map<string, Map<number, unknown[]>>();
 const memoryChunkMeta = new Map<string, { totalChunks: number; orderMode: ChunkOrderMode }>();
 
+// Authoritative in-memory store for critical keys (e.g. Setoran Pengantaran & Rekap Map)
+// so writes NEVER read stale localStorage if the browser's 5MB localStorage quota is tight.
+const authoritativeLocalValues = new Map<string, unknown>();
+
+const IDB_MIRRORED_KEYS: readonly string[] = [
+  SETORAN_PENGANTARAN_STORAGE_KEY,
+  SETORAN_REKAP_MAP_STORAGE_KEY,
+];
+
+export function setAuthoritativeLocalValue(key: string, value: unknown): void {
+  if (!SYNCED_KEY_SET.has(key)) return;
+  authoritativeLocalValues.set(key, value);
+}
+
+export function getAuthoritativeLocalValue<T = unknown>(key: string): T | undefined {
+  if (!authoritativeLocalValues.has(key)) return undefined;
+  return authoritativeLocalValues.get(key) as T;
+}
+
+export function clearAuthoritativeLocalValue(key: string): void {
+  authoritativeLocalValues.delete(key);
+}
+
+/**
+ * Reclaim browser localStorage quota by compacting bulky rolled-back / older snapshots
+ * inside `skppf_import_history` without ever deleting active operational transactions.
+ */
+export function reclaimLocalStorageQuota(): boolean {
+  try {
+    const rawHistory = localStorage.getItem(IMPORT_HISTORY_STORAGE_KEY);
+    if (!rawHistory) return false;
+    const parsed = JSON.parse(rawHistory);
+    if (!Array.isArray(parsed) || parsed.length === 0) return false;
+
+    const compacted = parsed.map((rec: Record<string, unknown>, idx: number) => {
+      if (!rec || typeof rec !== 'object') return rec;
+      if (rec.status === 'rolled_back') {
+        return { ...rec, previousSnapshot: [], importedItems: [] };
+      }
+      if (idx >= 10) {
+        return { ...rec, previousSnapshot: [], importedItems: [] };
+      }
+      if (Array.isArray(rec.previousSnapshot) && rec.previousSnapshot.length > 0) {
+        return { ...rec, previousSnapshot: [] };
+      }
+      return rec;
+    });
+
+    const nextSerialized = JSON.stringify(compacted);
+    if (nextSerialized.length < rawHistory.length) {
+      localStorage.setItem(IMPORT_HISTORY_STORAGE_KEY, nextSerialized);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 let sessionMetrics: QuotaMetrics = {
   serverReads: 0,
   serverWrites: 0,
@@ -277,7 +337,7 @@ function fastHashString(input: string): string {
   return `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}_${input.length}`;
 }
 
-function sanitizeForFirestore(value: unknown): unknown {
+export function sanitizeForFirestore(value: unknown): unknown {
   if (value === undefined || value === null) return null;
   if (typeof value === 'number') {
     return Number.isFinite(value) ? value : 0;
@@ -364,6 +424,15 @@ function saveHashRegistry(registry: PersistedHashRegistry): void {
 }
 
 function readLocalKeyValue(key: string): { exists: boolean; raw: string; parsed: unknown } {
+  if (authoritativeLocalValues.has(key)) {
+    const val = authoritativeLocalValues.get(key);
+    const serialized = serializeForLocalStorage(key, val);
+    return {
+      exists: val !== null && val !== undefined,
+      raw: serialized ?? '',
+      parsed: val,
+    };
+  }
   try {
     const raw = localStorage.getItem(key);
     if (raw === null) {
@@ -521,8 +590,10 @@ function hydrateLocalCacheAtStartup(): void {
 async function writeKeyToFirestore(
   key: string,
   options?: { forceFullPush?: boolean }
-): Promise<{ ok: boolean; writesPerformed: number }> {
-  if (!SYNCED_KEY_SET.has(key)) return { ok: false, writesPerformed: 0 };
+): Promise<{ ok: boolean; writesPerformed: number; errorMessage?: string }> {
+  if (!SYNCED_KEY_SET.has(key)) {
+    return { ok: false, writesPerformed: 0, errorMessage: `Kunci ${key} tidak terdaftar untuk sinkronisasi.` };
+  }
 
   const force = Boolean(options?.forceFullPush);
   const { exists, parsed } = readLocalKeyValue(key);
@@ -649,7 +720,14 @@ async function writeKeyToFirestore(
       return { ok: true, writesPerformed: writesNeeded };
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${SKPPF_FIRESTORE_COLLECTION}/${key}`);
-      return { ok: false, writesPerformed: 0 };
+      const errorMessage = isPermissionDeniedError(error)
+        ? 'Akses tulis ke Firestore ditolak oleh Security Rules.'
+        : isOfflineNetworkError(error)
+          ? 'Koneksi offline — data disimpan di perangkat lokal dan akan disinkronkan saat online.'
+          : error instanceof Error
+            ? error.message
+            : 'Gagal menulis perubahan ke Firebase Firestore.';
+      return { ok: false, writesPerformed: 0, errorMessage };
     }
   }
 
@@ -701,7 +779,14 @@ async function writeKeyToFirestore(
     return { ok: true, writesPerformed: 1 };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);
-    return { ok: false, writesPerformed: 0 };
+    const errorMessage = isPermissionDeniedError(error)
+      ? 'Akses tulis ke Firestore ditolak oleh Security Rules.'
+      : isOfflineNetworkError(error)
+        ? 'Koneksi offline — data disimpan di perangkat lokal dan akan disinkronkan saat online.'
+        : error instanceof Error
+          ? error.message
+          : 'Gagal menulis perubahan ke Firebase Firestore.';
+    return { ok: false, writesPerformed: 0, errorMessage };
   }
 }
 
@@ -761,12 +846,19 @@ export function notifyMultipleSkppfStorageChanges(keys: string[]): void {
 /**
  * Immediately flush a pending debounced storage key write to Firestore
  * (used on explicit Save/Reset button clicks so reloading right after Save never loses the cloud write).
+ * Holds `activeCommitKeys` while committing so no incoming onSnapshot can race/overwrite fresh local data.
  */
-export async function flushSkppfStorageKey(key: string): Promise<void> {
-  if (isApplyingRemoteSnapshot) return;
-  if (activeCommitKeys.has(key)) return;
-  if (!SYNCED_KEY_SET.has(key)) return;
-  if (!firestoreWriteAllowed) return;
+export async function flushSkppfStorageKey(
+  key: string
+): Promise<{ ok: boolean; writesPerformed: number; errorMessage?: string }> {
+  if (isApplyingRemoteSnapshot) return { ok: true, writesPerformed: 0 };
+  if (activeCommitKeys.has(key)) return { ok: true, writesPerformed: 0 };
+  if (!SYNCED_KEY_SET.has(key)) {
+    return { ok: false, writesPerformed: 0, errorMessage: `Kunci ${key} tidak valid.` };
+  }
+  if (!firestoreWriteAllowed) {
+    return { ok: true, writesPerformed: 0 };
+  }
 
   const existingTimer = debounceTimers.get(key);
   if (existingTimer !== undefined) {
@@ -774,14 +866,28 @@ export async function flushSkppfStorageKey(key: string): Promise<void> {
     debounceTimers.delete(key);
   }
 
-  await writeKeyToFirestore(key);
+  activeCommitKeys.add(key);
+  try {
+    return await writeKeyToFirestore(key);
+  } finally {
+    activeCommitKeys.delete(key);
+  }
 }
 
 /**
  * Immediately flush multiple storage keys to Firestore in parallel.
  */
-export async function flushMultipleSkppfStorageKeys(keys: string[]): Promise<void> {
-  await Promise.all(keys.map((k) => flushSkppfStorageKey(k)));
+export async function flushMultipleSkppfStorageKeys(
+  keys: string[]
+): Promise<{ ok: boolean; writesPerformed: number; errorMessage?: string }> {
+  const results = await Promise.all(keys.map((k) => flushSkppfStorageKey(k)));
+  const writesPerformed = results.reduce((sum, r) => sum + r.writesPerformed, 0);
+  const failed = results.find((r) => !r.ok);
+  return {
+    ok: !failed,
+    writesPerformed,
+    ...(failed?.errorMessage ? { errorMessage: failed.errorMessage } : {}),
+  };
 }
 
 function extractUpdatedAtMs(data: Record<string, unknown>): number {
@@ -919,8 +1025,21 @@ function applyIncomingDocsToLocal(
       const reassembled = reassembleChunks(keyMap, meta.totalChunks, meta.orderMode);
       const serialized = JSON.stringify(reassembled);
       const currentRaw = localStorage.getItem(storageKey);
+      if (authoritativeLocalValues.has(storageKey) || IDB_MIRRORED_KEYS.includes(storageKey)) {
+        authoritativeLocalValues.set(storageKey, reassembled);
+      }
+      if (IDB_MIRRORED_KEYS.includes(storageKey)) {
+        void idbSetValue(storageKey, reassembled);
+      }
       if (currentRaw !== serialized) {
-        localStorage.setItem(storageKey, serialized);
+        if (!safeSetLocalStorageWithQuotaRecovery(storageKey, serialized)) {
+          reclaimLocalStorageQuota();
+          try {
+            localStorage.setItem(storageKey, serialized);
+          } catch {
+            // Authoritative memory + IDB mirror retains full remote state
+          }
+        }
         changedKeys.push(storageKey);
       }
     });
@@ -931,6 +1050,12 @@ function applyIncomingDocsToLocal(
 
       const serialized = serializeForLocalStorage(storageKey, value);
       const currentRaw = localStorage.getItem(storageKey);
+      if (authoritativeLocalValues.has(storageKey) || IDB_MIRRORED_KEYS.includes(storageKey)) {
+        authoritativeLocalValues.set(storageKey, value);
+      }
+      if (IDB_MIRRORED_KEYS.includes(storageKey)) {
+        void idbSetValue(storageKey, value);
+      }
 
       if (serialized === null || (STRING_STORAGE_KEYS.has(storageKey) && serialized === '')) {
         if (currentRaw !== null && STRING_STORAGE_KEYS.has(storageKey)) {
@@ -938,7 +1063,14 @@ function applyIncomingDocsToLocal(
           changedKeys.push(storageKey);
         }
       } else if (currentRaw !== serialized) {
-        localStorage.setItem(storageKey, serialized);
+        if (!safeSetLocalStorageWithQuotaRecovery(storageKey, serialized)) {
+          reclaimLocalStorageQuota();
+          try {
+            localStorage.setItem(storageKey, serialized);
+          } catch {
+            // Authoritative memory + IDB mirror retains full remote state
+          }
+        }
         changedKeys.push(storageKey);
       }
 
@@ -1008,6 +1140,57 @@ export function startFirestoreRealtimeSync(
 
   let cancelled = false;
   let activeUnsub: Unsubscribe | null = null;
+
+  // Recover any durable IndexedDB snapshot for Setoran Pengantaran / Rekap Map if localStorage lost it to quota
+  void (async () => {
+    const recoveredKeys: string[] = [];
+    for (const key of IDB_MIRRORED_KEYS) {
+      if (cancelled) return;
+      try {
+        const idbEntry = await idbGetEntry(key);
+        if (!idbEntry || idbEntry.value === undefined || idbEntry.value === null) continue;
+        if (authoritativeLocalValues.has(key)) continue;
+
+        const local = readLocalKeyValue(key);
+        const idbCount = Array.isArray(idbEntry.value)
+          ? idbEntry.value.length
+          : typeof idbEntry.value === 'object'
+            ? Object.keys(idbEntry.value as Record<string, unknown>).length
+            : 0;
+        const localCount = Array.isArray(local.parsed)
+          ? local.parsed.length
+          : local.parsed && typeof local.parsed === 'object'
+            ? Object.keys(local.parsed as Record<string, unknown>).length
+            : 0;
+
+        if (!local.exists || idbCount > localCount) {
+          authoritativeLocalValues.set(key, idbEntry.value);
+          const serialized = serializeForLocalStorage(key, idbEntry.value);
+          if (serialized !== null) {
+            safeSetLocalStorageWithQuotaRecovery(key, serialized);
+          }
+          if (CHUNKED_SKPPF_KEYS.has(key) && Array.isArray(idbEntry.value)) {
+            const orderMode = getOrderModeForKey(key);
+            const packets = partitionArrayIntoChunks(idbEntry.value, orderMode);
+            const map = new Map<number, unknown[]>();
+            packets.forEach((p) => map.set(p.chunkIndex, p.items));
+            memoryChunkMap.set(key, map);
+            memoryChunkMeta.set(key, { totalChunks: packets.length, orderMode });
+          }
+          recoveredKeys.push(key);
+        }
+      } catch {
+        // Ignore IDB startup recovery errors cleanly
+      }
+    }
+    if (!cancelled && recoveredKeys.length > 0) {
+      window.dispatchEvent(
+        new CustomEvent(CLOUD_SYNC_EVENT_NAME, {
+          detail: { keys: recoveredKeys, fromCache: true },
+        })
+      );
+    }
+  })();
 
   emitStateUpdate({
     status: navigator.onLine ? 'connecting' : 'offline',

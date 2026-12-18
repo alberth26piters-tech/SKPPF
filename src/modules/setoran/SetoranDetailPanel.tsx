@@ -49,8 +49,8 @@ import {
   makeRekapRecordId,
   SETORAN_PENGANTARAN_STORAGE_KEY,
   SETORAN_REKAP_MAP_STORAGE_KEY,
-  upsertSetoranPengantaranRows,
-  upsertSetoranRekapRecords,
+  upsertSetoranPengantaranRowsVerified,
+  upsertSetoranRekapRecordsVerified,
 } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
@@ -81,7 +81,13 @@ import {
   getDeliverySjLabel,
   LinkFakturMenyusulResult,
 } from '../../utils/fakturMenyusulSync';
-import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
+import {
+  formatDateDDMMYYYY,
+  formatNominal,
+  generateId,
+  getTodayISO,
+  normalizeDateISO,
+} from '../../utils/format';
 import {
   buildSavedSetoranRekapFakturMap,
   findSavedSetoranForKanvasInvoice,
@@ -176,7 +182,9 @@ export function SetoranDetailPanel({
     homebaseCabang !== 'ALL' && selectedMuatan.cabang !== homebaseCabang;
 
   const [tglSetor, setTglSetor] = useState<string>(() =>
-    selectedMuatan.isKanvas ? getTodayISO() : selectedMuatan.latestTglSetor || getTodayISO()
+    selectedMuatan.isKanvas
+      ? getTodayISO()
+      : normalizeDateISO(selectedMuatan.latestTglSetor) || getTodayISO()
   );
 
   // Invoice table MUST stay hidden until user explicitly clicks Search
@@ -193,6 +201,7 @@ export function SetoranDetailPanel({
   const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
   const [localNotice, setLocalNotice] = useState<string | null>(null);
   const [saveConflictMsg, setSaveConflictMsg] = useState<string | null>(null);
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
   const [showAddKanvasModal, setShowAddKanvasModal] = useState<boolean>(false);
   const [showImportKanvasModal, setShowImportKanvasModal] = useState<boolean>(false);
   const [filterSearch, setFilterSearch] = useState<string>('');
@@ -242,7 +251,9 @@ export function SetoranDetailPanel({
   // Reset right panel cleanly ONLY when a different muatan / PIC is clicked on the left
   useEffect(() => {
     setTglSetor(
-      selectedMuatan.isKanvas ? getTodayISO() : selectedMuatan.latestTglSetor || getTodayISO()
+      selectedMuatan.isKanvas
+        ? getTodayISO()
+        : normalizeDateISO(selectedMuatan.latestTglSetor) || getTodayISO()
     );
     setHasSearched(false);
     setRows([]);
@@ -258,6 +269,7 @@ export function SetoranDetailPanel({
     setSelectedDeliveryIds(new Set());
     setLocalNotice(null);
     setSaveConflictMsg(null);
+    setSaveErrorMsg(null);
     setShowAddKanvasModal(false);
     setShowImportKanvasModal(false);
     setFilterSearch('');
@@ -284,16 +296,21 @@ export function SetoranDetailPanel({
 
   // Changing the header Tgl Setor updates unsaved rows and any legacy saved row with empty tglSetor
   const handleHeaderTglSetorChange = (nextDate: string) => {
-    setTglSetor(nextDate);
-    if (!nextDate) return;
+    const normalized = normalizeDateISO(nextDate) || nextDate;
+    setTglSetor(normalized);
+    if (!normalized) return;
     setRows((prev) =>
       prev.map((r) =>
-        savedRowIds.has(r.deliveryId) && r.tglSetor?.trim() ? r : { ...r, tglSetor: nextDate }
+        savedRowIds.has(r.deliveryId) && normalizeDateISO(r.tglSetor)
+          ? r
+          : { ...r, tglSetor: normalized }
       )
     );
     setDraftRows((prev) =>
       prev.map((r) =>
-        savedRowIds.has(r.deliveryId) && r.tglSetor?.trim() ? r : { ...r, tglSetor: nextDate }
+        savedRowIds.has(r.deliveryId) && normalizeDateISO(r.tglSetor)
+          ? r
+          : { ...r, tglSetor: normalized }
       )
     );
   };
@@ -310,7 +327,7 @@ export function SetoranDetailPanel({
     const parent = latestDeliveries.find((d) => d.id === selectedMuatan.kanvasParentId);
     const linkedInvoices = parent ? getLinkedPenjualanForKanvas(parent, penjualanSource) : [];
     const savedByRekapFaktur = buildSavedSetoranRekapFakturMap(savedList);
-    const activeTglSetor = tglSetor || getTodayISO();
+    const activeTglSetor = normalizeDateISO(tglSetor) || getTodayISO();
 
     const nextSavedIds = new Set<string>();
     const nextTglFakturMap: Record<string, string> = {};
@@ -336,13 +353,13 @@ export function SetoranDetailPanel({
         return {
           ...saved,
           deliveryId: virtualId,
-          tglSetor: saved.tglSetor || activeTglSetor,
+          tglSetor: normalizeDateISO(saved.tglSetor) || activeTglSetor,
           divisi,
           noRekap: parent!.noRekap,
           noFaktur: inv.noFaktur,
           namaToko: inv.namaToko,
           jumlah: Math.max(0, Number(inv.jumlah) || 0),
-          tglMuat: parent!.tglMuat,
+          tglMuat: normalizeDateISO(parent!.tglMuat) || parent!.tglMuat,
           pic: parent!.pic,
           dTeam: parent!.dTeam,
           rit: parent!.rit || 'Kanvas',
@@ -354,7 +371,7 @@ export function SetoranDetailPanel({
         id: generateId('sp'),
         deliveryId: virtualId,
         tglSetor: activeTglSetor,
-        tglMuat: parent!.tglMuat,
+        tglMuat: normalizeDateISO(parent!.tglMuat) || parent!.tglMuat,
         pic: parent!.pic,
         dTeam: parent!.dTeam,
         rit: parent!.rit || 'Kanvas',
@@ -445,6 +462,7 @@ export function SetoranDetailPanel({
     setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
     setSaveConflictMsg(null);
+    setSaveErrorMsg(null);
     setMasterKas(loadMasterKas());
     setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
     markSynced();
@@ -480,7 +498,7 @@ export function SetoranDetailPanel({
     });
 
     const nextDeliveryMeta: Record<string, DeliveryItem> = {};
-    const activeTglSetor = tglSetor || getTodayISO();
+    const activeTglSetor = normalizeDateISO(tglSetor) || getTodayISO();
     const usedSavedDeliveryIds = new Set<string>();
     const mergedRows: SetoranPengantaranItem[] = matchedDeliveries.map((dlv) => {
       const candidateSaved = savedIndex.findForDelivery(dlv);
@@ -494,13 +512,14 @@ export function SetoranDetailPanel({
       const divisi = resolveDeliveryDivisi(dlv, divisiLookup);
       nextTglFakturMap[dlv.id] = dlv.tglFaktur || '';
       nextDeliveryMeta[dlv.id] = dlv;
+      const normDlvMuat = normalizeDateISO(dlv.tglMuat) || dlv.tglMuat;
 
       if (saved) {
         nextSavedIds.add(dlv.id);
         return {
           ...saved,
           deliveryId: dlv.id,
-          tglSetor: saved.tglSetor || activeTglSetor,
+          tglSetor: normalizeDateISO(saved.tglSetor) || activeTglSetor,
           divisi,
           noRekap: dlv.noRekap,
           noFaktur: dlv.noFaktur,
@@ -508,7 +527,7 @@ export function SetoranDetailPanel({
           noTT: saved.noTT || saved.noTandaTerima || dlv.noTandaTerima,
           namaToko: dlv.namaToko,
           jumlah: Number(dlv.jumlah) || 0,
-          tglMuat: dlv.tglMuat,
+          tglMuat: normDlvMuat,
           pic: dlv.pic,
           dTeam: dlv.dTeam,
           rit: dlv.rit,
@@ -519,7 +538,7 @@ export function SetoranDetailPanel({
         id: generateId('sp'),
         deliveryId: dlv.id,
         tglSetor: activeTglSetor,
-        tglMuat: dlv.tglMuat,
+        tglMuat: normDlvMuat,
         pic: dlv.pic,
         dTeam: dlv.dTeam,
         rit: dlv.rit,
@@ -714,6 +733,7 @@ export function SetoranDetailPanel({
     });
     editBaselineRef.current = latestMap;
     setSaveConflictMsg(null);
+    setSaveErrorMsg(null);
     markSynced();
     setDraftRows(sortByNoRekapAndNoFaktur(rows.map((r) => ({ ...r }))));
     setResetDeliveryIds(new Set());
@@ -730,12 +750,14 @@ export function SetoranDetailPanel({
     setManualKasIds(new Set());
     setSelectedDeliveryIds(new Set());
     setSaveConflictMsg(null);
+    setSaveErrorMsg(null);
     markSynced();
     setIsEditing(false);
   };
 
   const handleSaveEdit = () => {
-    const fallbackDate = tglSetor || getTodayISO();
+    setSaveErrorMsg(null);
+    const fallbackDate = normalizeDateISO(tglSetor) || getTodayISO();
     const rowsToPersist: SetoranPengantaranItem[] = [];
     const rekapRecordsToPersist: SetoranRekapRecord[] = [];
     const rekapNoRekapsToClear: string[] = [];
@@ -750,8 +772,8 @@ export function SetoranDetailPanel({
       const transfer = Math.max(0, Math.round(Number(row.transfer) || 0));
       const cek = Math.max(0, Math.round(Number(row.cek) || 0));
       const aje = Math.round(Number(row.aje) || 0);
-      const cleanKas = row.kas.trim();
-      const cleanKetPending = row.ketPending.trim();
+      const cleanKas = String(row.kas ?? '').trim();
+      const cleanKetPending = String(row.ketPending ?? '').trim();
 
       const dlvMeta = deliveryMetaById[row.deliveryId];
       const memberCrossMeta = row.memberDeliveryIds
@@ -772,9 +794,9 @@ export function SetoranDetailPanel({
 
       const sanitizedRow: DisplaySetoranPengantaranRow = {
         ...row,
-        // Preserve Tgl Setor on all persisted rows (including pure Pending/Kredit without Kas) so Laporan Setoran always pulls them
-        tglSetor: row.tglSetor?.trim() || fallbackDate,
-        tglMuat: row.tglMuat || selectedMuatan.tglMuat,
+        // Normalize Tgl Setor & Tgl Muat to strict YYYY-MM-DD on all persisted rows so Laporan Pengantaran always matches
+        tglSetor: normalizeDateISO(row.tglSetor) || fallbackDate,
+        tglMuat: normalizeDateISO(row.tglMuat || selectedMuatan.tglMuat),
         pic: row.pic || selectedMuatan.pic,
         dTeam: row.dTeam || selectedMuatan.dTeam,
         rit: row.rit || selectedMuatan.rit,
@@ -809,6 +831,7 @@ export function SetoranDetailPanel({
         cleanKetPending !== '';
       const hasSavedMatch =
         savedRowIds.has(row.deliveryId) ||
+        Boolean(row.rekapId && savedRowIds.has(row.rekapId)) ||
         Boolean(row.memberDeliveryIds?.some((id) => savedRowIds.has(id)));
       const shouldPersist =
         hasAnyValue || (hasSavedMatch && !resetDeliveryIds.has(row.deliveryId));
@@ -924,22 +947,71 @@ export function SetoranDetailPanel({
       }
     }
 
-    const allSaved =
-      rowsToPersist.length > 0
-        ? upsertSetoranPengantaranRows(rowsToPersist)
-        : loadSetoranPengantaranFromStorage();
+    // Simpan secara terverifikasi (memori otoritatif + localStorage quota-safe + IndexedDB mirror)
+    let allSaved: SetoranPengantaranItem[] = loadSetoranPengantaranFromStorage();
+    if (rowsToPersist.length > 0) {
+      const saveRes = upsertSetoranPengantaranRowsVerified(rowsToPersist);
+      if (!saveRes.ok) {
+        setSaveErrorMsg(
+          saveRes.errorMessage ||
+            'Gagal menyimpan data Setoran Pengantaran ke penyimpanan perangkat. Data belum disimpan — silakan coba klik Save kembali.'
+        );
+        return;
+      }
+      allSaved = saveRes.data;
+    }
 
     if (rekapRecordsToPersist.length > 0) {
-      upsertSetoranRekapRecords(rekapRecordsToPersist);
+      const rekapRes = upsertSetoranRekapRecordsVerified(rekapRecordsToPersist);
+      if (!rekapRes.ok) {
+        setSaveErrorMsg(
+          rekapRes.errorMessage ||
+            'Gagal menyimpan data Rekap Gabungan Setoran Pengantaran. Data belum tersimpan penuh — silakan coba klik Save kembali.'
+        );
+        return;
+      }
     }
+
     if (rekapNoRekapsToClear.length > 0) {
       deleteSetoranRekapRecords({
         noRekaps: rekapNoRekapsToClear,
         muatan: selectedMuatan,
       });
     }
+
+    // Verifikasi read-back langsung dari penyimpanan sebelum menutup Mode Edit
+    const verifiedAllSaved = loadSetoranPengantaranFromStorage();
+    if (rowsToPersist.length > 0) {
+      const verifiedByDeliveryId = new Map(verifiedAllSaved.map((item) => [item.deliveryId, item]));
+      const missingCount = rowsToPersist.filter((r) => !verifiedByDeliveryId.has(r.deliveryId)).length;
+      if (missingCount > 0) {
+        setSaveErrorMsg(
+          `Verifikasi penyimpanan gagal: ${missingCount} baris faktur tidak ditemukan setelah disimpan. Periksa ruang penyimpanan browser lalu klik Save ulang.`
+        );
+        return;
+      }
+      allSaved = verifiedAllSaved;
+    }
+
+    if (rekapRecordsToPersist.length > 0) {
+      const verifiedRekapMap = loadSetoranRekapMapFromStorage();
+      const missingRekap = rekapRecordsToPersist.filter((rec) => !verifiedRekapMap[rec.entryKey]).length;
+      if (missingRekap > 0) {
+        setSaveErrorMsg(
+          `Verifikasi penyimpanan gagal: ${missingRekap} baris Rekap Gabungan tidak ditemukan setelah disimpan. Silakan klik Save ulang.`
+        );
+        return;
+      }
+    }
+
     if (rowsToPersist.length > 0 || rekapRecordsToPersist.length > 0 || rekapNoRekapsToClear.length > 0) {
-      flushSetoranPengantaranToCloud();
+      void flushSetoranPengantaranToCloud().then((cloudRes) => {
+        if (!cloudRes.ok && cloudRes.errorMessage) {
+          setSaveErrorMsg(
+            `Data tersimpan di perangkat lokal, namun sinkronisasi cloud gagal: ${cloudRes.errorMessage}`
+          );
+        }
+      });
     }
 
     if (persistedDisplayRows.length > 0) {
@@ -962,6 +1034,13 @@ export function SetoranDetailPanel({
 
     // Sinkronkan status Delivery secara otomatis (Pending / Siap Muat Ulang, Selesai, Dalam Pengantaran)
     syncDeliveryStatusesFromSetoran(allSaved);
+
+    // Perbarui baseline edit agar pengeditan berikutnya langsung selaras dengan data tersimpan
+    const nextBaseline = new Map<string, string>();
+    allSaved.forEach((item) => {
+      nextBaseline.set(item.deliveryId, fingerprintSetoranItem(item));
+    });
+    editBaselineRef.current = nextBaseline;
 
     const nextSavedIds = new Set(savedRowIds);
     resetDeliveryIds.forEach((id) => nextSavedIds.delete(id));
@@ -1020,7 +1099,7 @@ export function SetoranDetailPanel({
         rit: targetRow.rit || selectedMuatan.rit,
       },
     });
-    flushSetoranPengantaranToCloud();
+    void flushSetoranPengantaranToCloud();
     syncDeliveryStatusesFromSetoran(remaining);
 
     // Sync edit baseline so re-entering values after reset never triggers a false save conflict
@@ -1153,7 +1232,7 @@ export function SetoranDetailPanel({
       field === 'cek';
     const isSmartRow = smartTunaiIds.has(deliveryId);
 
-    const fallbackDate = tglSetor || getTodayISO();
+    const fallbackDate = normalizeDateISO(tglSetor) || getTodayISO();
 
     setDraftRows((prev) =>
       prev.map((row) => {
@@ -1161,7 +1240,7 @@ export function SetoranDetailPanel({
         const nextRow: DisplaySetoranPengantaranRow = {
           ...row,
           [field]: num,
-          tglSetor: row.tglSetor?.trim() || fallbackDate,
+          tglSetor: normalizeDateISO(row.tglSetor) || fallbackDate,
         };
 
         if (isExceptionField) {
@@ -1211,7 +1290,7 @@ export function SetoranDetailPanel({
         return next;
       });
     }
-    const fallbackDate = tglSetor || getTodayISO();
+    const fallbackDate = normalizeDateISO(tglSetor) || getTodayISO();
     setDraftRows((prev) =>
       prev.map((row) => {
         if (row.deliveryId !== deliveryId) return row;
@@ -1220,7 +1299,7 @@ export function SetoranDetailPanel({
         const nextRow: DisplaySetoranPengantaranRow = {
           ...row,
           [targetField]: nextVal,
-          tglSetor: row.tglSetor?.trim() || fallbackDate,
+          tglSetor: normalizeDateISO(row.tglSetor) || fallbackDate,
         };
         nextRow.kas = resolveAutoKasValue({
           divisi: nextRow.divisi,
@@ -1276,7 +1355,7 @@ export function SetoranDetailPanel({
   const handleBulkAllocateTarget = (target: BulkSettlementTarget) => {
     if (!isEditing || visibleRows.length === 0) return;
     const targetField = target as SetoranNumericField;
-    const fallbackDate = tglSetor || getTodayISO();
+    const fallbackDate = normalizeDateISO(tglSetor) || getTodayISO();
 
     let filledCount = 0;
     const nextSmart = new Set(smartTunaiIds);
@@ -1307,7 +1386,7 @@ export function SetoranDetailPanel({
       const nextRow: DisplaySetoranPengantaranRow = {
         ...row,
         [targetField]: Math.max(0, (Number(row[targetField]) || 0) + currentSaldo),
-        tglSetor: row.tglSetor?.trim() || fallbackDate,
+        tglSetor: normalizeDateISO(row.tglSetor) || fallbackDate,
       };
 
       nextRow.kas = resolveAutoKasValue({
@@ -1390,8 +1469,9 @@ export function SetoranDetailPanel({
         return next;
       });
     }
+    const nextVal = field === 'tglSetor' ? normalizeDateISO(value) || value : value;
     setDraftRows((prev) =>
-      prev.map((row) => (row.deliveryId === deliveryId ? { ...row, [field]: value } : row))
+      prev.map((row) => (row.deliveryId === deliveryId ? { ...row, [field]: nextVal } : row))
     );
   };
 
@@ -1460,7 +1540,7 @@ export function SetoranDetailPanel({
   const handleMoveSelectedRows = (target: SelectedBulkMoveTarget) => {
     if (!isEditing || selectedDeliveryIds.size === 0) return;
 
-    const fallbackDate = tglSetor || getTodayISO();
+    const fallbackDate = normalizeDateISO(tglSetor) || getTodayISO();
 
     let affectedCount = 0;
     const modifiedIds = new Set<string>();
@@ -1509,7 +1589,7 @@ export function SetoranDetailPanel({
         cek: 0,
         aje: 0,
         [target]: moveAmount,
-        tglSetor: row.tglSetor?.trim() || fallbackDate,
+        tglSetor: normalizeDateISO(row.tglSetor) || fallbackDate,
       };
 
       // Only real cash targets (Tunai/Transfer/Cek) receive auto Kas; Pending/Kredit/Aje stay empty unless manually set
@@ -1732,6 +1812,26 @@ export function SetoranDetailPanel({
               className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md cursor-pointer whitespace-nowrap"
             >
               Muat Ulang Data Form
+            </button>
+          </div>
+        )}
+
+        {saveErrorMsg && (
+          <div
+            role="alert"
+            className="px-3.5 py-2.5 rounded-md border border-red-300 bg-red-50 text-red-900 flex flex-wrap items-center justify-between gap-2 shrink-0"
+          >
+            <div className="flex items-start gap-2 text-xs leading-relaxed font-medium">
+              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+              <span>{saveErrorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveErrorMsg(null)}
+              aria-label="Tutup pesan error"
+              className="inline-flex items-center justify-center w-6 h-6 rounded text-red-700 hover:bg-red-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}
@@ -2435,7 +2535,7 @@ export function SetoranDetailPanel({
                           {isEditing ? (
                             <input
                               type="date"
-                              value={row.tglSetor}
+                              value={normalizeDateISO(row.tglSetor)}
                               onChange={(e) =>
                                 handleTextFieldChange(row.deliveryId, 'tglSetor', e.target.value)
                               }

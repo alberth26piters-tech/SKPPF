@@ -15,6 +15,7 @@ import { PenjualanItem } from '../types/penjualan';
 import { SetoranPengantaranItem, SetoranRekapMap } from '../types/setoranPengantaran';
 import { inferStrictDivisiCabang, resolveRecordCabang } from './branchAccess';
 import { formatDeliverySjWithBarang } from './fakturMenyusulSync';
+import { normalizeDateISO } from './format';
 import {
   buildSavedSetoranRekapFakturMap,
   findSavedSetoranForKanvasInvoice,
@@ -119,7 +120,7 @@ export function makeMuatanGroupKey(
   divisi: string
 ): string {
   return [
-    (tglMuat || '').trim(),
+    normalizeDateISO(tglMuat) || (tglMuat || '').trim(),
     (pic || '').trim().toLowerCase(),
     (dTeam || '').trim().toLowerCase(),
     (rit || '').trim().toLowerCase(),
@@ -193,7 +194,7 @@ export function buildSetoranMuatanSummaries(
   };
 
   deliveryList.forEach((dlv) => {
-    const tglMuat = (dlv.tglMuat || '').trim();
+    const tglMuat = normalizeDateISO(dlv.tglMuat) || (dlv.tglMuat || '').trim();
     const pic = (dlv.pic || '').trim() || '-';
     const dTeam = (dlv.dTeam || '').trim() || '-';
     const rit = (dlv.rit || '').trim() || '-';
@@ -259,8 +260,9 @@ export function buildSetoranMuatanSummaries(
             entry.transfer += Number(saved.transfer) || 0;
             entry.cek += Number(saved.cek) || 0;
             entry.aje += Number(saved.aje) || 0;
-            if (saved.tglSetor && saved.tglSetor > entry.latestTglSetor) {
-              entry.latestTglSetor = saved.tglSetor;
+            const savedTglSetor = normalizeDateISO(saved.tglSetor);
+            if (savedTglSetor && savedTglSetor > entry.latestTglSetor) {
+              entry.latestTglSetor = savedTglSetor;
             }
           }
         });
@@ -381,8 +383,9 @@ export function buildSetoranMuatanSummaries(
       entry.transfer += Number(saved.transfer) || 0;
       entry.cek += Number(saved.cek) || 0;
       entry.aje += Number(saved.aje) || 0;
-      if (saved.tglSetor && saved.tglSetor > entry.latestTglSetor) {
-        entry.latestTglSetor = saved.tglSetor;
+      const savedTglSetor = normalizeDateISO(saved.tglSetor);
+      if (savedTglSetor && savedTglSetor > entry.latestTglSetor) {
+        entry.latestTglSetor = savedTglSetor;
       }
     }
   });
@@ -426,8 +429,9 @@ export function buildSetoranMuatanSummaries(
     entry.transfer += Number(rec.transfer) || 0;
     entry.cek += Number(rec.cek) || 0;
     entry.aje += Number(rec.aje) || 0;
-    if (rec.tglSetor && rec.tglSetor > entry.latestTglSetor) {
-      entry.latestTglSetor = rec.tglSetor;
+    const recTglSetor = normalizeDateISO(rec.tglSetor);
+    if (recTglSetor && recTglSetor > entry.latestTglSetor) {
+      entry.latestTglSetor = recTglSetor;
     }
   });
 
@@ -468,8 +472,9 @@ export function buildSetoranMuatanSummaries(
     entry.transfer += Number(sp.transfer) || 0;
     entry.cek += Number(sp.cek) || 0;
     entry.aje += Number(sp.aje) || 0;
-    if (sp.tglSetor && sp.tglSetor > entry.latestTglSetor) {
-      entry.latestTglSetor = sp.tglSetor;
+    const spTglSetor = normalizeDateISO(sp.tglSetor);
+    if (spTglSetor && spTglSetor > entry.latestTglSetor) {
+      entry.latestTglSetor = spTglSetor;
     }
   });
 

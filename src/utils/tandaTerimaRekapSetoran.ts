@@ -23,7 +23,7 @@ import {
   SetoranRekapRecord,
 } from '../types/setoranPengantaran';
 import { detectTandaTerimaJenis, TandaTerimaItem } from '../types/tandaTerima';
-import { generateId } from './format';
+import { generateId, normalizeDateISO } from './format';
 import { normInvoiceKey } from './partialInvoice';
 import { sortByNoRekapAndNoFaktur } from './sortSetoran';
 
@@ -87,7 +87,7 @@ export function makeRekapPengantaranBucketKey(params: {
 }): string {
   return [
     normInvoiceKey(params.noTT),
-    (params.tglMuat || '').trim(),
+    normalizeDateISO(params.tglMuat) || (params.tglMuat || '').trim(),
     (params.pic || '').trim().toLowerCase(),
     (params.dTeam || '').trim().toLowerCase(),
     (params.rit || '').trim().toLowerCase(),
@@ -679,7 +679,8 @@ export function buildDisplaySetoranPengantaranRows(params: {
       totalCek += Number(m.cek) || 0;
       totalAje += Number(m.aje) || 0;
 
-      if (m.tglSetor && m.tglSetor > latestTglSetor) latestTglSetor = m.tglSetor;
+      const normMemberDate = normalizeDateISO(m.tglSetor);
+      if (normMemberDate && normMemberDate > latestTglSetor) latestTglSetor = normMemberDate;
       if (!firstKas && (m.kas || '').trim()) firstKas = m.kas.trim();
       if (!firstKetPending && (m.ketPending || '').trim()) {
         firstKetPending = m.ketPending.trim();
@@ -741,7 +742,8 @@ export function buildDisplaySetoranPengantaranRows(params: {
       totalTransfer = Math.max(0, Math.round(Number(canonicalRec.transfer) || 0));
       totalCek = Math.max(0, Math.round(Number(canonicalRec.cek) || 0));
       totalAje = Math.round(Number(canonicalRec.aje) || 0);
-      if (canonicalRec.tglSetor?.trim()) latestTglSetor = canonicalRec.tglSetor.trim();
+      const normCanonDate = normalizeDateISO(canonicalRec.tglSetor);
+      if (normCanonDate) latestTglSetor = normCanonDate;
       if (canonicalRec.kas?.trim()) firstKas = canonicalRec.kas.trim();
       if (canonicalRec.ketPending?.trim()) firstKetPending = canonicalRec.ketPending.trim();
       anyMemberSaved = true;
@@ -761,10 +763,11 @@ export function buildDisplaySetoranPengantaranRows(params: {
             : [];
         const byGroupId = savedIndex.byRekapId.get(groupDeliveryId.toLowerCase()) ?? [];
         const byTtM = savedIndex.byTTMuatan.get(bucketKey.toLowerCase()) ?? [];
+        const firstNormMuat = normalizeDateISO(first.tglMuat);
         const byCanonBare =
           byCanonWithMuatan.length === 0 && byRkMuatan.length === 0
             ? (savedIndex.byRekapId.get(canonicalRekapId.toLowerCase()) ?? []).filter(
-                (c) => !first.tglMuat || !c.tglMuat || c.tglMuat === first.tglMuat
+                (c) => !firstNormMuat || !c.tglMuat || normalizeDateISO(c.tglMuat) === firstNormMuat
               )
             : [];
 
@@ -804,7 +807,8 @@ export function buildDisplaySetoranPengantaranRows(params: {
           totalTransfer += Number(c.transfer) || 0;
           totalCek += Number(c.cek) || 0;
           totalAje += Number(c.aje) || 0;
-          if (c.tglSetor && c.tglSetor > latestTglSetor) latestTglSetor = c.tglSetor;
+          const normCandDate = normalizeDateISO(c.tglSetor);
+          if (normCandDate && normCandDate > latestTglSetor) latestTglSetor = normCandDate;
           if (!firstKas && (c.kas || '').trim()) firstKas = c.kas.trim();
           if (!firstKetPending && (c.ketPending || '').trim()) {
             firstKetPending = c.ketPending.trim();
@@ -839,8 +843,8 @@ export function buildDisplaySetoranPengantaranRows(params: {
     const displayRow: DisplaySetoranPengantaranRow = {
       id: first.id,
       deliveryId: groupDeliveryId,
-      tglSetor: latestTglSetor || first.tglSetor || '',
-      tglMuat: first.tglMuat,
+      tglSetor: normalizeDateISO(latestTglSetor || first.tglSetor) || '',
+      tglMuat: normalizeDateISO(first.tglMuat) || first.tglMuat,
       pic: first.pic,
       dTeam: first.dTeam,
       rit: first.rit,
@@ -922,7 +926,7 @@ export function buildSetoranRekapRecordFromDisplayRow(
     makeRekapRecordId(cleanNoRekap, cleanNoTT) ||
     (groupRow.rekapId || '').trim() ||
     groupRow.deliveryId;
-  const tglMuat = groupRow.tglMuat || muatanFallback.tglMuat;
+  const tglMuat = normalizeDateISO(groupRow.tglMuat || muatanFallback.tglMuat);
   const pic = groupRow.pic || muatanFallback.pic;
   const dTeam = groupRow.dTeam || muatanFallback.dTeam;
   const rit = groupRow.rit || muatanFallback.rit;
@@ -934,7 +938,7 @@ export function buildSetoranRekapRecordFromDisplayRow(
     noRekap: cleanNoRekap,
     noTandaTerima: cleanNoTT,
     ttId: (groupRow.ttId || '').trim() || `tt-doc::${normInvoiceKey(cleanNoTT)}`,
-    tglSetor: groupRow.tglSetor?.trim() || fallbackDate?.trim() || '',
+    tglSetor: normalizeDateISO(groupRow.tglSetor) || normalizeDateISO(fallbackDate) || '',
     tglMuat,
     pic,
     dTeam,
@@ -1014,7 +1018,8 @@ export function distributeSetoranPengantaranToMembers(
       {
         ...baseRow,
         noRekap: resolvedNoRekap,
-        tglSetor: groupRow.tglSetor?.trim() || fallbackDate?.trim() || '',
+        tglSetor: normalizeDateISO(groupRow.tglSetor) || normalizeDateISO(fallbackDate) || '',
+        tglMuat: normalizeDateISO(baseRow.tglMuat || muatanFallback.tglMuat),
         isTTRekapGrouped: true,
         isRekapGroup: true,
         rekapId: resolvedRekapId,
@@ -1095,9 +1100,9 @@ export function distributeSetoranPengantaranToMembers(
   }
 
   const fallbackMemberDate =
-    sortedMembers.find((m) => m.tglSetor?.trim())?.tglSetor?.trim() || '';
+    normalizeDateISO(sortedMembers.find((m) => m.tglSetor?.trim())?.tglSetor) || '';
   const resolvedGroupDate =
-    groupRow.tglSetor?.trim() || fallbackDate?.trim() || fallbackMemberDate;
+    normalizeDateISO(groupRow.tglSetor) || normalizeDateISO(fallbackDate) || fallbackMemberDate;
 
   return sortedMembers.map((member, idx) => {
     const a = allocs[idx];
@@ -1106,8 +1111,12 @@ export function distributeSetoranPengantaranToMembers(
     return {
       ...leanMember,
       noRekap: cleanStr(member.noRekap) || resolvedNoRekap,
-      tglSetor: resolvedGroupDate || member.tglSetor?.trim() || fallbackDate?.trim() || '',
-      tglMuat: member.tglMuat || muatanFallback.tglMuat,
+      tglSetor:
+        resolvedGroupDate ||
+        normalizeDateISO(member.tglSetor) ||
+        normalizeDateISO(fallbackDate) ||
+        '',
+      tglMuat: normalizeDateISO(member.tglMuat || muatanFallback.tglMuat),
       pic: member.pic || muatanFallback.pic,
       dTeam: member.dTeam || muatanFallback.dTeam,
       rit: member.rit || muatanFallback.rit,

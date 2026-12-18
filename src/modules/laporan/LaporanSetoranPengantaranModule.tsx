@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   FileSpreadsheet,
   Lock,
@@ -36,8 +37,8 @@ import {
   loadSetoranRekapMapFromStorage,
   makeRekapMuatanPart,
   makeRekapRecordId,
-  saveSetoranPengantaranToStorage,
-  upsertSetoranRekapRecords,
+  saveSetoranPengantaranToStorageVerified,
+  upsertSetoranRekapRecordsVerified,
 } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
@@ -63,7 +64,13 @@ import {
 } from '../../utils/branchAccess';
 import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
-import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
+import {
+  formatDateDDMMYYYY,
+  formatNominal,
+  generateId,
+  getTodayISO,
+  normalizeDateISO,
+} from '../../utils/format';
 import { normInvoiceKey } from '../../utils/partialInvoice';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import {
@@ -99,19 +106,7 @@ const LAP_SETORAN_PENGANTARAN_AUDIT_FIELDS: AuditFieldDef<SetoranPengantaranItem
   { key: 'ketPending', label: 'Ket Pending', type: 'text' },
 ];
 
-function normalizeIsoDate(raw?: string | null): string {
-  const s = (raw ?? '').trim();
-  if (!s) return '';
-  const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s);
-  if (iso) {
-    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
-  }
-  const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s);
-  if (dmy) {
-    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
-  }
-  return s;
-}
+const normalizeIsoDate = normalizeDateISO;
 
 function hasAnyPengantaranSettlement(
   row: Pick<
@@ -809,6 +804,7 @@ export function LaporanSetoranPengantaranModule() {
   });
 
   const [notice, setNotice] = useState<string | null>(null);
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
 
   const triggerNotice = (message: string) => {
     setNotice(message);
@@ -870,13 +866,17 @@ export function LaporanSetoranPengantaranModule() {
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor / Tgl Muat & pilihan induk
   const { picOptions, dTeamOptions, ritOptions, divisiOptions } = useMemo(() => {
+    const normSetorStart = normalizeIsoDate(tglSetorStart);
+    const normSetorEnd = normalizeIsoDate(tglSetorEnd);
+    const normMuatStart = normalizeIsoDate(tglMuatStart);
+    const normMuatEnd = normalizeIsoDate(tglMuatEnd);
     const dateMatched = scopedStoredItems.filter((item) => {
       const effSetor = reportContext.getEffectiveTglSetor(item);
       const effMuat = normalizeIsoDate(item.tglMuat);
-      if (tglSetorStart && (!effSetor || effSetor < tglSetorStart)) return false;
-      if (tglSetorEnd && (!effSetor || effSetor > tglSetorEnd)) return false;
-      if (tglMuatStart && (!effMuat || effMuat < tglMuatStart)) return false;
-      if (tglMuatEnd && (!effMuat || effMuat > tglMuatEnd)) return false;
+      if (normSetorStart && (!effSetor || effSetor < normSetorStart)) return false;
+      if (normSetorEnd && (!effSetor || effSetor > normSetorEnd)) return false;
+      if (normMuatStart && (!effMuat || effMuat < normMuatStart)) return false;
+      if (normMuatEnd && (!effMuat || effMuat > normMuatEnd)) return false;
       return true;
     });
 
@@ -1037,6 +1037,11 @@ export function LaporanSetoranPengantaranModule() {
       ctx: freshCtx,
     });
 
+    const normSetorStart = normalizeIsoDate(tglSetorStart);
+    const normSetorEnd = normalizeIsoDate(tglSetorEnd);
+    const normMuatStart = normalizeIsoDate(tglMuatStart);
+    const normMuatEnd = normalizeIsoDate(tglMuatEnd);
+
     const displayRows: DisplaySetoranPengantaranRow[] = [];
     allSettledDisplayRows.forEach((row) => {
       if (!isSetoranInAllowedScope(row, freshCtx)) return;
@@ -1044,10 +1049,10 @@ export function LaporanSetoranPengantaranModule() {
       const effSetor = freshCtx.getEffectiveTglSetor(row);
       const effMuat = normalizeIsoDate(row.tglMuat);
 
-      if (tglSetorStart && (!effSetor || effSetor < tglSetorStart)) return;
-      if (tglSetorEnd && (!effSetor || effSetor > tglSetorEnd)) return;
-      if (tglMuatStart && (!effMuat || effMuat < tglMuatStart)) return;
-      if (tglMuatEnd && (!effMuat || effMuat > tglMuatEnd)) return;
+      if (normSetorStart && (!effSetor || effSetor < normSetorStart)) return;
+      if (normSetorEnd && (!effSetor || effSetor > normSetorEnd)) return;
+      if (normMuatStart && (!effMuat || effMuat < normMuatStart)) return;
+      if (normMuatEnd && (!effMuat || effMuat > normMuatEnd)) return;
       if (selectedPic && row.pic.trim().toLowerCase() !== selectedPic.trim().toLowerCase()) {
         return;
       }
@@ -1070,6 +1075,7 @@ export function LaporanSetoranPengantaranModule() {
     });
 
     setIsEditing(false);
+    setSaveErrorMsg(null);
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setDeletedRekapTargets([]);
@@ -1139,6 +1145,7 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleStartEdit = () => {
     if (!canEditOperational || !hasSearched || rows.length === 0) return;
+    setSaveErrorMsg(null);
     setMasterKas(loadMasterKas());
     setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
     setDraftRows(rows.map((r) => ({ ...r })));
@@ -1150,6 +1157,7 @@ export function LaporanSetoranPengantaranModule() {
   };
 
   const handleCancelEdit = () => {
+    setSaveErrorMsg(null);
     setDraftRows([]);
     setDeletedDeliveryIds([]);
     setDeletedRekapTargets([]);
@@ -1160,9 +1168,11 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleSaveEdit = () => {
     if (!canEditOperational) return;
+    setSaveErrorMsg(null);
     const sanitizedDisplayRows: DisplaySetoranPengantaranRow[] = draftRows.map((row) => ({
       ...row,
       tglSetor: normalizeIsoDate(row.tglSetor) || getTodayISO(),
+      tglMuat: normalizeIsoDate(row.tglMuat),
       pending: Math.max(0, Math.round(Number(row.pending) || 0)),
       retur: Math.max(0, Math.round(Number(row.retur) || 0)),
       kredit: Math.max(0, Math.round(Number(row.kredit) || 0)),
@@ -1170,8 +1180,8 @@ export function LaporanSetoranPengantaranModule() {
       transfer: Math.max(0, Math.round(Number(row.transfer) || 0)),
       cek: Math.max(0, Math.round(Number(row.cek) || 0)),
       aje: Math.round(Number(row.aje) || 0),
-      kas: row.kas.trim(),
-      ketPending: row.ketPending.trim(),
+      kas: String(row.kas ?? '').trim(),
+      ketPending: String(row.ketPending ?? '').trim(),
     }));
 
     // Merge updates & explicit deletions cleanly without disturbing records outside active filter.
@@ -1269,9 +1279,23 @@ export function LaporanSetoranPengantaranModule() {
     // Append any remaining items if not matched
     updatedByDeliveryId.forEach((item) => merged.push(item));
 
-    saveSetoranPengantaranToStorage(merged);
+    const saveRes = saveSetoranPengantaranToStorageVerified(merged);
+    if (!saveRes.ok) {
+      setSaveErrorMsg(
+        saveRes.errorMessage ||
+          'Gagal menyimpan perubahan Laporan Setoran Pengantaran. Data belum tersimpan — silakan klik Save ulang.'
+      );
+      return;
+    }
     if (rekapRecordsToUpsert.length > 0) {
-      upsertSetoranRekapRecords(rekapRecordsToUpsert);
+      const rekapRes = upsertSetoranRekapRecordsVerified(rekapRecordsToUpsert);
+      if (!rekapRes.ok) {
+        setSaveErrorMsg(
+          rekapRes.errorMessage ||
+            'Gagal menyimpan perubahan Rekap Gabungan Laporan Setoran Pengantaran. Silakan klik Save ulang.'
+        );
+        return;
+      }
     }
     if (canDeleteData && deletedRekapTargets.length > 0) {
       deletedRekapTargets.forEach((t) => {
@@ -1287,7 +1311,13 @@ export function LaporanSetoranPengantaranModule() {
         });
       });
     }
-    flushSetoranPengantaranToCloud();
+    void flushSetoranPengantaranToCloud().then((cloudRes) => {
+      if (!cloudRes.ok && cloudRes.errorMessage) {
+        setSaveErrorMsg(
+          `Perubahan tersimpan di perangkat lokal, namun sinkronisasi cloud gagal: ${cloudRes.errorMessage}`
+        );
+      }
+    });
     syncDeliveryStatusesFromSetoran(merged);
     diffAndLogRecordList({
       modul: 'Setoran Pengantaran',
@@ -1656,6 +1686,25 @@ export function LaporanSetoranPengantaranModule() {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-h-0 px-5 sm:px-6 py-4 space-y-3.5">
+        {saveErrorMsg && (
+          <div
+            role="alert"
+            className="px-3.5 py-2.5 rounded-md border border-red-300 bg-red-50 text-red-900 flex flex-wrap items-center justify-between gap-2 shrink-0"
+          >
+            <div className="flex items-start gap-2 text-xs leading-relaxed font-medium">
+              <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+              <span>{saveErrorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveErrorMsg(null)}
+              aria-label="Tutup pesan error"
+              className="inline-flex items-center justify-center w-6 h-6 rounded text-red-700 hover:bg-red-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {/* 2. Form Filter Pencarian (6 baris berurutan ke bawah) */}
         <div className="relative z-20 border border-slate-200 rounded-md bg-slate-50/50 p-4 shrink-0">
           <div className="max-w-2xl space-y-2">

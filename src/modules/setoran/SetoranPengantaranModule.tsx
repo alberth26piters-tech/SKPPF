@@ -35,7 +35,7 @@ import { SetoranPengantaranItem, SetoranRekapMap } from '../../types/setoranPeng
 import { formatCabangShortLabel } from '../../utils/branchAccess';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { exportSetoranMuatanPreviewToExcel } from '../../utils/excelExports';
-import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
+import { formatDateDDMMYYYY, formatNominal, normalizeDateISO } from '../../utils/format';
 import {
   buildSetoranMuatanSummaries,
   createPenjualanDivisiLookup,
@@ -198,9 +198,12 @@ export function SetoranPengantaranModule({
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Muat & pilihan induk (PIC -> D Team -> Rit -> Divisi)
   const filterOptions = useMemo(() => {
+    const normStart = normalizeDateISO(draftFilters.startDate);
+    const normEnd = normalizeDateISO(draftFilters.endDate);
     const dateMatched = scopedMuatanSummaries.filter((row) => {
-      if (draftFilters.startDate && row.tglMuat < draftFilters.startDate) return false;
-      if (draftFilters.endDate && row.tglMuat > draftFilters.endDate) return false;
+      const rowMuat = normalizeDateISO(row.tglMuat);
+      if (normStart && rowMuat < normStart) return false;
+      if (normEnd && rowMuat > normEnd) return false;
       return true;
     });
 
@@ -309,11 +312,14 @@ export function SetoranPengantaranModule({
 
   // Filtered muatan list based on appliedFilters
   const filteredMuatan = useMemo(() => {
+    const normStart = normalizeDateISO(appliedFilters.startDate);
+    const normEnd = normalizeDateISO(appliedFilters.endDate);
     return scopedMuatanSummaries.filter((row) => {
-      if (appliedFilters.startDate && row.tglMuat < appliedFilters.startDate) {
+      const rowMuat = normalizeDateISO(row.tglMuat);
+      if (normStart && rowMuat < normStart) {
         return false;
       }
-      if (appliedFilters.endDate && row.tglMuat > appliedFilters.endDate) {
+      if (normEnd && rowMuat > normEnd) {
         return false;
       }
       if (
