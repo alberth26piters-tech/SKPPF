@@ -39,7 +39,10 @@ import {
   PENJUALAN_STORAGE_KEY,
 } from '../types/penjualan';
 import { SETORAN_PENAGIHAN_STORAGE_KEY } from '../types/setoranPenagihan';
-import { SETORAN_PENGANTARAN_STORAGE_KEY } from '../types/setoranPengantaran';
+import {
+  SETORAN_PENGANTARAN_STORAGE_KEY,
+  SETORAN_REKAP_MAP_STORAGE_KEY,
+} from '../types/setoranPengantaran';
 import { TANDA_TERIMA_STORAGE_KEY } from '../types/tandaTerima';
 import { TUTUP_BUKU_META_STORAGE_KEY } from '../types/tutupBuku';
 import {
@@ -64,6 +67,7 @@ export const SYNCED_SKPPF_KEYS: readonly string[] = [
   TANDA_TERIMA_STORAGE_KEY,
   DELIVERY_STORAGE_KEY,
   SETORAN_PENGANTARAN_STORAGE_KEY,
+  SETORAN_REKAP_MAP_STORAGE_KEY,
   SETORAN_PENAGIHAN_STORAGE_KEY,
   FAKTUR_PENDING_STATUS_STORAGE_KEY,
   FAKTUR_PENDING_AWAL_STORAGE_KEY,
@@ -752,6 +756,32 @@ export function notifySkppfStorageChange(key: string): void {
  */
 export function notifyMultipleSkppfStorageChanges(keys: string[]): void {
   keys.forEach((k) => notifySkppfStorageChange(k));
+}
+
+/**
+ * Immediately flush a pending debounced storage key write to Firestore
+ * (used on explicit Save/Reset button clicks so reloading right after Save never loses the cloud write).
+ */
+export async function flushSkppfStorageKey(key: string): Promise<void> {
+  if (isApplyingRemoteSnapshot) return;
+  if (activeCommitKeys.has(key)) return;
+  if (!SYNCED_KEY_SET.has(key)) return;
+  if (!firestoreWriteAllowed) return;
+
+  const existingTimer = debounceTimers.get(key);
+  if (existingTimer !== undefined) {
+    window.clearTimeout(existingTimer);
+    debounceTimers.delete(key);
+  }
+
+  await writeKeyToFirestore(key);
+}
+
+/**
+ * Immediately flush multiple storage keys to Firestore in parallel.
+ */
+export async function flushMultipleSkppfStorageKeys(keys: string[]): Promise<void> {
+  await Promise.all(keys.map((k) => flushSkppfStorageKey(k)));
 }
 
 function extractUpdatedAtMs(data: Record<string, unknown>): number {

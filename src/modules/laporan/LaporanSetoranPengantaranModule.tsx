@@ -30,20 +30,29 @@ import {
 } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import {
+  deleteSetoranRekapRecords,
+  flushSetoranPengantaranToCloud,
   loadSetoranPengantaranFromStorage,
+  loadSetoranRekapMapFromStorage,
+  makeRekapMuatanPart,
+  makeRekapRecordId,
   saveSetoranPengantaranToStorage,
+  upsertSetoranRekapRecords,
 } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { diffAndLogRecordList } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
-import { DeliveryItem } from '../../types/delivery';
+import { DeliveryItem, isFakturMenyusulDelivery, isKanvasParentDelivery, isMergedDelivery } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
 import {
   computeSetoranSaldo,
   SetoranNumericField,
   SetoranPengantaranItem,
+  SetoranRekapMap,
+  SetoranRekapRecord,
 } from '../../types/setoranPengantaran';
+import { TandaTerimaItem } from '../../types/tandaTerima';
 import {
   filterAllowedKasOptions,
   isExactBranchMatch,
@@ -54,12 +63,17 @@ import {
 } from '../../utils/branchAccess';
 import { exportLaporanSetoranPengantaranToExcel } from '../../utils/excelExports';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
-import { formatDateDDMMYYYY, formatNominal, getTodayISO } from '../../utils/format';
+import { formatDateDDMMYYYY, formatNominal, generateId, getTodayISO } from '../../utils/format';
+import { normInvoiceKey } from '../../utils/partialInvoice';
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import {
   buildDisplaySetoranPengantaranRows,
+  buildSetoranRekapRecordFromDisplayRow,
+  buildTandaTerimaRekapCatalog,
   DisplaySetoranPengantaranRow,
   distributeSetoranPengantaranToMembers,
+  makeRekapPengantaranBucketKey,
+  resolveRekapDocForRow,
 } from '../../utils/tandaTerimaRekapSetoran';
 
 const NUMERIC_COLUMNS: { key: SetoranNumericField; label: string }[] = [
@@ -99,7 +113,12 @@ function normalizeIsoDate(raw?: string | null): string {
   return s;
 }
 
-function hasAnyPengantaranSettlement(row: SetoranPengantaranItem): boolean {
+function hasAnyPengantaranSettlement(
+  row: Pick<
+    SetoranPengantaranItem,
+    'tunai' | 'transfer' | 'cek' | 'pending' | 'retur' | 'kredit' | 'aje'
+  >
+): boolean {
   return (
     (Number(row.tunai) || 0) > 0 ||
     (Number(row.transfer) || 0) > 0 ||
@@ -124,15 +143,21 @@ function makeMuatanSiblingKey(row: Pick<SetoranPengantaranItem, 'tglMuat' | 'pic
 function buildPengantaranLookupContext(
   items: readonly SetoranPengantaranItem[],
   deliveries: readonly DeliveryItem[],
-  penjualanList: readonly PenjualanItem[]
+  penjualanList: readonly PenjualanItem[],
+  tandaTerimaList: readonly TandaTerimaItem[]
 ) {
   const deliveryById = new Map<string, DeliveryItem>();
   const deliveryByFaktur = new Map<string, DeliveryItem>();
+  const deliveryByNoTT = new Map<string, DeliveryItem>();
   deliveries.forEach((d) => {
     deliveryById.set(d.id, d);
     const fk = (d.noFaktur || '').trim().toLowerCase();
     if (fk && fk !== '-' && !deliveryByFaktur.has(fk)) {
       deliveryByFaktur.set(fk, d);
+    }
+    const ttKey = (d.noTandaTerima || '').trim().toLowerCase();
+    if (ttKey && ttKey !== '-' && !deliveryByNoTT.has(ttKey)) {
+      deliveryByNoTT.set(ttKey, d);
     }
   });
 
@@ -148,6 +173,22 @@ function buildPengantaranLookupContext(
     }
   });
 
+  const ttBranchByNoTT = new Map<string, CabangWilayah>();
+  tandaTerimaList.forEach((tt) => {
+    const ttKey = (tt.noTandaTerima || '').trim().toLowerCase();
+    if (!ttKey || ttKey === '-' || ttBranchByNoTT.has(ttKey)) return;
+    const fk = (tt.noFaktur || '').trim().toLowerCase();
+    const linkedPoso = fk ? penjualanPosoByFaktur.get(fk) : undefined;
+    const branch = resolveExactRecordCabang({
+      posoMw: linkedPoso,
+      cabang: linkedPoso ? undefined : tt.cabang,
+      divisi: tt.divisi,
+    });
+    if (branch) {
+      ttBranchByNoTT.set(ttKey, branch);
+    }
+  });
+
   const resolveDirectBranch = (item: SetoranPengantaranItem): CabangWilayah | null => {
     if (item.isLintasCabang) {
       const penyetor = normalizeCabangWilayah(item.cabangPenyetor);
@@ -160,36 +201,78 @@ function buildPengantaranLookupContext(
     }
 
     const fk = (item.noFaktur || '').trim().toLowerCase();
-    const linkedDlv =
+    const ttKey = (item.noTT || item.noTandaTerima || '').trim().toLowerCase();
+    let linkedDlv =
       (item.deliveryId ? deliveryById.get(item.deliveryId) : undefined) ??
       (fk && fk !== '-' ? deliveryByFaktur.get(fk) : undefined);
-    const linkedPenjualanPoso =
+
+    if (!linkedDlv && Array.isArray(item.noFakturList)) {
+      for (const mf of item.noFakturList) {
+        const mfk = (mf || '').trim().toLowerCase();
+        if (mfk && deliveryByFaktur.has(mfk)) {
+          linkedDlv = deliveryByFaktur.get(mfk);
+          break;
+        }
+      }
+    }
+    if (!linkedDlv && ttKey && ttKey !== '-') {
+      linkedDlv = deliveryByNoTT.get(ttKey);
+    }
+
+    let linkedPenjualanPoso =
       (linkedDlv?.penjualanId ? penjualanPosoById.get(linkedDlv.penjualanId) : undefined) ??
       (fk && fk !== '-' ? penjualanPosoByFaktur.get(fk) : undefined);
 
-    return resolveExactRecordCabang({
+    if (!linkedPenjualanPoso && Array.isArray(item.noFakturList)) {
+      for (const mf of item.noFakturList) {
+        const mfk = (mf || '').trim().toLowerCase();
+        if (mfk && penjualanPosoByFaktur.has(mfk)) {
+          linkedPenjualanPoso = penjualanPosoByFaktur.get(mfk);
+          break;
+        }
+      }
+    }
+
+    const direct = resolveExactRecordCabang({
       posoMw: linkedPenjualanPoso || linkedDlv?.posoMw,
       cabang: linkedPenjualanPoso ? undefined : linkedDlv?.cabang || item.cabang,
       kas: item.kas,
       divisi: item.divisi,
     });
+    if (direct) return direct;
+
+    if (ttKey && ttKey !== '-' && ttBranchByNoTT.has(ttKey)) {
+      return ttBranchByNoTT.get(ttKey)!;
+    }
+    return null;
   };
 
+  const siblingDateByRekapId = new Map<string, string>();
   const siblingDateByTT = new Map<string, string>();
   const siblingDateByRekap = new Map<string, string>();
   const siblingDateByMuatan = new Map<string, string>();
 
+  const siblingBranchByRekapId = new Map<string, CabangWilayah>();
   const siblingBranchByTT = new Map<string, CabangWilayah>();
   const siblingBranchByRekap = new Map<string, CabangWilayah>();
   const siblingBranchByMuatan = new Map<string, CabangWilayah>();
 
   items.forEach((item) => {
     const dateKey = normalizeIsoDate(item.tglSetor);
-    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    const rkIdKey = (
+      item.rekapId ||
+      (item.deliveryId?.startsWith('tt-rekap-sp::') ? item.deliveryId : '')
+    )
+      .trim()
+      .toLowerCase();
+    const ttKey = (item.noTT || item.noTandaTerima || '').trim().toLowerCase();
     const rekapKey = (item.noRekap || '').trim().toLowerCase();
     const muatanKey = makeMuatanSiblingKey(item);
 
     if (dateKey) {
+      if (rkIdKey && (!siblingDateByRekapId.has(rkIdKey) || dateKey > siblingDateByRekapId.get(rkIdKey)!)) {
+        siblingDateByRekapId.set(rkIdKey, dateKey);
+      }
       if (ttKey && ttKey !== '-' && (!siblingDateByTT.has(ttKey) || dateKey > siblingDateByTT.get(ttKey)!)) {
         siblingDateByTT.set(ttKey, dateKey);
       }
@@ -203,6 +286,9 @@ function buildPengantaranLookupContext(
 
     const directBranch = resolveDirectBranch(item);
     if (directBranch) {
+      if (rkIdKey && !siblingBranchByRekapId.has(rkIdKey)) {
+        siblingBranchByRekapId.set(rkIdKey, directBranch);
+      }
       if (ttKey && ttKey !== '-' && !siblingBranchByTT.has(ttKey)) {
         siblingBranchByTT.set(ttKey, directBranch);
       }
@@ -218,7 +304,16 @@ function buildPengantaranLookupContext(
   const getEffectiveTglSetor = (item: SetoranPengantaranItem): string => {
     const own = normalizeIsoDate(item.tglSetor);
     if (own) return own;
-    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    const rkIdKey = (
+      item.rekapId ||
+      (item.deliveryId?.startsWith('tt-rekap-sp::') ? item.deliveryId : '')
+    )
+      .trim()
+      .toLowerCase();
+    if (rkIdKey && siblingDateByRekapId.has(rkIdKey)) {
+      return siblingDateByRekapId.get(rkIdKey)!;
+    }
+    const ttKey = (item.noTT || item.noTandaTerima || '').trim().toLowerCase();
     if (ttKey && ttKey !== '-' && siblingDateByTT.has(ttKey)) {
       return siblingDateByTT.get(ttKey)!;
     }
@@ -233,7 +328,16 @@ function buildPengantaranLookupContext(
   const getEffectiveBranch = (item: SetoranPengantaranItem): CabangWilayah | null => {
     const direct = resolveDirectBranch(item);
     if (direct) return direct;
-    const ttKey = (item.noTandaTerima || '').trim().toLowerCase();
+    const rkIdKey = (
+      item.rekapId ||
+      (item.deliveryId?.startsWith('tt-rekap-sp::') ? item.deliveryId : '')
+    )
+      .trim()
+      .toLowerCase();
+    if (rkIdKey && siblingBranchByRekapId.has(rkIdKey)) {
+      return siblingBranchByRekapId.get(rkIdKey)!;
+    }
+    const ttKey = (item.noTT || item.noTandaTerima || '').trim().toLowerCase();
     if (ttKey && ttKey !== '-' && siblingBranchByTT.has(ttKey)) {
       return siblingBranchByTT.get(ttKey)!;
     }
@@ -251,6 +355,373 @@ function buildPengantaranLookupContext(
   };
 }
 
+/**
+ * Build complete display rows for Laporan Setoran Pengantaran:
+ * - Includes ALL settled rows (Tunai, Transfer, Cek, Pending, Retur, Kredit, Aje).
+ * - For grouped Tanda Terima Rekap rows (`isTTRekapGrouped` / `isRekapGroup` / `rekapId`),
+ *   keeps ALL sibling invoices of the Rekap group together (including 0-slice waterfall siblings
+ *   and any sibling Deliveries from the same muatan) so Jumlah, Saldo, and Faktur Count are 100% intact.
+ * - Keeps legacy per-invoice settled rows strictly filtered by `hasAnyPengantaranSettlement`.
+ */
+function buildSettledPengantaranDisplayRows(params: {
+  allSaved: readonly SetoranPengantaranItem[];
+  deliveries: readonly DeliveryItem[];
+  tandaTerimaList: readonly TandaTerimaItem[];
+  rekapMap: SetoranRekapMap;
+  ctx: ReturnType<typeof buildPengantaranLookupContext>;
+}): DisplaySetoranPengantaranRow[] {
+  const { allSaved, deliveries, tandaTerimaList, rekapMap, ctx } = params;
+  const catalog = buildTandaTerimaRekapCatalog(tandaTerimaList);
+
+  const deliveryMetaById: Record<string, DeliveryItem> = {};
+  const peerFaktursByNoTT = new Map<string, Set<string>>();
+
+  const registerPeer = (noTT: string | undefined, noFaktur: string | undefined, fallbackId: string, list?: string[]) => {
+    const ttKey = normInvoiceKey(noTT);
+    if (!ttKey || ttKey === '-') return;
+    const set = peerFaktursByNoTT.get(ttKey) ?? new Set<string>();
+    const fk = normInvoiceKey(noFaktur) || fallbackId;
+    set.add(fk);
+    if (Array.isArray(list)) {
+      list.forEach((f) => {
+        const nf = normInvoiceKey(f);
+        if (nf) set.add(nf);
+      });
+    }
+    peerFaktursByNoTT.set(ttKey, set);
+  };
+
+  deliveries.forEach((d) => {
+    deliveryMetaById[d.id] = d;
+    if (!isKanvasParentDelivery(d) && !isFakturMenyusulDelivery(d) && !isMergedDelivery(d)) {
+      registerPeer(d.noTandaTerima, d.noFaktur, d.id);
+    }
+  });
+  allSaved.forEach((r) => {
+    const meta = deliveryMetaById[r.deliveryId];
+    registerPeer(meta?.noTandaTerima || r.noTT || r.noTandaTerima, r.noFaktur, r.deliveryId, r.noFakturList);
+  });
+
+  const peerFakturCountByNoTT = new Map<string, number>();
+  peerFaktursByNoTT.forEach((set, k) => peerFakturCountByNoTT.set(k, set.size));
+
+  // Pass 1: Identify every grouped Rekap bucket that has ANY settlement activity
+  interface ActiveGroupedBucketMeta {
+    noTT: string;
+    ttId: string;
+    rekapId: string;
+    tglSetor: string;
+    sampleRow: SetoranPengantaranItem;
+  }
+  const activeGroupedBuckets = new Map<string, ActiveGroupedBucketMeta>();
+  const rowBucketKeyMap = new Map<SetoranPengantaranItem, { bucketKey: string; noTT: string; ttId: string }>();
+
+  for (const row of allSaved) {
+    const meta = deliveryMetaById[row.deliveryId];
+    if (isKanvasParentDelivery(meta) || isFakturMenyusulDelivery(meta) || isMergedDelivery(meta)) {
+      continue;
+    }
+    const docInfo = resolveRekapDocForRow(
+      {
+        deliveryId: row.deliveryId,
+        noTandaTerima: meta?.noTandaTerima || row.noTandaTerima,
+        noTT: row.noTT,
+        tandaTerimaId: meta?.tandaTerimaId,
+        ttId: row.ttId,
+        rekapId: row.rekapId,
+        isRekapGroup: row.isRekapGroup,
+        isTTRekapGrouped: row.isTTRekapGrouped,
+        noFakturList: row.noFakturList,
+        noFaktur: row.noFaktur,
+        noRekap: row.noRekap,
+      },
+      catalog,
+      peerFakturCountByNoTT
+    );
+    if (!docInfo || !docInfo.isRekap) continue;
+
+    const bucketKey = makeRekapPengantaranBucketKey({
+      noTT: docInfo.noTandaTerima,
+      tglMuat: row.tglMuat,
+      pic: row.pic,
+      dTeam: row.dTeam,
+      rit: row.rit,
+    });
+    rowBucketKeyMap.set(row, { bucketKey, noTT: docInfo.noTandaTerima, ttId: docInfo.ttId });
+
+    const isGroupedStyle =
+      row.isTTRekapGrouped === true ||
+      row.isRekapGroup === true ||
+      Boolean(row.rekapId?.trim()) ||
+      row.deliveryId.startsWith('tt-rekap-sp::') ||
+      row.deliveryId.startsWith('rekap_');
+
+    if (isGroupedStyle && hasAnyPengantaranSettlement(row)) {
+      const effSetor = ctx.getEffectiveTglSetor(row);
+      const canonicalRekapId =
+        makeRekapRecordId(row.noRekap || docInfo.noRekap, docInfo.noTandaTerima) ||
+        row.rekapId?.trim() ||
+        `tt-rekap-sp::${bucketKey}`;
+      const existing = activeGroupedBuckets.get(bucketKey);
+      if (!existing) {
+        activeGroupedBuckets.set(bucketKey, {
+          noTT: docInfo.noTandaTerima,
+          ttId: docInfo.ttId,
+          rekapId: canonicalRekapId,
+          tglSetor: effSetor,
+          sampleRow: row,
+        });
+      } else if (effSetor && (!existing.tglSetor || effSetor > existing.tglSetor)) {
+        existing.tglSetor = effSetor;
+      }
+    }
+  }
+
+  // Pass 1B: Activate any canonical `rekap_${noRekap}` saved record from `skppf_setoran_rekap_map`
+  // so Rekap Gabungan rows (PL261203375, PL261203379, PL261203380) ALWAYS appear by noRekap + tglSetor
+  const activeRekapByNoRekapMuatan = new Map<string, ActiveGroupedBucketMeta>();
+  const canonicalFallbackRecords: SetoranRekapRecord[] = [];
+  Object.values(rekapMap).forEach((rec) => {
+    if (!hasAnyPengantaranSettlement(rec)) return;
+    const effSetor = normalizeIsoDate(rec.tglSetor);
+    const noTT = (rec.noTandaTerima || rec.noRekap || '').trim();
+    if (!noTT) return;
+    const bucketKey = makeRekapPengantaranBucketKey({
+      noTT,
+      tglMuat: rec.tglMuat,
+      pic: rec.pic,
+      dTeam: rec.dTeam,
+      rit: rec.rit,
+    });
+    const canonicalRekapId =
+      rec.rekapId || makeRekapRecordId(rec.noRekap, rec.noTandaTerima) || `tt-rekap-sp::${bucketKey}`;
+    const sampleSynthRow: SetoranPengantaranItem = {
+      id: canonicalRekapId,
+      deliveryId: canonicalRekapId,
+      tglSetor: effSetor || rec.tglSetor,
+      tglMuat: rec.tglMuat,
+      pic: rec.pic,
+      dTeam: rec.dTeam,
+      rit: rec.rit,
+      divisi: rec.divisi,
+      noRekap: rec.noRekap,
+      noFaktur: noTT,
+      noTandaTerima: noTT,
+      noTT,
+      ttId: rec.ttId || `tt-doc::${normInvoiceKey(noTT)}`,
+      rekapId: canonicalRekapId,
+      namaToko: rec.namaToko,
+      jumlah: rec.jumlah,
+      pending: rec.pending,
+      retur: rec.retur,
+      kredit: rec.kredit,
+      tunai: rec.tunai,
+      transfer: rec.transfer,
+      cek: rec.cek,
+      aje: rec.aje,
+      kas: rec.kas,
+      ketPending: rec.ketPending,
+      ...(rec.cabang ? { cabang: rec.cabang } : {}),
+      ...(rec.isLintasCabang
+        ? {
+            isLintasCabang: true,
+            cabangAsal: rec.cabangAsal,
+            cabangPenyetor: rec.cabangPenyetor,
+          }
+        : {}),
+      isTTRekapGrouped: true,
+      isRekapGroup: true,
+    };
+
+    const metaEntry: ActiveGroupedBucketMeta = {
+      noTT,
+      ttId: sampleSynthRow.ttId!,
+      rekapId: canonicalRekapId,
+      tglSetor: effSetor,
+      sampleRow: sampleSynthRow,
+    };
+
+    if (!activeGroupedBuckets.has(bucketKey)) {
+      activeGroupedBuckets.set(bucketKey, metaEntry);
+    } else if (effSetor) {
+      const existing = activeGroupedBuckets.get(bucketKey)!;
+      if (!existing.tglSetor || effSetor > existing.tglSetor) {
+        existing.tglSetor = effSetor;
+      }
+    }
+
+    const normRk = normInvoiceKey(rec.noRekap);
+    if (normRk && normRk !== '-') {
+      activeRekapByNoRekapMuatan.set(`${normRk}::${makeRekapMuatanPart(rec)}`, metaEntry);
+    }
+    canonicalFallbackRecords.push(rec);
+  });
+
+  // Pass 2: Collect all settled rows + ALL sibling rows belonging to active grouped Rekap buckets
+  const collectedRows: SetoranPengantaranItem[] = [];
+  const seenDeliveryIds = new Set<string>();
+  const coveredBucketKeys = new Set<string>();
+  const coveredNoRekapMuatan = new Set<string>();
+
+  for (const row of allSaved) {
+    const bucketInfo = rowBucketKeyMap.get(row);
+    const rkMuatanKey = `${normInvoiceKey(row.noRekap)}::${makeRekapMuatanPart(row)}`;
+    const activeMeta =
+      (bucketInfo ? activeGroupedBuckets.get(bucketInfo.bucketKey) : undefined) ??
+      (normInvoiceKey(row.noRekap) && normInvoiceKey(row.noRekap) !== '-'
+        ? activeRekapByNoRekapMuatan.get(rkMuatanKey)
+        : undefined);
+
+    if (activeMeta) {
+      const effSetor =
+        normalizeIsoDate(row.tglSetor) || activeMeta.tglSetor || ctx.getEffectiveTglSetor(row);
+      collectedRows.push({
+        ...row,
+        tglSetor: effSetor || row.tglSetor,
+        noTandaTerima: row.noTandaTerima || activeMeta.noTT,
+        noTT: row.noTT || activeMeta.noTT,
+        ttId: row.ttId || activeMeta.ttId,
+        rekapId: activeMeta.rekapId || row.rekapId,
+        isTTRekapGrouped: true,
+        isRekapGroup: true,
+      });
+      seenDeliveryIds.add(row.deliveryId);
+      if (bucketInfo) coveredBucketKeys.add(bucketInfo.bucketKey);
+      if (normInvoiceKey(row.noRekap) && normInvoiceKey(row.noRekap) !== '-') {
+        coveredNoRekapMuatan.add(rkMuatanKey);
+      }
+      continue;
+    }
+
+    if (!hasAnyPengantaranSettlement(row)) continue;
+    const effSetor = ctx.getEffectiveTglSetor(row);
+    collectedRows.push(
+      effSetor && effSetor !== row.tglSetor ? { ...row, tglSetor: effSetor } : row
+    );
+    seenDeliveryIds.add(row.deliveryId);
+  }
+
+  // Pass 3: If an active grouped Rekap bucket has sibling Delivery rows not yet in skppf_setoran_pengantaran
+  // (e.g. legacy partial/synthetic save or rekapMap-hydrated save), include them as 0-paid siblings so
+  // Jumlah, Saldo, and fakturCount stay 100% intact (then hydrated from rekapMap without double-counting!)
+  if (activeGroupedBuckets.size > 0 || activeRekapByNoRekapMuatan.size > 0) {
+    deliveries.forEach((dlv) => {
+      if (seenDeliveryIds.has(dlv.id)) return;
+      if (isKanvasParentDelivery(dlv) || isFakturMenyusulDelivery(dlv) || isMergedDelivery(dlv)) {
+        return;
+      }
+      const docInfo = resolveRekapDocForRow(
+        {
+          deliveryId: dlv.id,
+          noTandaTerima: dlv.noTandaTerima,
+          tandaTerimaId: dlv.tandaTerimaId,
+          noFaktur: dlv.noFaktur,
+          noRekap: dlv.noRekap,
+        },
+        catalog,
+        peerFakturCountByNoTT
+      );
+      const rkMuatanKey = `${normInvoiceKey(dlv.noRekap)}::${makeRekapMuatanPart(dlv)}`;
+      let activeMeta: ActiveGroupedBucketMeta | undefined;
+      let resolvedBucketKey = '';
+
+      if (docInfo && docInfo.isRekap) {
+        resolvedBucketKey = makeRekapPengantaranBucketKey({
+          noTT: docInfo.noTandaTerima,
+          tglMuat: dlv.tglMuat,
+          pic: dlv.pic,
+          dTeam: dlv.dTeam,
+          rit: dlv.rit,
+        });
+        activeMeta = activeGroupedBuckets.get(resolvedBucketKey);
+      }
+      if (!activeMeta && normInvoiceKey(dlv.noRekap) && normInvoiceKey(dlv.noRekap) !== '-') {
+        activeMeta = activeRekapByNoRekapMuatan.get(rkMuatanKey);
+      }
+      if (!activeMeta) return;
+
+      seenDeliveryIds.add(dlv.id);
+      if (resolvedBucketKey) coveredBucketKeys.add(resolvedBucketKey);
+      if (normInvoiceKey(dlv.noRekap) && normInvoiceKey(dlv.noRekap) !== '-') {
+        coveredNoRekapMuatan.add(rkMuatanKey);
+      }
+      collectedRows.push({
+        id: generateId('sp'),
+        deliveryId: dlv.id,
+        tglSetor: activeMeta.tglSetor,
+        tglMuat: dlv.tglMuat,
+        pic: dlv.pic,
+        dTeam: dlv.dTeam,
+        rit: dlv.rit,
+        divisi: dlv.divisi || activeMeta.sampleRow.divisi || '-',
+        noRekap: dlv.noRekap,
+        noFaktur: dlv.noFaktur,
+        noTandaTerima: activeMeta.noTT,
+        noTT: activeMeta.noTT,
+        ttId: activeMeta.ttId,
+        rekapId: activeMeta.rekapId,
+        namaToko: dlv.namaToko,
+        jumlah: Number(dlv.jumlah) || 0,
+        pending: 0,
+        retur: 0,
+        kredit: 0,
+        tunai: 0,
+        transfer: 0,
+        cek: 0,
+        aje: 0,
+        kas: activeMeta.sampleRow.kas || '',
+        ketPending: '',
+        ...(dlv.cabang || activeMeta.sampleRow.cabang
+          ? { cabang: dlv.cabang || activeMeta.sampleRow.cabang }
+          : {}),
+        ...(activeMeta.sampleRow.isLintasCabang
+          ? {
+              isLintasCabang: true,
+              cabangAsal: activeMeta.sampleRow.cabangAsal,
+              cabangPenyetor: activeMeta.sampleRow.cabangPenyetor,
+            }
+          : {}),
+        isTTRekapGrouped: true,
+        isRekapGroup: true,
+      });
+    });
+  }
+
+  // Pass 4: If a settled canonical `rekap_${noRekap}` record has neither saved member rows nor active Delivery rows
+  // (e.g. archived delivery), still include its canonical 1-row representation so historical Laporan never drops it
+  canonicalFallbackRecords.forEach((rec) => {
+    const noTT = (rec.noTandaTerima || rec.noRekap || '').trim();
+    const bucketKey = makeRekapPengantaranBucketKey({
+      noTT,
+      tglMuat: rec.tglMuat,
+      pic: rec.pic,
+      dTeam: rec.dTeam,
+      rit: rec.rit,
+    });
+    const rkMuatanKey = `${normInvoiceKey(rec.noRekap)}::${makeRekapMuatanPart(rec)}`;
+    if (coveredBucketKeys.has(bucketKey) || coveredNoRekapMuatan.has(rkMuatanKey)) {
+      return;
+    }
+    const metaEntry =
+      activeGroupedBuckets.get(bucketKey) ?? activeRekapByNoRekapMuatan.get(rkMuatanKey);
+    if (!metaEntry) return;
+    coveredBucketKeys.add(bucketKey);
+    coveredNoRekapMuatan.add(rkMuatanKey);
+    collectedRows.push(metaEntry.sampleRow);
+  });
+
+  const { displayRows } = buildDisplaySetoranPengantaranRows({
+    rawRows: collectedRows,
+    deliveryMetaById,
+    savedRowIds: new Set(collectedRows.map((r) => r.deliveryId)),
+    tandaTerimaList,
+    allSavedSetoran: allSaved,
+    rekapMap,
+  });
+
+  return displayRows.filter((row) => hasAnyPengantaranSettlement(row));
+}
+
 export function LaporanSetoranPengantaranModule() {
   const {
     canEditOperational,
@@ -262,9 +733,15 @@ export function LaporanSetoranPengantaranModule() {
   const [allStoredItems, setAllStoredItems] = useState<SetoranPengantaranItem[]>(() =>
     loadSetoranPengantaranFromStorage()
   );
+  const [savedRekapMap, setSavedRekapMap] = useState<SetoranRekapMap>(() =>
+    loadSetoranRekapMapFromStorage()
+  );
   const [deliveryList, setDeliveryList] = useState<DeliveryItem[]>(() => loadDeliveryFromStorage());
   const [penjualanList, setPenjualanList] = useState<PenjualanItem[]>(() =>
     loadPenjualanFromStorage()
+  );
+  const [tandaTerimaList, setTandaTerimaList] = useState<TandaTerimaItem[]>(() =>
+    loadTandaTerimaFromStorage()
   );
   const [masterKas, setMasterKas] = useState<string[]>(() => loadMasterKas());
   const [divisiDefaultKasMap, setDivisiDefaultKasMap] = useState<DivisiDefaultKasMap>(() =>
@@ -287,13 +764,25 @@ export function LaporanSetoranPengantaranModule() {
   const [isEditing, setIsEditing] = useState<boolean>(false);
   const [draftRows, setDraftRows] = useState<DisplaySetoranPengantaranRow[]>([]);
   const [deletedDeliveryIds, setDeletedDeliveryIds] = useState<string[]>([]);
+  const [deletedRekapTargets, setDeletedRekapTargets] = useState<
+    Array<{
+      rekapId?: string;
+      noRekap?: string;
+      tglMuat?: string;
+      pic?: string;
+      dTeam?: string;
+      rit?: string;
+    }>
+  >([]);
   const [smartTunaiIds, setSmartTunaiIds] = useState<Set<string>>(() => new Set());
   const [manualKasIds, setManualKasIds] = useState<Set<string>>(() => new Set());
 
   const handleSilentRefresh = useCallback(() => {
     setAllStoredItems(loadSetoranPengantaranFromStorage());
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
     setDeliveryList(loadDeliveryFromStorage());
     setPenjualanList(loadPenjualanFromStorage());
+    setTandaTerimaList(loadTandaTerimaFromStorage());
     setMasterKas(loadMasterKas());
     setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
   }, []);
@@ -334,13 +823,13 @@ export function LaporanSetoranPengantaranModule() {
   );
 
   const reportContext = useMemo(
-    () => buildPengantaranLookupContext(allStoredItems, deliveryList, penjualanList),
-    [allStoredItems, deliveryList, penjualanList]
+    () => buildPengantaranLookupContext(allStoredItems, deliveryList, penjualanList, tandaTerimaList),
+    [allStoredItems, deliveryList, penjualanList, tandaTerimaList]
   );
 
   const isSetoranInAllowedScope = useCallback(
     (
-      item: SetoranPengantaranItem,
+      item: DisplaySetoranPengantaranRow,
       ctx: ReturnType<typeof buildPengantaranLookupContext> = reportContext
     ) => {
       if (allowedOperationalBranches.length >= 2) return true;
@@ -355,18 +844,29 @@ export function LaporanSetoranPengantaranModule() {
         return true;
       }
       const resolvedBranch = ctx.getEffectiveBranch(item);
-      return isExactBranchMatch(resolvedBranch, allowedOperationalBranches);
+      if (isExactBranchMatch(resolvedBranch, allowedOperationalBranches)) {
+        return true;
+      }
+      if (item.memberRows && item.memberRows.length > 0) {
+        return item.memberRows.some((m) =>
+          isExactBranchMatch(ctx.getEffectiveBranch(m), allowedOperationalBranches)
+        );
+      }
+      return false;
     },
     [allowedOperationalBranches, allowedKasSet, reportContext]
   );
 
-  const scopedStoredItems = useMemo(
-    () =>
-      allStoredItems.filter(
-        (item) => hasAnyPengantaranSettlement(item) && isSetoranInAllowedScope(item, reportContext)
-      ),
-    [allStoredItems, isSetoranInAllowedScope, reportContext]
-  );
+  const scopedStoredItems = useMemo(() => {
+    const allDisplay = buildSettledPengantaranDisplayRows({
+      allSaved: allStoredItems,
+      deliveries: deliveryList,
+      tandaTerimaList,
+      rekapMap: savedRekapMap,
+      ctx: reportContext,
+    });
+    return allDisplay.filter((item) => isSetoranInAllowedScope(item, reportContext));
+  }, [allStoredItems, deliveryList, tandaTerimaList, savedRekapMap, isSetoranInAllowedScope, reportContext]);
 
   // Cascading / Dependent Filter Options mengikuti rentang Tgl Setor / Tgl Muat & pilihan induk
   const { picOptions, dTeamOptions, ritOptions, divisiOptions } = useMemo(() => {
@@ -510,18 +1010,35 @@ export function LaporanSetoranPengantaranModule() {
 
   const handleSearch = () => {
     const latestData = loadSetoranPengantaranFromStorage();
+    const latestRekapMap = loadSetoranRekapMapFromStorage();
     const latestDeliveries = loadDeliveryFromStorage();
     const latestPenjualan = loadPenjualanFromStorage();
+    const latestTandaTerima = loadTandaTerimaFromStorage();
     setAllStoredItems(latestData);
+    setSavedRekapMap(latestRekapMap);
     setDeliveryList(latestDeliveries);
     setPenjualanList(latestPenjualan);
+    setTandaTerimaList(latestTandaTerima);
 
-    const freshCtx = buildPengantaranLookupContext(latestData, latestDeliveries, latestPenjualan);
+    const freshCtx = buildPengantaranLookupContext(
+      latestData,
+      latestDeliveries,
+      latestPenjualan,
+      latestTandaTerima
+    );
 
-    const filtered: SetoranPengantaranItem[] = [];
-    latestData.forEach((row) => {
-      // Tampilkan seluruh jenis penyelesaian (Tunai, Transfer, Cek, Pending, Retur, Kredit, maupun Aje)
-      if (!hasAnyPengantaranSettlement(row)) return;
+    // Group Tanda Terima Rekap secara utuh (seluruh faktur anggota ikut tergabung tanpa terpotong),
+    // lalu filter berdasarkan cabang, Tgl Setor, Tgl Muat, PIC, D Team, Rit, dan Divisi
+    const allSettledDisplayRows = buildSettledPengantaranDisplayRows({
+      allSaved: latestData,
+      deliveries: latestDeliveries,
+      tandaTerimaList: latestTandaTerima,
+      rekapMap: latestRekapMap,
+      ctx: freshCtx,
+    });
+
+    const displayRows: DisplaySetoranPengantaranRow[] = [];
+    allSettledDisplayRows.forEach((row) => {
       if (!isSetoranInAllowedScope(row, freshCtx)) return;
 
       const effSetor = freshCtx.getEffectiveTglSetor(row);
@@ -547,32 +1064,18 @@ export function LaporanSetoranPengantaranModule() {
         return;
       }
 
-      filtered.push(
+      displayRows.push(
         effSetor && effSetor !== row.tglSetor ? { ...row, tglSetor: effSetor } : row
       );
-    });
-
-    const deliveryMetaById: Record<string, DeliveryItem> = {};
-    latestDeliveries.forEach((d) => {
-      deliveryMetaById[d.id] = d;
-    });
-    const tandaTerimaList = loadTandaTerimaFromStorage();
-
-    // Group Tanda Terima Rekap (baru & lama belum dilunasi per faktur) menjadi 1 baris per No TT,
-    // lalu urutkan menaik berdasarkan No Rekap & No Faktur
-    const { displayRows } = buildDisplaySetoranPengantaranRows({
-      rawRows: filtered,
-      deliveryMetaById,
-      savedRowIds: new Set(filtered.map((r) => r.deliveryId)),
-      tandaTerimaList,
     });
 
     setIsEditing(false);
     setDraftRows([]);
     setDeletedDeliveryIds([]);
+    setDeletedRekapTargets([]);
     setSmartTunaiIds(new Set());
     setManualKasIds(new Set());
-    setRows(displayRows);
+    setRows(sortByNoRekapAndNoFaktur(displayRows));
     setAppliedMeta({
       tglSetorStart,
       tglSetorEnd,
@@ -640,6 +1143,7 @@ export function LaporanSetoranPengantaranModule() {
     setDivisiDefaultKasMap(loadDivisiDefaultKasMap());
     setDraftRows(rows.map((r) => ({ ...r })));
     setDeletedDeliveryIds([]);
+    setDeletedRekapTargets([]);
     setSmartTunaiIds(new Set());
     setManualKasIds(new Set());
     setIsEditing(true);
@@ -648,6 +1152,7 @@ export function LaporanSetoranPengantaranModule() {
   const handleCancelEdit = () => {
     setDraftRows([]);
     setDeletedDeliveryIds([]);
+    setDeletedRekapTargets([]);
     setSmartTunaiIds(new Set());
     setManualKasIds(new Set());
     setIsEditing(false);
@@ -673,6 +1178,8 @@ export function LaporanSetoranPengantaranModule() {
     // For 1-row Tanda Terima Rekap groups, distribute exact values back into all member delivery rows.
     const deletedSet = new Set(canDeleteData ? deletedDeliveryIds : []);
     const updatedByDeliveryId = new Map<string, SetoranPengantaranItem>();
+    const replacedRekapIds = new Set<string>();
+    const rekapRecordsToUpsert: SetoranRekapRecord[] = [];
     const syncedDisplayRows: DisplaySetoranPengantaranRow[] = sanitizedDisplayRows.map((item) => {
       if (item.isTTRekapGroup && item.memberRows && item.memberRows.length > 0) {
         const distributed = distributeSetoranPengantaranToMembers(
@@ -685,13 +1192,40 @@ export function LaporanSetoranPengantaranModule() {
             rit: item.rit,
           }
         );
+        const firstChild = distributed[0];
+        const canonicalRekapId =
+          makeRekapRecordId(item.noRekap, item.noTT || item.noTandaTerima || item.noFaktur) ||
+          firstChild?.rekapId ||
+          item.rekapId ||
+          item.deliveryId;
+        if (canonicalRekapId) replacedRekapIds.add(canonicalRekapId.toLowerCase());
+        if (firstChild?.rekapId) replacedRekapIds.add(firstChild.rekapId.toLowerCase());
+        if (item.rekapId) replacedRekapIds.add(item.rekapId.toLowerCase());
+        if (item.deliveryId.startsWith('tt-rekap-sp::') || item.deliveryId.startsWith('rekap_')) {
+          replacedRekapIds.add(item.deliveryId.toLowerCase());
+        }
         distributed.forEach((child) => {
           updatedByDeliveryId.set(child.deliveryId, child);
         });
-        return {
+        const syncedRow: DisplaySetoranPengantaranRow = {
           ...item,
+          isTTRekapGrouped: true,
+          isRekapGroup: true,
+          rekapId: canonicalRekapId,
+          ttId: firstChild?.ttId || item.ttId,
+          noTT: firstChild?.noTT || item.noTT || item.noTandaTerima,
+          noTandaTerima: firstChild?.noTandaTerima || item.noTandaTerima || item.noTT,
           memberRows: distributed,
         };
+        rekapRecordsToUpsert.push(
+          buildSetoranRekapRecordFromDisplayRow(syncedRow, item.tglSetor || getTodayISO(), {
+            tglMuat: item.tglMuat,
+            pic: item.pic,
+            dTeam: item.dTeam,
+            rit: item.rit,
+          })
+        );
+        return syncedRow;
       }
       const {
         isTTRekapGroup: _g,
@@ -709,7 +1243,21 @@ export function LaporanSetoranPengantaranModule() {
     const latestStored = loadSetoranPengantaranFromStorage();
     const merged: SetoranPengantaranItem[] = [];
     latestStored.forEach((existing) => {
-      if (deletedSet.has(existing.deliveryId)) return;
+      if (
+        deletedSet.has(existing.deliveryId) ||
+        (existing.rekapId && deletedSet.has(existing.rekapId))
+      ) {
+        return;
+      }
+      // Clean up any stale standalone synthetic Rekap doc once member rows are updated
+      if (
+        (existing.deliveryId.startsWith('tt-rekap-sp::') ||
+          existing.deliveryId.startsWith('rekap_')) &&
+        (replacedRekapIds.has(existing.deliveryId.toLowerCase()) ||
+          (existing.rekapId && replacedRekapIds.has(existing.rekapId.toLowerCase())))
+      ) {
+        return;
+      }
       const replacement = updatedByDeliveryId.get(existing.deliveryId);
       if (replacement) {
         merged.push(replacement);
@@ -722,6 +1270,24 @@ export function LaporanSetoranPengantaranModule() {
     updatedByDeliveryId.forEach((item) => merged.push(item));
 
     saveSetoranPengantaranToStorage(merged);
+    if (rekapRecordsToUpsert.length > 0) {
+      upsertSetoranRekapRecords(rekapRecordsToUpsert);
+    }
+    if (canDeleteData && deletedRekapTargets.length > 0) {
+      deletedRekapTargets.forEach((t) => {
+        deleteSetoranRekapRecords({
+          rekapIds: t.rekapId ? [t.rekapId] : [],
+          noRekaps: t.noRekap ? [t.noRekap] : [],
+          muatan: {
+            tglMuat: t.tglMuat,
+            pic: t.pic,
+            dTeam: t.dTeam,
+            rit: t.rit,
+          },
+        });
+      });
+    }
+    flushSetoranPengantaranToCloud();
     syncDeliveryStatusesFromSetoran(merged);
     diffAndLogRecordList({
       modul: 'Setoran Pengantaran',
@@ -737,9 +1303,11 @@ export function LaporanSetoranPengantaranModule() {
         `Setoran pengantaran dihapus via Laporan (Tgl Setor: ${formatDateDDMMYYYY(r.tglSetor)}; PIC: ${r.pic})`,
     });
     setAllStoredItems(merged);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
     setRows(syncedDisplayRows);
     setDraftRows([]);
     setDeletedDeliveryIds([]);
+    setDeletedRekapTargets([]);
     setSmartTunaiIds(new Set());
     setManualKasIds(new Set());
     setIsEditing(false);
@@ -978,10 +1546,33 @@ export function LaporanSetoranPengantaranModule() {
   const handleDeleteDraftRow = (deliveryId: string) => {
     if (!canDeleteData) return;
     const target = draftRows.find((row) => row.deliveryId === deliveryId);
-    const idsToDelete =
-      target?.isTTRekapGroup && target.memberDeliveryIds && target.memberDeliveryIds.length > 0
-        ? target.memberDeliveryIds
-        : [deliveryId];
+    const idSet = new Set<string>([deliveryId]);
+    if (target?.rekapId) idSet.add(target.rekapId);
+    const canonicalRekapId = target
+      ? makeRekapRecordId(
+          target.noRekap,
+          target.noTT || target.noTandaTerima || target.noFaktur
+        )
+      : '';
+    if (canonicalRekapId) idSet.add(canonicalRekapId);
+    if (target?.isTTRekapGroup && target.memberDeliveryIds && target.memberDeliveryIds.length > 0) {
+      target.memberDeliveryIds.forEach((id) => idSet.add(id));
+    }
+    const idsToDelete = Array.from(idSet);
+
+    if (target?.isTTRekapGroup) {
+      setDeletedRekapTargets((prev) => [
+        ...prev,
+        {
+          rekapId: canonicalRekapId || target.rekapId,
+          noRekap: target.noRekap,
+          tglMuat: target.tglMuat,
+          pic: target.pic,
+          dTeam: target.dTeam,
+          rit: target.rit,
+        },
+      ]);
+    }
 
     setDraftRows((prev) => prev.filter((row) => row.deliveryId !== deliveryId));
     setDeletedDeliveryIds((prev) => {

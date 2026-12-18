@@ -23,13 +23,15 @@ import { loadPenjualanFromStorage, PENJUALAN_STORAGE_KEY } from '../../data/penj
 import {
   deleteSetoranPengantaranByMuatanGroup,
   loadSetoranPengantaranFromStorage,
+  loadSetoranRekapMapFromStorage,
   SETORAN_PENGANTARAN_STORAGE_KEY,
+  SETORAN_REKAP_MAP_STORAGE_KEY,
 } from '../../data/setoranPengantaranStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
 import { recordAuditLog } from '../../services/auditLogService';
 import { DeliveryItem } from '../../types/delivery';
 import { PenjualanItem } from '../../types/penjualan';
-import { SetoranPengantaranItem } from '../../types/setoranPengantaran';
+import { SetoranPengantaranItem, SetoranRekapMap } from '../../types/setoranPengantaran';
 import { formatCabangShortLabel } from '../../utils/branchAccess';
 import { syncDeliveryStatusesFromSetoran } from '../../utils/deliveryPendingSync';
 import { exportSetoranMuatanPreviewToExcel } from '../../utils/excelExports';
@@ -93,6 +95,9 @@ export function SetoranPengantaranModule({
       return map;
     }
   );
+  const [savedRekapMap, setSavedRekapMap] = useState<SetoranRekapMap>(() =>
+    loadSetoranRekapMapFromStorage()
+  );
 
   const divisiLookup = useMemo(
     () => createPenjualanDivisiLookup(penjualanList),
@@ -139,6 +144,7 @@ export function SetoranPengantaranModule({
       freshMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(freshMap);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
   }, []);
 
   // Silent background refresh agar update dari PC/cabang lain tidak pernah mereset panel atau form aktif
@@ -148,14 +154,22 @@ export function SetoranPengantaranModule({
       DELIVERY_STORAGE_KEY,
       PENJUALAN_STORAGE_KEY,
       SETORAN_PENGANTARAN_STORAGE_KEY,
+      SETORAN_REKAP_MAP_STORAGE_KEY,
     ],
     onSilentRefresh: refreshBackgroundData,
   });
 
-  // All grouped muatan summaries — recalculated in real time whenever savedSetoranMap or penjualanList changes
+  // All grouped muatan summaries — recalculated in real time whenever savedSetoranMap, savedRekapMap, or penjualanList changes
   const allMuatanSummaries = useMemo(
-    () => buildSetoranMuatanSummaries(deliveryList, savedSetoranMap, divisiLookup, penjualanList),
-    [deliveryList, savedSetoranMap, divisiLookup, penjualanList]
+    () =>
+      buildSetoranMuatanSummaries(
+        deliveryList,
+        savedSetoranMap,
+        divisiLookup,
+        penjualanList,
+        savedRekapMap
+      ),
+    [deliveryList, savedSetoranMap, divisiLookup, penjualanList, savedRekapMap]
   );
 
   // Isolasi cabang (Poso PS vs Morowali MW) + Jembatan Lintas Cabang opsional
@@ -399,6 +413,7 @@ export function SetoranPengantaranModule({
       freshMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(freshMap);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
     setAppliedFilters({ ...draftFilters });
     setCurrentPage(1);
   };
@@ -425,6 +440,7 @@ export function SetoranPengantaranModule({
       nextMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(nextMap);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
     setDeliveryList(loadDeliveryFromStorage());
     triggerNotice(
       `Setoran ${savedCount} faktur berhasil disimpan — rekap muatan & status Delivery otomatis diperbarui.`
@@ -437,6 +453,7 @@ export function SetoranPengantaranModule({
       nextMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(nextMap);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
     setDeliveryList(loadDeliveryFromStorage());
     triggerNotice(message);
   };
@@ -458,6 +475,7 @@ export function SetoranPengantaranModule({
       freshMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(freshMap);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
     setDetailSyncVersion((v) => v + 1);
     triggerNotice(message);
   };
@@ -476,6 +494,7 @@ export function SetoranPengantaranModule({
       nextMap.set(item.deliveryId, item);
     });
     setSavedSetoranMap(nextMap);
+    setSavedRekapMap(loadSetoranRekapMapFromStorage());
 
     if (selectedGroupKey === confirmDeleteMuatan.groupKey) {
       setDetailSyncVersion((v) => v + 1);

@@ -427,7 +427,7 @@ export function exportSetoranPengantaranToExcel(
     ...sortedRows.map((r) => [
       r.divisi,
       r.noRekap,
-      r.noFaktur,
+      r.isRekapGroup || r.isTTRekapGrouped ? r.noTandaTerima || r.noTT || r.noFaktur : r.noFaktur,
       r.namaToko,
       toCleanNumber(r.jumlah),
       toCleanNumber(r.pending),
@@ -671,7 +671,7 @@ export function exportLaporanSetoranPengantaranToExcel(
     ...sortedRows.map((r) => [
       r.divisi,
       r.noRekap,
-      r.noFaktur,
+      r.isRekapGroup || r.isTTRekapGrouped ? r.noTandaTerima || r.noTT || r.noFaktur : r.noFaktur,
       r.namaToko,
       toCleanNumber(r.jumlah),
       toCleanNumber(r.pending),

@@ -42,9 +42,15 @@ import {
 import { loadPenjualanFromStorage, PENJUALAN_STORAGE_KEY } from '../../data/penjualanStorage';
 import {
   deleteSetoranPengantaranByDeliveryIds,
+  deleteSetoranRekapRecords,
+  flushSetoranPengantaranToCloud,
   loadSetoranPengantaranFromStorage,
+  loadSetoranRekapMapFromStorage,
+  makeRekapRecordId,
   SETORAN_PENGANTARAN_STORAGE_KEY,
+  SETORAN_REKAP_MAP_STORAGE_KEY,
   upsertSetoranPengantaranRows,
+  upsertSetoranRekapRecords,
 } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
@@ -61,6 +67,7 @@ import {
   computeSetoranSaldo,
   SetoranNumericField,
   SetoranPengantaranItem,
+  SetoranRekapRecord,
 } from '../../types/setoranPengantaran';
 import {
   filterAllowedKasOptions,
@@ -92,6 +99,8 @@ import {
 import { sortByNoRekapAndNoFaktur } from '../../utils/sortSetoran';
 import {
   buildDisplaySetoranPengantaranRows,
+  buildSavedSetoranLookupIndex,
+  buildSetoranRekapRecordFromDisplayRow,
   DisplaySetoranPengantaranRow,
   distributeSetoranPengantaranToMembers,
 } from '../../utils/tandaTerimaRekapSetoran';
@@ -215,6 +224,7 @@ export function SetoranDetailPanel({
       Boolean(linkTargetDelivery),
     watchKeys: [
       SETORAN_PENGANTARAN_STORAGE_KEY,
+      SETORAN_REKAP_MAP_STORAGE_KEY,
       DELIVERY_STORAGE_KEY,
       PENJUALAN_STORAGE_KEY,
       MASTER_KAS_STORAGE_KEY,
@@ -440,10 +450,7 @@ export function SetoranDetailPanel({
     markSynced();
 
     const savedList = loadSetoranPengantaranFromStorage();
-    const latestSaved = new Map<string, SetoranPengantaranItem>();
-    savedList.forEach((item) => {
-      latestSaved.set(item.deliveryId, item);
-    });
+    const savedIndex = buildSavedSetoranLookupIndex(savedList);
 
     const latestDeliveries = loadDeliveryFromStorage();
     const nextSavedIds = new Set<string>();
@@ -474,8 +481,16 @@ export function SetoranDetailPanel({
 
     const nextDeliveryMeta: Record<string, DeliveryItem> = {};
     const activeTglSetor = tglSetor || getTodayISO();
+    const usedSavedDeliveryIds = new Set<string>();
     const mergedRows: SetoranPengantaranItem[] = matchedDeliveries.map((dlv) => {
-      const saved = latestSaved.get(dlv.id);
+      const candidateSaved = savedIndex.findForDelivery(dlv);
+      const saved =
+        candidateSaved && !usedSavedDeliveryIds.has(candidateSaved.deliveryId)
+          ? candidateSaved
+          : undefined;
+      if (saved) {
+        usedSavedDeliveryIds.add(saved.deliveryId);
+      }
       const divisi = resolveDeliveryDivisi(dlv, divisiLookup);
       nextTglFakturMap[dlv.id] = dlv.tglFaktur || '';
       nextDeliveryMeta[dlv.id] = dlv;
@@ -484,11 +499,13 @@ export function SetoranDetailPanel({
         nextSavedIds.add(dlv.id);
         return {
           ...saved,
+          deliveryId: dlv.id,
           tglSetor: saved.tglSetor || activeTglSetor,
           divisi,
           noRekap: dlv.noRekap,
           noFaktur: dlv.noFaktur,
-          noTandaTerima: saved.noTandaTerima || dlv.noTandaTerima,
+          noTandaTerima: saved.noTandaTerima || saved.noTT || dlv.noTandaTerima,
+          noTT: saved.noTT || saved.noTandaTerima || dlv.noTandaTerima,
           namaToko: dlv.namaToko,
           jumlah: Number(dlv.jumlah) || 0,
           tglMuat: dlv.tglMuat,
@@ -510,6 +527,7 @@ export function SetoranDetailPanel({
         noRekap: dlv.noRekap,
         noFaktur: dlv.noFaktur,
         noTandaTerima: dlv.noTandaTerima,
+        noTT: dlv.noTandaTerima,
         namaToko: dlv.namaToko,
         jumlah: Number(dlv.jumlah) || 0,
         pending: 0,
@@ -529,6 +547,8 @@ export function SetoranDetailPanel({
       deliveryMetaById: nextDeliveryMeta,
       savedRowIds: nextSavedIds,
       tandaTerimaList: loadTandaTerimaFromStorage(),
+      allSavedSetoran: savedList,
+      rekapMap: loadSetoranRekapMapFromStorage(),
     });
 
     setSavedRowIds(displaySavedIds);
@@ -717,6 +737,8 @@ export function SetoranDetailPanel({
   const handleSaveEdit = () => {
     const fallbackDate = tglSetor || getTodayISO();
     const rowsToPersist: SetoranPengantaranItem[] = [];
+    const rekapRecordsToPersist: SetoranRekapRecord[] = [];
+    const rekapNoRekapsToClear: string[] = [];
     const persistedDisplayIds = new Set<string>();
     const persistedDisplayRows: DisplaySetoranPengantaranRow[] = [];
 
@@ -785,9 +807,11 @@ export function SetoranDetailPanel({
         aje !== 0 ||
         cleanKas !== '' ||
         cleanKetPending !== '';
+      const hasSavedMatch =
+        savedRowIds.has(row.deliveryId) ||
+        Boolean(row.memberDeliveryIds?.some((id) => savedRowIds.has(id)));
       const shouldPersist =
-        hasAnyValue ||
-        (savedRowIds.has(row.deliveryId) && !resetDeliveryIds.has(row.deliveryId));
+        hasAnyValue || (hasSavedMatch && !resetDeliveryIds.has(row.deliveryId));
 
       if (row.isTTRekapGroup && row.memberRows && row.memberRows.length > 0) {
         const distributedMembers = distributeSetoranPengantaranToMembers(
@@ -795,15 +819,36 @@ export function SetoranDetailPanel({
           fallbackDate,
           selectedMuatan
         );
+        const firstDistributed = distributedMembers[0];
+        const canonicalRekapId =
+          makeRekapRecordId(
+            sanitizedRow.noRekap,
+            sanitizedRow.noTT || sanitizedRow.noTandaTerima || sanitizedRow.noFaktur
+          ) ||
+          firstDistributed?.rekapId ||
+          sanitizedRow.rekapId ||
+          sanitizedRow.deliveryId;
         const syncedGroupRow: DisplaySetoranPengantaranRow = {
           ...sanitizedRow,
           isTTRekapGrouped: true,
+          isRekapGroup: true,
+          rekapId: canonicalRekapId,
+          ttId: firstDistributed?.ttId || sanitizedRow.ttId,
+          noTT: firstDistributed?.noTT || sanitizedRow.noTT || sanitizedRow.noTandaTerima,
+          noTandaTerima:
+            firstDistributed?.noTandaTerima || sanitizedRow.noTandaTerima || sanitizedRow.noTT,
           memberRows: distributedMembers,
         };
         if (shouldPersist) {
           rowsToPersist.push(...distributedMembers);
+          rekapRecordsToPersist.push(
+            buildSetoranRekapRecordFromDisplayRow(syncedGroupRow, fallbackDate, selectedMuatan)
+          );
           persistedDisplayIds.add(row.deliveryId);
+          persistedDisplayIds.add(canonicalRekapId);
           persistedDisplayRows.push(syncedGroupRow);
+        } else if (resetDeliveryIds.has(row.deliveryId) && sanitizedRow.noRekap?.trim()) {
+          rekapNoRekapsToClear.push(sanitizedRow.noRekap.trim());
         }
         return syncedGroupRow;
       }
@@ -832,7 +877,14 @@ export function SetoranDetailPanel({
           kas: sanitizedRow.kas,
           ketPending: sanitizedRow.ketPending,
           ...(sanitizedRow.noTandaTerima ? { noTandaTerima: sanitizedRow.noTandaTerima } : {}),
+          ...(sanitizedRow.noTT ? { noTT: sanitizedRow.noTT } : {}),
+          ...(sanitizedRow.ttId ? { ttId: sanitizedRow.ttId } : {}),
+          ...(sanitizedRow.rekapId ? { rekapId: sanitizedRow.rekapId } : {}),
           ...(sanitizedRow.isTTRekapGrouped ? { isTTRekapGrouped: true } : {}),
+          ...(sanitizedRow.isRekapGroup ? { isRekapGroup: true } : {}),
+          ...(sanitizedRow.noFakturList && sanitizedRow.noFakturList.length > 0
+            ? { noFakturList: sanitizedRow.noFakturList }
+            : {}),
           ...(sanitizedRow.import_batch_id ? { import_batch_id: sanitizedRow.import_batch_id } : {}),
           ...(sanitizedRow.cabang ? { cabang: sanitizedRow.cabang } : {}),
           ...(sanitizedRow.isLintasCabang ? { isLintasCabang: true } : {}),
@@ -876,6 +928,19 @@ export function SetoranDetailPanel({
       rowsToPersist.length > 0
         ? upsertSetoranPengantaranRows(rowsToPersist)
         : loadSetoranPengantaranFromStorage();
+
+    if (rekapRecordsToPersist.length > 0) {
+      upsertSetoranRekapRecords(rekapRecordsToPersist);
+    }
+    if (rekapNoRekapsToClear.length > 0) {
+      deleteSetoranRekapRecords({
+        noRekaps: rekapNoRekapsToClear,
+        muatan: selectedMuatan,
+      });
+    }
+    if (rowsToPersist.length > 0 || rekapRecordsToPersist.length > 0 || rekapNoRekapsToClear.length > 0) {
+      flushSetoranPengantaranToCloud();
+    }
 
     if (persistedDisplayRows.length > 0) {
       diffAndLogRecordList({
@@ -923,12 +988,45 @@ export function SetoranDetailPanel({
 
   const handleResetRowSetoran = (targetRow: DisplaySetoranPengantaranRow) => {
     if (!canDeleteData) return;
-    const idsToDelete =
-      targetRow.isTTRekapGroup && targetRow.memberDeliveryIds?.length
-        ? targetRow.memberDeliveryIds
-        : [targetRow.deliveryId];
-    const { remaining } = deleteSetoranPengantaranByDeliveryIds(idsToDelete);
+    const idSet = new Set<string>([targetRow.deliveryId]);
+    const rekapIds: string[] = [];
+    const noRekaps: string[] = [];
+    if (targetRow.rekapId) {
+      idSet.add(targetRow.rekapId);
+      rekapIds.push(targetRow.rekapId);
+    }
+    const canonicalRekapId = makeRekapRecordId(
+      targetRow.noRekap,
+      targetRow.noTT || targetRow.noTandaTerima || targetRow.noFaktur
+    );
+    if (canonicalRekapId) {
+      idSet.add(canonicalRekapId);
+      rekapIds.push(canonicalRekapId);
+    }
+    if (targetRow.isTTRekapGroup && targetRow.noRekap?.trim() && targetRow.noRekap.trim() !== '-') {
+      noRekaps.push(targetRow.noRekap.trim());
+    }
+    if (targetRow.isTTRekapGroup && targetRow.memberDeliveryIds?.length) {
+      targetRow.memberDeliveryIds.forEach((id) => idSet.add(id));
+    }
+    const idsToDelete = Array.from(idSet);
+    const { remaining } = deleteSetoranPengantaranByDeliveryIds(idsToDelete, {
+      rekapIds,
+      noRekaps,
+      muatan: {
+        tglMuat: targetRow.tglMuat || selectedMuatan.tglMuat,
+        pic: targetRow.pic || selectedMuatan.pic,
+        dTeam: targetRow.dTeam || selectedMuatan.dTeam,
+        rit: targetRow.rit || selectedMuatan.rit,
+      },
+    });
+    flushSetoranPengantaranToCloud();
     syncDeliveryStatusesFromSetoran(remaining);
+
+    // Sync edit baseline so re-entering values after reset never triggers a false save conflict
+    idsToDelete.forEach((id) => {
+      editBaselineRef.current.set(id, 'NONE');
+    });
 
     const zeroedMemberRows = targetRow.memberRows?.map((m) => ({
       ...m,
@@ -965,12 +1063,12 @@ export function SetoranDetailPanel({
     );
     setSavedRowIds((prev) => {
       const next = new Set(prev);
-      next.delete(targetRow.deliveryId);
+      idsToDelete.forEach((id) => next.delete(id));
       return next;
     });
     setResetDeliveryIds((prev) => {
       const next = new Set(prev);
-      next.add(targetRow.deliveryId);
+      idsToDelete.forEach((id) => next.add(id));
       return next;
     });
     setSmartTunaiIds((prev) => {
@@ -997,27 +1095,34 @@ export function SetoranDetailPanel({
     ]
       .filter(Boolean)
       .join('; ');
+    const memberCount = targetRow.memberDeliveryIds?.length || targetRow.fakturCount || 1;
     void recordAuditLog({
       modul: 'Setoran Pengantaran',
       aksi: 'HAPUS',
       referensi: targetRow.isTTRekapGroup
-        ? `${targetRow.noTandaTerima || targetRow.noFaktur} (${targetRow.fakturCount || idsToDelete.length} Faktur Rekap · ${targetRow.namaToko})`
+        ? `${targetRow.noTandaTerima || targetRow.noFaktur} (${memberCount} Faktur Rekap · ${targetRow.namaToko})`
         : `${targetRow.noFaktur} (${targetRow.namaToko})`,
       ringkasanPerubahan: `Setoran direset ke 0${prevDetails ? ` (Sebelumnya: ${prevDetails})` : ''}`,
     });
 
     const msg = targetRow.isTTRekapGroup
-      ? `Setoran Tanda Terima Rekap ${targetRow.noTandaTerima || targetRow.noFaktur} (${idsToDelete.length} faktur) dihapus & direset ke 0 (Saldo kembali Rp ${formatNominal(targetRow.jumlah)}).`
+      ? `Setoran Tanda Terima Rekap ${targetRow.noTandaTerima || targetRow.noFaktur} (${memberCount} faktur) dihapus & direset ke 0 (Saldo kembali Rp ${formatNominal(targetRow.jumlah)}).`
       : `Setoran faktur ${targetRow.noFaktur} dihapus & direset ke 0 (Saldo kembali Rp ${formatNominal(targetRow.jumlah)}).`;
     triggerLocalNotice(msg);
     onSetoranDeleted?.(remaining, msg);
   };
 
   const markRowModified = (deliveryId: string) => {
+    const matched = draftRows.find((r) => r.deliveryId === deliveryId);
+    const idsToClear = [deliveryId];
+    if (matched?.rekapId) idsToClear.push(matched.rekapId);
+    if (matched?.memberDeliveryIds?.length) {
+      idsToClear.push(...matched.memberDeliveryIds);
+    }
     setResetDeliveryIds((prev) => {
-      if (!prev.has(deliveryId)) return prev;
+      if (!idsToClear.some((id) => prev.has(id))) return prev;
       const next = new Set(prev);
-      next.delete(deliveryId);
+      idsToClear.forEach((id) => next.delete(id));
       return next;
     });
   };

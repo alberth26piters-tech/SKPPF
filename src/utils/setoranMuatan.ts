@@ -1,13 +1,18 @@
 import { CabangWilayah } from '../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import {
+  loadSetoranRekapMapFromStorage,
+  makeRekapMuatanPart,
+  makeRekapRecordId,
+} from '../data/setoranPengantaranStorage';
+import {
   DeliveryItem,
   isFakturMenyusulDelivery,
   isKanvasParentDelivery,
   isMergedDelivery,
 } from '../types/delivery';
 import { PenjualanItem } from '../types/penjualan';
-import { SetoranPengantaranItem } from '../types/setoranPengantaran';
+import { SetoranPengantaranItem, SetoranRekapMap } from '../types/setoranPengantaran';
 import { inferStrictDivisiCabang, resolveRecordCabang } from './branchAccess';
 import { formatDeliverySjWithBarang } from './fakturMenyusulSync';
 import {
@@ -17,6 +22,7 @@ import {
   makeKanvasGroupKey,
   makeKanvasVirtualDeliveryId,
 } from './kanvasSync';
+import { buildSavedSetoranLookupIndex } from './tandaTerimaRekapSetoran';
 
 export type SetoranMuatanStatus = 'Selesai' | 'Selesai (Ada Pending)' | 'Belum Selesai';
 
@@ -125,13 +131,19 @@ export function buildSetoranMuatanSummaries(
   deliveryList: DeliveryItem[],
   savedSetoranMap: Map<string, SetoranPengantaranItem>,
   divisiLookup: PenjualanDivisiLookup,
-  penjualanListArg?: PenjualanItem[]
+  penjualanListArg?: PenjualanItem[],
+  rekapMapArg?: SetoranRekapMap
 ): SetoranMuatanSummary[] {
   const groups = new Map<string, SetoranMuatanSummary>();
+  const allSavedList = Array.from(savedSetoranMap.values());
+  const savedIndex = buildSavedSetoranLookupIndex(allSavedList);
+  const effectiveRekapMap = rekapMapArg ?? loadSetoranRekapMapFromStorage();
+  const matchedSavedDeliveryIds = new Set<string>();
+  const matchedRekapKeys = new Set<string>();
   const hasKanvas = deliveryList.some((d) => isKanvasParentDelivery(d));
   const penjualanList = penjualanListArg ?? loadPenjualanFromStorage();
   const savedByRekapFaktur = hasKanvas
-    ? buildSavedSetoranRekapFakturMap(savedSetoranMap.values())
+    ? buildSavedSetoranRekapFakturMap(allSavedList)
     : undefined;
 
   const penjualanPosoById = new Map<string, string>();
@@ -260,7 +272,36 @@ export function buildSetoranMuatanSummaries(
       return;
     }
 
-    const saved = savedSetoranMap.get(dlv.id);
+    const candidateSaved = savedIndex.findForDelivery(dlv);
+    const saved =
+      candidateSaved && !matchedSavedDeliveryIds.has(candidateSaved.deliveryId)
+        ? candidateSaved
+        : undefined;
+    if (saved) {
+      matchedSavedDeliveryIds.add(saved.deliveryId);
+      const hasActivity =
+        (Number(saved.pending) || 0) !== 0 ||
+        (Number(saved.retur) || 0) !== 0 ||
+        (Number(saved.kredit) || 0) !== 0 ||
+        (Number(saved.tunai) || 0) !== 0 ||
+        (Number(saved.transfer) || 0) !== 0 ||
+        (Number(saved.cek) || 0) !== 0 ||
+        (Number(saved.aje) || 0) !== 0;
+      if (hasActivity) {
+        const muatanPart = makeRekapMuatanPart({ tglMuat, pic, dTeam, rit });
+        if (saved.rekapId?.trim()) {
+          matchedRekapKeys.add(saved.rekapId.trim().toLowerCase());
+          matchedRekapKeys.add(`${saved.rekapId.trim().toLowerCase()}::${muatanPart}`);
+        }
+        const canonId = makeRekapRecordId(
+          dlv.noRekap || saved.noRekap,
+          dlv.noTandaTerima || saved.noTT || saved.noTandaTerima
+        );
+        if (canonId) {
+          matchedRekapKeys.add(`${canonId.toLowerCase()}::${muatanPart}`);
+        }
+      }
+    }
     const dlvCabang = resolveDlvCabang(dlv, divisi, saved);
     const key = makeMuatanGroupKey(tglMuat, pic, dTeam, rit, divisi);
     let entry = groups.get(key);
@@ -343,6 +384,92 @@ export function buildSetoranMuatanSummaries(
       if (saved.tglSetor && saved.tglSetor > entry.latestTglSetor) {
         entry.latestTglSetor = saved.tglSetor;
       }
+    }
+  });
+
+  // Fallback 1: Hydrate any canonical `rekap_${noRekap}` saved record whose member rows weren't matched individually
+  Object.values(effectiveRekapMap).forEach((rec) => {
+    const recTotal =
+      (Number(rec.pending) || 0) +
+      (Number(rec.retur) || 0) +
+      (Number(rec.kredit) || 0) +
+      (Number(rec.tunai) || 0) +
+      (Number(rec.transfer) || 0) +
+      (Number(rec.cek) || 0) +
+      Math.abs(Number(rec.aje) || 0);
+    if (recTotal === 0) return;
+
+    const muatanPart = makeRekapMuatanPart(rec);
+    const canonId = (
+      rec.rekapId || makeRekapRecordId(rec.noRekap, rec.noTandaTerima)
+    ).toLowerCase();
+    const scopedKey = `${canonId}::${muatanPart}`;
+    if (matchedRekapKeys.has(scopedKey)) return;
+
+    const key = makeMuatanGroupKey(
+      rec.tglMuat || '',
+      rec.pic || '-',
+      rec.dTeam || '-',
+      rec.rit || '-',
+      rec.divisi || '-'
+    );
+    const entry = groups.get(key);
+    if (!entry) return;
+
+    matchedRekapKeys.add(scopedKey);
+    if (rec.isLintasCabang) entry.hasLintasCabang = true;
+    entry.savedSetoranCount += Math.max(1, Number(rec.fakturCount) || 1);
+    entry.pending += Number(rec.pending) || 0;
+    entry.retur += Number(rec.retur) || 0;
+    entry.kredit += Number(rec.kredit) || 0;
+    entry.tunai += Number(rec.tunai) || 0;
+    entry.transfer += Number(rec.transfer) || 0;
+    entry.cek += Number(rec.cek) || 0;
+    entry.aje += Number(rec.aje) || 0;
+    if (rec.tglSetor && rec.tglSetor > entry.latestTglSetor) {
+      entry.latestTglSetor = rec.tglSetor;
+    }
+  });
+
+  // Fallback 2: Any legacy standalone `tt-rekap-sp::...` / `rekap_...` saved doc whose members weren't matched
+  allSavedList.forEach((sp) => {
+    const isSynth =
+      sp.deliveryId?.startsWith('tt-rekap-sp::') || sp.deliveryId?.startsWith('rekap_');
+    if (!isSynth) return;
+    if (matchedSavedDeliveryIds.has(sp.deliveryId)) return;
+    const muatanPart = makeRekapMuatanPart(sp);
+    const rkKey = (sp.rekapId || sp.deliveryId).trim().toLowerCase();
+    const canonId = makeRekapRecordId(sp.noRekap, sp.noTT || sp.noTandaTerima).toLowerCase();
+    if (
+      matchedRekapKeys.has(rkKey) ||
+      matchedRekapKeys.has(`${rkKey}::${muatanPart}`) ||
+      (canonId && matchedRekapKeys.has(`${canonId}::${muatanPart}`))
+    ) {
+      return;
+    }
+    const key = makeMuatanGroupKey(
+      sp.tglMuat || '',
+      sp.pic || '-',
+      sp.dTeam || '-',
+      sp.rit || '-',
+      sp.divisi || '-'
+    );
+    const entry = groups.get(key);
+    if (!entry) return;
+    matchedSavedDeliveryIds.add(sp.deliveryId);
+    matchedRekapKeys.add(rkKey);
+    if (canonId) matchedRekapKeys.add(`${canonId}::${muatanPart}`);
+    if (sp.isLintasCabang) entry.hasLintasCabang = true;
+    entry.savedSetoranCount += 1;
+    entry.pending += Number(sp.pending) || 0;
+    entry.retur += Number(sp.retur) || 0;
+    entry.kredit += Number(sp.kredit) || 0;
+    entry.tunai += Number(sp.tunai) || 0;
+    entry.transfer += Number(sp.transfer) || 0;
+    entry.cek += Number(sp.cek) || 0;
+    entry.aje += Number(sp.aje) || 0;
+    if (sp.tglSetor && sp.tglSetor > entry.latestTglSetor) {
+      entry.latestTglSetor = sp.tglSetor;
     }
   });
 
