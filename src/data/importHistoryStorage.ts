@@ -14,6 +14,7 @@ import {
   loadSetoranPengantaranFromStorage,
   saveSetoranPengantaranToStorage,
 } from './setoranPengantaranStorage';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import {
   commitVerifiedImportToFirestore,
   notifySkppfStorageChange,
@@ -96,7 +97,7 @@ function normalizeImportHistoryRecord(raw: unknown): ImportHistoryRecord | null 
 
 export function loadImportHistory(): ImportHistoryRecord[] {
   try {
-    const raw = localStorage.getItem(IMPORT_HISTORY_STORAGE_KEY);
+    const raw = appStorageGetRaw(IMPORT_HISTORY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -113,10 +114,10 @@ export function loadImportHistory(): ImportHistoryRecord[] {
 
 export function saveImportHistory(records: ImportHistoryRecord[]): void {
   try {
-    localStorage.setItem(IMPORT_HISTORY_STORAGE_KEY, JSON.stringify(records));
+    appStorageSetRaw(IMPORT_HISTORY_STORAGE_KEY, JSON.stringify(records));
     notifySkppfStorageChange(IMPORT_HISTORY_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
@@ -1044,7 +1045,7 @@ export async function reimportMissingRowsForBatch(params: {
 
 function readStorageArray(storageKey: string): Array<Record<string, unknown>> {
   try {
-    const raw = localStorage.getItem(storageKey);
+    const raw = appStorageGetRaw(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
@@ -1055,10 +1056,10 @@ function readStorageArray(storageKey: string): Array<Record<string, unknown>> {
 
 function writeStorageArray(storageKey: string, items: unknown[]): void {
   try {
-    localStorage.setItem(storageKey, JSON.stringify(items));
+    appStorageSetRaw(storageKey, JSON.stringify(items));
     notifySkppfStorageChange(storageKey);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 

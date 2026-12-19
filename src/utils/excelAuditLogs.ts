@@ -1,4 +1,5 @@
 import { AuditLogRecord } from '../types/auditLog';
+import { appStorageGetRaw } from '../services/appStorage';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
 import { exportStyledExcel } from './excelStyled';
 import { formatDateDDMMYYYY, formatDateTimeID, getTodayISO } from './format';
@@ -26,7 +27,7 @@ function safeExcelText(raw: string): string {
 
 function getCompanyName(): string {
   try {
-    const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+    const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
     return saved && saved.trim() ? saved.trim() : DEFAULT_COMPANY_NAME;
   } catch {
     return DEFAULT_COMPANY_NAME;

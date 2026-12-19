@@ -11,11 +11,10 @@ import {
   flushMultipleSkppfStorageKeys,
   getAuthoritativeLocalValue,
   notifySkppfStorageChange,
-  reclaimLocalStorageQuota,
   sanitizeForFirestore,
   setAuthoritativeLocalValue,
 } from '../services/firestoreSync';
-import { idbSetValue } from '../services/localIdbStore';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { normalizeDateISO } from '../utils/format';
 
 export { SETORAN_PENGANTARAN_STORAGE_KEY, SETORAN_REKAP_MAP_STORAGE_KEY };
@@ -195,7 +194,7 @@ export function loadSetoranPengantaranFromStorage(): SetoranPengantaranItem[] {
   }
 
   try {
-    const raw = localStorage.getItem(SETORAN_PENGANTARAN_STORAGE_KEY);
+    const raw = appStorageGetRaw(SETORAN_PENGANTARAN_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as SetoranPengantaranItem[]) : [];
@@ -242,52 +241,17 @@ export function saveSetoranPengantaranToStorageVerified(
     };
   }
 
-  let persistedToLocalStorage = false;
-  try {
-    localStorage.setItem(SETORAN_PENGANTARAN_STORAGE_KEY, serialized);
-    persistedToLocalStorage = true;
-  } catch {
-    // Attempt 1: Reclaim space from rolled-back / old import history snapshots
-    reclaimLocalStorageQuota();
-    try {
-      localStorage.setItem(SETORAN_PENGANTARAN_STORAGE_KEY, serialized);
-      persistedToLocalStorage = true;
-    } catch {
-      // Attempt 2: Strip any remaining optional noFakturList arrays and retry
-      try {
-        const ultraLean = cleanItems.map(({ noFakturList: _drop, ...rest }) => rest);
-        localStorage.setItem(SETORAN_PENGANTARAN_STORAGE_KEY, JSON.stringify(ultraLean));
-        setAuthoritativeLocalValue(SETORAN_PENGANTARAN_STORAGE_KEY, ultraLean);
-        cleanItems = ultraLean;
-        persistedToLocalStorage = true;
-      } catch {
-        persistedToLocalStorage = false;
-      }
-    }
-  }
-
-  // Mirror durably to IndexedDB so browser reloads keep the full dataset even under localStorage quota pressure
+  const persisted = appStorageSetRaw(SETORAN_PENGANTARAN_STORAGE_KEY, serialized);
   const hasIdb = typeof indexedDB !== 'undefined';
-  if (hasIdb) {
-    void idbSetValue(SETORAN_PENGANTARAN_STORAGE_KEY, cleanItems);
-  }
 
   // Queue Firestore sync (reads directly from authoritativeLocalValues)
   notifySkppfStorageChange(SETORAN_PENGANTARAN_STORAGE_KEY);
 
-  const ok = persistedToLocalStorage || hasIdb;
   return {
-    ok,
+    ok: persisted,
     data: cleanItems,
-    persistedToLocalStorage,
+    persistedToLocalStorage: persisted,
     mirroredToIdb: hasIdb,
-    ...(!persistedToLocalStorage
-      ? {
-          errorMessage: hasIdb
-            ? undefined
-            : 'Penyimpanan lokal browser penuh (QuotaExceeded) dan IndexedDB tidak tersedia. Hapus riwayat import lama terlebih dahulu.',
-        }
-      : {}),
   };
 }
 
@@ -302,7 +266,7 @@ export function loadSetoranRekapMapFromStorage(): SetoranRekapMap {
   }
 
   try {
-    const raw = localStorage.getItem(SETORAN_REKAP_MAP_STORAGE_KEY);
+    const raw = appStorageGetRaw(SETORAN_REKAP_MAP_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -339,38 +303,16 @@ export function saveSetoranRekapMapToStorageVerified(
 
   setAuthoritativeLocalValue(SETORAN_REKAP_MAP_STORAGE_KEY, cleanMap);
 
-  let persistedToLocalStorage = false;
-  try {
-    localStorage.setItem(SETORAN_REKAP_MAP_STORAGE_KEY, JSON.stringify(cleanMap));
-    persistedToLocalStorage = true;
-  } catch {
-    reclaimLocalStorageQuota();
-    try {
-      localStorage.setItem(SETORAN_REKAP_MAP_STORAGE_KEY, JSON.stringify(cleanMap));
-      persistedToLocalStorage = true;
-    } catch {
-      persistedToLocalStorage = false;
-    }
-  }
-
+  const persisted = appStorageSetRaw(SETORAN_REKAP_MAP_STORAGE_KEY, JSON.stringify(cleanMap));
   const hasIdb = typeof indexedDB !== 'undefined';
-  if (hasIdb) {
-    void idbSetValue(SETORAN_REKAP_MAP_STORAGE_KEY, cleanMap);
-  }
 
   notifySkppfStorageChange(SETORAN_REKAP_MAP_STORAGE_KEY);
 
   return {
-    ok: persistedToLocalStorage || hasIdb,
+    ok: persisted,
     data: cleanMap,
-    persistedToLocalStorage,
+    persistedToLocalStorage: persisted,
     mirroredToIdb: hasIdb,
-    ...(!persistedToLocalStorage && !hasIdb
-      ? {
-          errorMessage:
-            'Penyimpanan lokal browser penuh (QuotaExceeded) saat menyimpan Rekap Setoran.',
-        }
-      : {}),
   };
 }
 

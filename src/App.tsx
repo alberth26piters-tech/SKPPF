@@ -29,6 +29,12 @@ import { UserManagementModule } from './modules/users/UserManagementModule';
 import { canAccessMenu, MenuKey } from './types/navigation';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from './types/penjualan';
 import {
+  appStorageGetRaw,
+  appStorageSetRaw,
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+} from './services/appStorage';
+import {
   CLOUD_SYNC_EVENT_NAME,
   notifySkppfStorageChange,
 } from './services/firestoreSync';
@@ -37,7 +43,7 @@ const SIDEBAR_COLLAPSED_STORAGE_KEY = 'skppf_sidebar_collapsed';
 
 function loadCompanyName(): string {
   try {
-    const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+    const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
     if (saved && saved.trim()) {
       return saved.trim();
     }
@@ -49,7 +55,7 @@ function loadCompanyName(): string {
 
 function loadSidebarCollapsed(): boolean {
   try {
-    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true';
+    return safeLocalStorageGet(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true';
   } catch {
     return false;
   }
@@ -82,11 +88,7 @@ export default function App() {
   }, [companyName]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(isSidebarCollapsed));
-    } catch {
-      // Ignore storage errors cleanly
-    }
+    safeLocalStorageSet(SIDEBAR_COLLAPSED_STORAGE_KEY, String(isSidebarCollapsed));
   }, [isSidebarCollapsed]);
 
   // Keyboard shortcut: Ctrl+B (or Cmd+B on macOS) to toggle sidebar
@@ -143,7 +145,7 @@ export default function App() {
     if (!canEditOperational) return;
     setCompanyName(newName);
     try {
-      localStorage.setItem(COMPANY_NAME_STORAGE_KEY, newName);
+      appStorageSetRaw(COMPANY_NAME_STORAGE_KEY, newName);
       notifySkppfStorageChange(COMPANY_NAME_STORAGE_KEY);
     } catch {
       // Ignore storage errors cleanly

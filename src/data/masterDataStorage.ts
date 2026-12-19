@@ -1,3 +1,4 @@
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 export type CabangWilayah = 'PS' | 'MW';
@@ -64,7 +65,7 @@ export function inferDefaultWilayahForKas(kasName: string | undefined | null): C
 export function loadKasWilayahMap(masterKas?: readonly string[]): KasWilayahMap {
   const clean: KasWilayahMap = {};
   try {
-    const raw = localStorage.getItem(MASTER_KAS_WILAYAH_STORAGE_KEY);
+    const raw = appStorageGetRaw(MASTER_KAS_WILAYAH_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -107,10 +108,10 @@ export function saveKasWilayahMap(map: KasWilayahMap): void {
         clean[kasKey] = v;
       }
     }
-    localStorage.setItem(MASTER_KAS_WILAYAH_STORAGE_KEY, JSON.stringify(clean));
+    appStorageSetRaw(MASTER_KAS_WILAYAH_STORAGE_KEY, JSON.stringify(clean));
     notifySkppfStorageChange(MASTER_KAS_WILAYAH_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
@@ -134,9 +135,9 @@ export function getWilayahForKas(
 
 export function loadMasterDivisi(): string[] {
   try {
-    const raw = localStorage.getItem(MASTER_DIVISI_STORAGE_KEY);
+    const raw = appStorageGetRaw(MASTER_DIVISI_STORAGE_KEY);
     if (raw === null) {
-      localStorage.setItem(MASTER_DIVISI_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_DIVISI));
+      appStorageSetRaw(MASTER_DIVISI_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_DIVISI));
       return [...DEFAULT_MASTER_DIVISI];
     }
     const parsed = JSON.parse(raw);
@@ -151,10 +152,10 @@ export function loadMasterDivisi(): string[] {
 
 export function saveMasterDivisi(list: string[]): void {
   try {
-    localStorage.setItem(MASTER_DIVISI_STORAGE_KEY, JSON.stringify(list));
+    appStorageSetRaw(MASTER_DIVISI_STORAGE_KEY, JSON.stringify(list));
     notifySkppfStorageChange(MASTER_DIVISI_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
@@ -194,9 +195,9 @@ export function addMissingDivisiToMaster(divisiValues: string[]): string[] {
 
 export function loadMasterKas(): string[] {
   try {
-    const raw = localStorage.getItem(MASTER_KAS_STORAGE_KEY);
+    const raw = appStorageGetRaw(MASTER_KAS_STORAGE_KEY);
     if (raw === null) {
-      localStorage.setItem(MASTER_KAS_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_KAS));
+      appStorageSetRaw(MASTER_KAS_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_KAS));
       return [...DEFAULT_MASTER_KAS];
     }
     const parsed = JSON.parse(raw);
@@ -211,10 +212,10 @@ export function loadMasterKas(): string[] {
 
 export function saveMasterKas(list: string[]): void {
   try {
-    localStorage.setItem(MASTER_KAS_STORAGE_KEY, JSON.stringify(list));
+    appStorageSetRaw(MASTER_KAS_STORAGE_KEY, JSON.stringify(list));
     notifySkppfStorageChange(MASTER_KAS_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
@@ -253,7 +254,7 @@ function normalizeDefaultKasEntry(
 
 export function loadDivisiDefaultKasMap(): DivisiDefaultKasMap {
   try {
-    const raw = localStorage.getItem(MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY);
+    const raw = appStorageGetRaw(MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -288,10 +289,10 @@ export function saveDivisiDefaultKasMap(map: DivisiDefaultKasMap): void {
         clean[divKey] = entry;
       }
     }
-    localStorage.setItem(MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY, JSON.stringify(clean));
+    appStorageSetRaw(MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY, JSON.stringify(clean));
     notifySkppfStorageChange(MASTER_DIVISI_DEFAULT_KAS_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 

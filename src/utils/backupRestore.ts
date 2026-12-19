@@ -32,6 +32,16 @@ import {
 } from './laporanLK';
 import { FIREBASE_CONFIG_STORAGE_KEY } from '../firebase';
 import {
+  appStorageEstimateBytes,
+  appStorageGetRaw,
+  appStorageKeys,
+  appStorageRemove,
+  appStorageSetRaw,
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+} from '../services/appStorage';
+import {
+  clearAuthoritativeLocalValue,
   LAST_SYNC_AT_STORAGE_KEY,
   notifyMultipleSkppfStorageChanges,
   SYNC_CHUNK_HASHES_STORAGE_KEY,
@@ -135,18 +145,18 @@ function safeParseStorageValue(key: string, raw: string): unknown {
 }
 
 /**
- * Collect all skppf_* keys currently stored in localStorage into a structured map.
+ * Collect all skppf_* keys currently stored in IndexedDB/appStorage into a structured map.
  */
 export function collectLiveSkppfData(): Record<string, unknown> {
   const data: Record<string, unknown> = {};
 
   try {
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i);
+    const keys = appStorageKeys('skppf_');
+    for (const key of keys) {
       if (!key || !key.startsWith('skppf_') || LOCAL_ONLY_SKPPF_KEYS.has(key)) continue;
       if (FORBIDDEN_KEYS.has(key)) continue;
 
-      const raw = localStorage.getItem(key);
+      const raw = appStorageGetRaw(key);
       if (raw === null) continue;
       data[key] = safeParseStorageValue(key, raw);
     }
@@ -286,21 +296,10 @@ export function computeModuleStats(data: Record<string, unknown>): {
 }
 
 /**
- * Estimate total byte size of all skppf_* keys currently in localStorage.
+ * Estimate total byte size of all skppf_* keys currently stored in IndexedDB/appStorage.
  */
 export function estimateSkppfStorageBytes(): number {
-  let bytes = 0;
-  try {
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const key = localStorage.key(i);
-      if (!key || !key.startsWith('skppf_')) continue;
-      const val = localStorage.getItem(key) ?? '';
-      bytes += (key.length + val.length) * 2;
-    }
-  } catch {
-    return 0;
-  }
-  return bytes;
+  return appStorageEstimateBytes('skppf_');
 }
 
 export function formatStorageSize(bytes: number): string {
@@ -312,7 +311,7 @@ export function formatStorageSize(bytes: number): string {
 
 export function getLastBackupTimestamp(): string | null {
   try {
-    const raw = localStorage.getItem(LAST_BACKUP_STORAGE_KEY);
+    const raw = safeLocalStorageGet(LAST_BACKUP_STORAGE_KEY);
     return raw && raw.trim() ? raw.trim() : null;
   } catch {
     return null;
@@ -320,11 +319,7 @@ export function getLastBackupTimestamp(): string | null {
 }
 
 export function saveLastBackupTimestamp(isoDate: string): void {
-  try {
-    localStorage.setItem(LAST_BACKUP_STORAGE_KEY, isoDate);
-  } catch {
-    // Ignore storage quota errors
-  }
+  safeLocalStorageSet(LAST_BACKUP_STORAGE_KEY, isoDate);
 }
 
 export function getBackupReminderStatus(lastBackupIso: string | null): {
@@ -577,15 +572,16 @@ function getRecordFingerprint(storageKey: string, item: unknown): string | null 
 }
 
 function writeStorageValue(key: string, value: unknown): void {
+  clearAuthoritativeLocalValue(key);
   if (typeof value === 'string') {
-    localStorage.setItem(key, value);
+    appStorageSetRaw(key, value);
   } else {
-    localStorage.setItem(key, JSON.stringify(value));
+    appStorageSetRaw(key, JSON.stringify(value));
   }
 }
 
 /**
- * Restore backup payload into localStorage using either Full Replace or Merge mode.
+ * Restore backup payload into IndexedDB/appStorage using either Full Replace or Merge mode.
  */
 export function executeRestoreBackup(
   payload: BackupPayload,
@@ -596,14 +592,13 @@ export function executeRestoreBackup(
 
   if (mode === 'replace') {
     // 1. Remove all existing skppf_* keys except local-only metadata (last backup & firebase config)
-    const keysToRemove: string[] = [];
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('skppf_') && !LOCAL_ONLY_SKPPF_KEYS.has(k)) {
-        keysToRemove.push(k);
-      }
-    }
-    keysToRemove.forEach((k) => localStorage.removeItem(k));
+    const keysToRemove = appStorageKeys('skppf_').filter(
+      (k) => k.startsWith('skppf_') && !LOCAL_ONLY_SKPPF_KEYS.has(k)
+    );
+    keysToRemove.forEach((k) => {
+      clearAuthoritativeLocalValue(k);
+      appStorageRemove(k);
+    });
 
     // 2. Write every valid skppf_* key from backup
     for (const [key, value] of Object.entries(payload.data)) {
@@ -616,7 +611,7 @@ export function executeRestoreBackup(
 
     // 3. Ensure Penjualan is explicitly [] if absent so dummy seed data never regenerates
     if (!(PENJUALAN_STORAGE_KEY in payload.data)) {
-      localStorage.setItem(PENJUALAN_STORAGE_KEY, JSON.stringify([]));
+      appStorageSetRaw(PENJUALAN_STORAGE_KEY, JSON.stringify([]));
     }
 
     notifyMultipleSkppfStorageChanges([...SYNCED_SKPPF_KEYS]);
@@ -710,9 +705,9 @@ export function executeRestoreBackup(
 
     // Case D: Scalar string settings (only populate if currently empty)
     if (typeof incomingValue === 'string') {
-      const currentRaw = localStorage.getItem(key);
+      const currentRaw = appStorageGetRaw(key);
       if (!currentRaw || !currentRaw.trim()) {
-        localStorage.setItem(key, incomingValue);
+        appStorageSetRaw(key, incomingValue);
         keysProcessed += 1;
       }
     }
@@ -749,19 +744,21 @@ export function resetAllDatabaseData(options?: { resetMasterAndCompany?: boolean
   ];
 
   emptyArrayKeys.forEach((key) => {
-    localStorage.setItem(key, JSON.stringify([]));
+    clearAuthoritativeLocalValue(key);
+    appStorageSetRaw(key, JSON.stringify([]));
   });
 
   emptyRecordKeys.forEach((key) => {
-    localStorage.setItem(key, JSON.stringify({}));
+    clearAuthoritativeLocalValue(key);
+    appStorageSetRaw(key, JSON.stringify({}));
   });
 
-  localStorage.removeItem(CUTOFF_AUDIT_DATE_STORAGE_KEY);
+  appStorageRemove(CUTOFF_AUDIT_DATE_STORAGE_KEY);
 
   if (resetMaster) {
-    localStorage.setItem(MASTER_DIVISI_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_DIVISI));
-    localStorage.setItem(MASTER_KAS_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_KAS));
-    localStorage.setItem(COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME);
+    appStorageSetRaw(MASTER_DIVISI_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_DIVISI));
+    appStorageSetRaw(MASTER_KAS_STORAGE_KEY, JSON.stringify(DEFAULT_MASTER_KAS));
+    appStorageSetRaw(COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME);
   }
 
   notifyMultipleSkppfStorageChanges([...SYNCED_SKPPF_KEYS]);

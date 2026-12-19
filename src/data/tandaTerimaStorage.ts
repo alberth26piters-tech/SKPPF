@@ -11,11 +11,12 @@ import {
   SETORAN_PENAGIHAN_STORAGE_KEY,
   SetoranPenagihanItem,
 } from '../types/setoranPenagihan';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 export function loadTandaTerimaFromStorage(): TandaTerimaItem[] {
   try {
-    const raw = localStorage.getItem(TANDA_TERIMA_STORAGE_KEY);
+    const raw = appStorageGetRaw(TANDA_TERIMA_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -26,16 +27,16 @@ export function loadTandaTerimaFromStorage(): TandaTerimaItem[] {
 
 export function saveTandaTerimaToStorage(items: TandaTerimaItem[]): void {
   try {
-    localStorage.setItem(TANDA_TERIMA_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(TANDA_TERIMA_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(TANDA_TERIMA_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
 function safeReadArray<T>(key: string): T[] {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = appStorageGetRaw(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as T[]) : [];
@@ -133,7 +134,7 @@ export function syncTandaTerimaStoreNamesToDownstream(
     });
 
     if (deliveryChanged) {
-      localStorage.setItem(DELIVERY_STORAGE_KEY, JSON.stringify(nextDeliveries));
+      appStorageSetRaw(DELIVERY_STORAGE_KEY, JSON.stringify(nextDeliveries));
       notifySkppfStorageChange(DELIVERY_STORAGE_KEY);
     }
 
@@ -151,7 +152,7 @@ export function syncTandaTerimaStoreNamesToDownstream(
       return sp;
     });
     if (spChanged) {
-      localStorage.setItem(SETORAN_PENGANTARAN_STORAGE_KEY, JSON.stringify(nextSetoran));
+      appStorageSetRaw(SETORAN_PENGANTARAN_STORAGE_KEY, JSON.stringify(nextSetoran));
       notifySkppfStorageChange(SETORAN_PENGANTARAN_STORAGE_KEY);
     }
 
@@ -167,7 +168,7 @@ export function syncTandaTerimaStoreNamesToDownstream(
       return spn;
     });
     if (spnChanged) {
-      localStorage.setItem(SETORAN_PENAGIHAN_STORAGE_KEY, JSON.stringify(nextPenagihan));
+      appStorageSetRaw(SETORAN_PENAGIHAN_STORAGE_KEY, JSON.stringify(nextPenagihan));
       notifySkppfStorageChange(SETORAN_PENAGIHAN_STORAGE_KEY);
     }
   } catch {

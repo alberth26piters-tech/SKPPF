@@ -1,4 +1,5 @@
 import { loadAuditNotesMap, loadCutoffAuditDate } from '../data/auditStorage';
+import { appStorageGetRaw } from '../services/appStorage';
 import { loadDeliveryFromStorage } from '../data/deliveryStorage';
 import { loadFakturPendingStatusMap } from '../data/fakturPendingStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
@@ -116,7 +117,7 @@ function formatSequenceNumber(prefix: string, num: number, width: number): strin
 
 export function loadOpeningPendingRaw(): OpeningPendingRaw[] {
   try {
-    const raw = localStorage.getItem(FAKTUR_PENDING_AWAL_STORAGE_KEY);
+    const raw = appStorageGetRaw(FAKTUR_PENDING_AWAL_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -150,7 +151,7 @@ export function loadOpeningPendingRaw(): OpeningPendingRaw[] {
 
 export function loadOpeningKreditRaw(): OpeningKreditRaw[] {
   try {
-    const raw = localStorage.getItem(LIST_KREDIT_AWAL_STORAGE_KEY);
+    const raw = appStorageGetRaw(LIST_KREDIT_AWAL_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];

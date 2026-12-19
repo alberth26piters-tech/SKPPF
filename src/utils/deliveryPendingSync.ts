@@ -1,4 +1,5 @@
 import { loadDeliveryFromStorage, saveDeliveryToStorage } from '../data/deliveryStorage';
+import { appStorageGetRaw } from '../services/appStorage';
 import { loadFakturPendingStatusMap } from '../data/fakturPendingStorage';
 import { loadOpeningPendingItems, OpeningPendingItem } from '../data/openingBalanceStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
@@ -104,7 +105,7 @@ export function loadReturFullLookup(): ReturFullLookup {
   const byFaktur = new Set<string>();
   const byPenjualanId = new Set<string>();
   try {
-    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const raw = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (!raw) return { byFaktur, byPenjualanId };
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return { byFaktur, byPenjualanId };
@@ -1048,7 +1049,7 @@ export function buildResolvedFakturPendingRows(params?: {
   // Step 3: Emit resolved 'Selesai / Lunas (Retur Full)' rows for Setoran Pending invoices
   // whose sp.pending was zeroed out automatically upon saving Retur Full.
   try {
-    const rawRetur = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const rawRetur = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (rawRetur) {
       const parsedRetur = JSON.parse(rawRetur);
       if (Array.isArray(parsedRetur)) {

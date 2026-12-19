@@ -7,8 +7,13 @@ import {
   initializeFirestore,
   memoryLocalCache,
   persistentLocalCache,
-  persistentMultipleTabManager,
+  persistentSingleTabManager,
 } from 'firebase/firestore';
+import {
+  purgeStaleFirestoreLocalStorageKeys,
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+} from './services/appStorage';
 
 export interface FirebaseProjectConfig {
   apiKey: string;
@@ -58,7 +63,7 @@ function isValidFirebaseConfig(raw: unknown): raw is FirebaseProjectConfig {
  */
 export function loadAndSyncFirebaseConfig(): FirebaseProjectConfig {
   try {
-    const raw = localStorage.getItem(FIREBASE_CONFIG_STORAGE_KEY);
+    const raw = safeLocalStorageGet(FIREBASE_CONFIG_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
       if (
@@ -75,12 +80,12 @@ export function loadAndSyncFirebaseConfig(): FirebaseProjectConfig {
           appId: parsed.appId.trim(),
         };
         if ('firestoreDatabaseId' in (parsed as unknown as Record<string, unknown>)) {
-          localStorage.setItem(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(cleanConfig));
+          safeLocalStorageSet(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(cleanConfig));
         }
         return cleanConfig;
       }
     }
-    localStorage.setItem(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(DEFAULT_FIREBASE_CONFIG));
+    safeLocalStorageSet(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(DEFAULT_FIREBASE_CONFIG));
   } catch {
     // Fallback cleanly if localStorage is unavailable
   }
@@ -89,13 +94,12 @@ export function loadAndSyncFirebaseConfig(): FirebaseProjectConfig {
 
 export function resetStoredFirebaseConfig(): FirebaseProjectConfig {
   const next = { ...DEFAULT_FIREBASE_CONFIG };
-  try {
-    localStorage.setItem(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage errors cleanly
-  }
+  safeLocalStorageSet(FIREBASE_CONFIG_STORAGE_KEY, JSON.stringify(next));
   return next;
 }
+
+// Purge any stale multi-tab `firestore_targets_*` keys from localStorage before SDK init
+purgeStaleFirestoreLocalStorageKeys();
 
 export const activeFirebaseConfig: FirebaseProjectConfig = loadAndSyncFirebaseConfig();
 
@@ -104,13 +108,14 @@ const app: FirebaseApp =
 
 function initDefaultOfflineFirestore(firebaseApp: FirebaseApp): Firestore {
   // Always use the (default) database of skppf-18448 (no custom databaseId).
-  // Enable experimentalForceLongPolling so Firestore connects reliably through
-  // iframes, VPNs, and corporate proxies where default WebChannel streaming hangs.
+  // Use persistentSingleTabManager({}) so Firestore relies purely on IndexedDB
+  // and NEVER writes multi-tab `firestore_targets_*` metadata into localStorage
+  // (preventing QuotaExceededError & Firestore INTERNAL ASSERTION FAILED b815).
   try {
     return initializeFirestore(firebaseApp, {
       experimentalForceLongPolling: true,
       localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
+        tabManager: persistentSingleTabManager({}),
       }),
     });
   } catch {

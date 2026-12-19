@@ -1,3 +1,5 @@
+import { IDBPDatabase, openDB } from 'idb';
+
 const IDB_DB_NAME = 'skppf_local_persistence_v1';
 const IDB_STORE_NAME = 'kv_store';
 const IDB_VERSION = 1;
@@ -8,78 +10,115 @@ export interface IdbStoredEntry<T = unknown> {
   updatedAtMs: number;
 }
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
+type SkppfIdbInstance = IDBPDatabase<unknown>;
 
-function openLocalIdb(): Promise<IDBDatabase | null> {
+let dbPromise: Promise<SkppfIdbInstance | null> | null = null;
+
+function openLocalIdb(): Promise<SkppfIdbInstance | null> {
   if (typeof indexedDB === 'undefined') {
     return Promise.resolve(null);
   }
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-    try {
-      const request = indexedDB.open(IDB_DB_NAME, IDB_VERSION);
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
-          db.createObjectStore(IDB_STORE_NAME, { keyPath: 'key' });
-        }
-      };
-      request.onsuccess = () => {
-        resolve(request.result);
-      };
-      request.onerror = () => {
-        dbPromise = null;
-        resolve(null);
-      };
-    } catch {
+  dbPromise = openDB(IDB_DB_NAME, IDB_VERSION, {
+    upgrade(db) {
+      if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+        db.createObjectStore(IDB_STORE_NAME, { keyPath: 'key' });
+      }
+    },
+    terminated() {
       dbPromise = null;
-      resolve(null);
-    }
+    },
+  }).catch(() => {
+    dbPromise = null;
+    return null;
   });
 
   return dbPromise;
+}
+
+export async function isIndexedDbAvailable(): Promise<boolean> {
+  const db = await openLocalIdb();
+  return db !== null;
 }
 
 export async function idbSetValue<T>(key: string, value: T): Promise<boolean> {
   const db = await openLocalIdb();
   if (!db) return false;
 
-  return new Promise<boolean>((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
-      const store = tx.objectStore(IDB_STORE_NAME);
-      const entry: IdbStoredEntry<T> = {
-        key,
-        value,
-        updatedAtMs: Date.now(),
+  try {
+    const entry: IdbStoredEntry<T> = {
+      key,
+      value,
+      updatedAtMs: Date.now(),
+    };
+    await db.put(IDB_STORE_NAME, entry);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function idbSetManyEntries(
+  entries: Array<{ key: string; value: unknown }>
+): Promise<boolean> {
+  if (entries.length === 0) return true;
+  const db = await openLocalIdb();
+  if (!db) return false;
+
+  try {
+    const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+    const now = Date.now();
+    for (const item of entries) {
+      const entry: IdbStoredEntry = {
+        key: item.key,
+        value: item.value,
+        updatedAtMs: now,
       };
-      store.put(entry);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
-    } catch {
-      resolve(false);
+      tx.store.put(entry);
     }
-  });
+    await tx.done;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function idbGetEntry<T = unknown>(key: string): Promise<IdbStoredEntry<T> | null> {
   const db = await openLocalIdb();
   if (!db) return null;
 
-  return new Promise<IdbStoredEntry<T> | null>((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
-      const store = tx.objectStore(IDB_STORE_NAME);
-      const req = store.get(key);
-      req.onsuccess = () => {
-        const result = req.result as IdbStoredEntry<T> | undefined;
-        resolve(result && typeof result === 'object' ? result : null);
-      };
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
+  try {
+    const result = (await db.get(IDB_STORE_NAME, key)) as IdbStoredEntry<T> | undefined;
+    return result && typeof result === 'object' ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function idbGetAllEntries(): Promise<IdbStoredEntry[]> {
+  const db = await openLocalIdb();
+  if (!db) return [];
+
+  try {
+    const all = (await db.getAll(IDB_STORE_NAME)) as unknown[];
+    return all.filter(
+      (item): item is IdbStoredEntry =>
+        Boolean(item) && typeof item === 'object' && typeof (item as IdbStoredEntry).key === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function idbDeleteKey(key: string): Promise<boolean> {
+  const db = await openLocalIdb();
+  if (!db) return false;
+
+  try {
+    await db.delete(IDB_STORE_NAME, key);
+    return true;
+  } catch {
+    return false;
+  }
 }

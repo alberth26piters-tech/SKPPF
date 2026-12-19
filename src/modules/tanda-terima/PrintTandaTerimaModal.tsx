@@ -1,4 +1,5 @@
 import { Printer, X } from 'lucide-react';
+import { appStorageGetRaw } from '../../services/appStorage';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { TandaTerimaItem } from '../../types/tandaTerima';
 import { formatDateDDMMYYYY, formatNominal } from '../../utils/format';
@@ -12,7 +13,7 @@ interface PrintTandaTerimaModalProps {
 
 function getCompanyName(): string {
   try {
-    const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+    const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
     if (saved && saved.trim()) return saved.trim();
   } catch {
     // ignore storage access issues

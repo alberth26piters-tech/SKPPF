@@ -51,7 +51,16 @@ import {
   RETUR_FULL_STORAGE_KEY,
 } from '../types/storageKeys';
 import { trackFirestoreRead, trackFirestoreWrite } from './firebaseUsageTracker';
-import { idbGetEntry, idbSetValue } from './localIdbStore';
+import {
+  appStorageGetRaw,
+  appStorageRemove,
+  appStorageSetRaw,
+  purgeMigratedLargeLocalStorageKeys,
+  purgeStaleFirestoreLocalStorageKeys,
+  safeLocalStorageGet,
+  safeLocalStorageRemove,
+  safeLocalStorageSet,
+} from './appStorage';
 
 const MASTER_DIVISI_STORAGE_KEY = 'skppf_master_divisi';
 const MASTER_KAS_STORAGE_KEY = 'skppf_master_kas';
@@ -221,15 +230,19 @@ export function clearAuthoritativeLocalValue(key: string): void {
 }
 
 /**
- * Reclaim browser localStorage quota by compacting bulky rolled-back / older snapshots
- * inside `skppf_import_history` without ever deleting active operational transactions.
+ * Reclaim browser localStorage quota by purging stale `firestore_*` / legacy large keys
+ * and compacting bulky rolled-back / older snapshots inside `skppf_import_history`.
  */
 export function reclaimLocalStorageQuota(): boolean {
+  let reclaimed = false;
+  if (purgeStaleFirestoreLocalStorageKeys() > 0) reclaimed = true;
+  if (purgeMigratedLargeLocalStorageKeys() > 0) reclaimed = true;
+
   try {
-    const rawHistory = localStorage.getItem(IMPORT_HISTORY_STORAGE_KEY);
-    if (!rawHistory) return false;
+    const rawHistory = appStorageGetRaw(IMPORT_HISTORY_STORAGE_KEY);
+    if (!rawHistory) return reclaimed;
     const parsed = JSON.parse(rawHistory);
-    if (!Array.isArray(parsed) || parsed.length === 0) return false;
+    if (!Array.isArray(parsed) || parsed.length === 0) return reclaimed;
 
     const compacted = parsed.map((rec: Record<string, unknown>, idx: number) => {
       if (!rec || typeof rec !== 'object') return rec;
@@ -247,12 +260,12 @@ export function reclaimLocalStorageQuota(): boolean {
 
     const nextSerialized = JSON.stringify(compacted);
     if (nextSerialized.length < rawHistory.length) {
-      localStorage.setItem(IMPORT_HISTORY_STORAGE_KEY, nextSerialized);
+      appStorageSetRaw(IMPORT_HISTORY_STORAGE_KEY, nextSerialized);
       return true;
     }
-    return false;
+    return reclaimed;
   } catch {
-    return false;
+    return reclaimed;
   }
 }
 
@@ -369,7 +382,7 @@ function estimateUtf8Bytes(text: string): number {
 
 export function loadLastSyncAt(): string | null {
   try {
-    const raw = localStorage.getItem(LAST_SYNC_AT_STORAGE_KEY);
+    const raw = safeLocalStorageGet(LAST_SYNC_AT_STORAGE_KEY);
     if (!raw || !raw.trim()) return null;
     const d = new Date(raw.trim());
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
@@ -379,16 +392,12 @@ export function loadLastSyncAt(): string | null {
 }
 
 function saveLastSyncAt(iso: string | null): void {
-  try {
-    if (!iso) {
-      localStorage.removeItem(LAST_SYNC_AT_STORAGE_KEY);
-      sessionMetrics.lastSyncAt = null;
-    } else {
-      localStorage.setItem(LAST_SYNC_AT_STORAGE_KEY, iso);
-      sessionMetrics.lastSyncAt = iso;
-    }
-  } catch {
-    // Ignore storage quota errors
+  if (!iso) {
+    safeLocalStorageRemove(LAST_SYNC_AT_STORAGE_KEY);
+    sessionMetrics.lastSyncAt = null;
+  } else {
+    safeLocalStorageSet(LAST_SYNC_AT_STORAGE_KEY, iso);
+    sessionMetrics.lastSyncAt = iso;
   }
 }
 
@@ -403,7 +412,7 @@ function advanceLastSyncAt(candidateMs: number): void {
 
 function loadHashRegistry(): PersistedHashRegistry {
   try {
-    const raw = localStorage.getItem(SYNC_CHUNK_HASHES_STORAGE_KEY);
+    const raw = appStorageGetRaw(SYNC_CHUNK_HASHES_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -417,9 +426,9 @@ function loadHashRegistry(): PersistedHashRegistry {
 
 function saveHashRegistry(registry: PersistedHashRegistry): void {
   try {
-    localStorage.setItem(SYNC_CHUNK_HASHES_STORAGE_KEY, JSON.stringify(registry));
+    appStorageSetRaw(SYNC_CHUNK_HASHES_STORAGE_KEY, JSON.stringify(registry));
   } catch {
-    // Ignore storage quota errors
+    // Ignore serialization errors cleanly
   }
 }
 
@@ -434,7 +443,7 @@ function readLocalKeyValue(key: string): { exists: boolean; raw: string; parsed:
     };
   }
   try {
-    const raw = localStorage.getItem(key);
+    const raw = appStorageGetRaw(key);
     if (raw === null) {
       return { exists: false, raw: '', parsed: STRING_STORAGE_KEYS.has(key) ? '' : null };
     }
@@ -1024,22 +1033,12 @@ function applyIncomingDocsToLocal(
 
       const reassembled = reassembleChunks(keyMap, meta.totalChunks, meta.orderMode);
       const serialized = JSON.stringify(reassembled);
-      const currentRaw = localStorage.getItem(storageKey);
+      const currentRaw = appStorageGetRaw(storageKey);
       if (authoritativeLocalValues.has(storageKey) || IDB_MIRRORED_KEYS.includes(storageKey)) {
         authoritativeLocalValues.set(storageKey, reassembled);
       }
-      if (IDB_MIRRORED_KEYS.includes(storageKey)) {
-        void idbSetValue(storageKey, reassembled);
-      }
       if (currentRaw !== serialized) {
-        if (!safeSetLocalStorageWithQuotaRecovery(storageKey, serialized)) {
-          reclaimLocalStorageQuota();
-          try {
-            localStorage.setItem(storageKey, serialized);
-          } catch {
-            // Authoritative memory + IDB mirror retains full remote state
-          }
-        }
+        appStorageSetRaw(storageKey, serialized);
         changedKeys.push(storageKey);
       }
     });
@@ -1049,28 +1048,18 @@ function applyIncomingDocsToLocal(
       if (touchedChunkedKeys.has(storageKey)) return;
 
       const serialized = serializeForLocalStorage(storageKey, value);
-      const currentRaw = localStorage.getItem(storageKey);
+      const currentRaw = appStorageGetRaw(storageKey);
       if (authoritativeLocalValues.has(storageKey) || IDB_MIRRORED_KEYS.includes(storageKey)) {
         authoritativeLocalValues.set(storageKey, value);
-      }
-      if (IDB_MIRRORED_KEYS.includes(storageKey)) {
-        void idbSetValue(storageKey, value);
       }
 
       if (serialized === null || (STRING_STORAGE_KEYS.has(storageKey) && serialized === '')) {
         if (currentRaw !== null && STRING_STORAGE_KEYS.has(storageKey)) {
-          localStorage.removeItem(storageKey);
+          appStorageRemove(storageKey);
           changedKeys.push(storageKey);
         }
       } else if (currentRaw !== serialized) {
-        if (!safeSetLocalStorageWithQuotaRecovery(storageKey, serialized)) {
-          reclaimLocalStorageQuota();
-          try {
-            localStorage.setItem(storageKey, serialized);
-          } catch {
-            // Authoritative memory + IDB mirror retains full remote state
-          }
-        }
+        appStorageSetRaw(storageKey, serialized);
         changedKeys.push(storageKey);
       }
 
@@ -1140,57 +1129,6 @@ export function startFirestoreRealtimeSync(
 
   let cancelled = false;
   let activeUnsub: Unsubscribe | null = null;
-
-  // Recover any durable IndexedDB snapshot for Setoran Pengantaran / Rekap Map if localStorage lost it to quota
-  void (async () => {
-    const recoveredKeys: string[] = [];
-    for (const key of IDB_MIRRORED_KEYS) {
-      if (cancelled) return;
-      try {
-        const idbEntry = await idbGetEntry(key);
-        if (!idbEntry || idbEntry.value === undefined || idbEntry.value === null) continue;
-        if (authoritativeLocalValues.has(key)) continue;
-
-        const local = readLocalKeyValue(key);
-        const idbCount = Array.isArray(idbEntry.value)
-          ? idbEntry.value.length
-          : typeof idbEntry.value === 'object'
-            ? Object.keys(idbEntry.value as Record<string, unknown>).length
-            : 0;
-        const localCount = Array.isArray(local.parsed)
-          ? local.parsed.length
-          : local.parsed && typeof local.parsed === 'object'
-            ? Object.keys(local.parsed as Record<string, unknown>).length
-            : 0;
-
-        if (!local.exists || idbCount > localCount) {
-          authoritativeLocalValues.set(key, idbEntry.value);
-          const serialized = serializeForLocalStorage(key, idbEntry.value);
-          if (serialized !== null) {
-            safeSetLocalStorageWithQuotaRecovery(key, serialized);
-          }
-          if (CHUNKED_SKPPF_KEYS.has(key) && Array.isArray(idbEntry.value)) {
-            const orderMode = getOrderModeForKey(key);
-            const packets = partitionArrayIntoChunks(idbEntry.value, orderMode);
-            const map = new Map<number, unknown[]>();
-            packets.forEach((p) => map.set(p.chunkIndex, p.items));
-            memoryChunkMap.set(key, map);
-            memoryChunkMeta.set(key, { totalChunks: packets.length, orderMode });
-          }
-          recoveredKeys.push(key);
-        }
-      } catch {
-        // Ignore IDB startup recovery errors cleanly
-      }
-    }
-    if (!cancelled && recoveredKeys.length > 0) {
-      window.dispatchEvent(
-        new CustomEvent(CLOUD_SYNC_EVENT_NAME, {
-          detail: { keys: recoveredKeys, fromCache: true },
-        })
-      );
-    }
-  })();
 
   emitStateUpdate({
     status: navigator.onLine ? 'connecting' : 'offline',
@@ -1454,12 +1392,8 @@ export async function resetCacheAndFullPull(): Promise<{
   pulledDocs: number;
   updatedKeys: string[];
 }> {
-  try {
-    localStorage.removeItem(LAST_SYNC_AT_STORAGE_KEY);
-    localStorage.removeItem(SYNC_CHUNK_HASHES_STORAGE_KEY);
-  } catch {
-    // Ignore storage access errors
-  }
+  safeLocalStorageRemove(LAST_SYNC_AT_STORAGE_KEY);
+  appStorageRemove(SYNC_CHUNK_HASHES_STORAGE_KEY);
   memoryChunkMap.clear();
   memoryChunkMeta.clear();
 
@@ -1715,9 +1649,13 @@ export async function commitStorageKeysInChunkedBatches(
     for (const item of preparedLocalStates) {
       const serialized = serializeForLocalStorage(item.key, item.value);
       if (serialized === null) {
-        localStorage.removeItem(item.key);
+        appStorageRemove(item.key);
+        authoritativeLocalValues.delete(item.key);
       } else {
-        localStorage.setItem(item.key, serialized);
+        appStorageSetRaw(item.key, serialized);
+        if (authoritativeLocalValues.has(item.key) || IDB_MIRRORED_KEYS.includes(item.key)) {
+          authoritativeLocalValues.set(item.key, item.value);
+        }
       }
       updatedKeys.push(item.key);
 
@@ -1799,35 +1737,8 @@ export interface CommitVerifiedImportResult {
   errorMessage?: string;
 }
 
-function safeSetLocalStorageWithQuotaRecovery(key: string, serialized: string): boolean {
-  try {
-    localStorage.setItem(key, serialized);
-    return true;
-  } catch {
-    // Attempt to reclaim space from rolled_back previousSnapshots in skppf_import_history
-    try {
-      const rawHistory = localStorage.getItem(IMPORT_HISTORY_STORAGE_KEY);
-      if (rawHistory) {
-        const parsed = JSON.parse(rawHistory);
-        if (Array.isArray(parsed)) {
-          const compacted = parsed.map((rec: Record<string, unknown>, idx: number) => {
-            if (rec && rec.status === 'rolled_back') {
-              return { ...rec, previousSnapshot: [], importedItems: [] };
-            }
-            if (idx >= 25 && rec && Array.isArray(rec.previousSnapshot)) {
-              return { ...rec, previousSnapshot: [] };
-            }
-            return rec;
-          });
-          localStorage.setItem(IMPORT_HISTORY_STORAGE_KEY, JSON.stringify(compacted));
-        }
-      }
-      localStorage.setItem(key, serialized);
-      return true;
-    } catch {
-      return false;
-    }
-  }
+function safeSetAppStorage(key: string, serialized: string): boolean {
+  return appStorageSetRaw(key, serialized);
 }
 
 /**
@@ -2140,9 +2051,13 @@ export async function commitVerifiedImportToFirestore(
       for (const item of allStates) {
         const serialized = serializeForLocalStorage(item.key, item.value);
         if (serialized === null) {
-          localStorage.removeItem(item.key);
+          appStorageRemove(item.key);
+          authoritativeLocalValues.delete(item.key);
         } else {
-          const ok = safeSetLocalStorageWithQuotaRecovery(item.key, serialized);
+          const ok = safeSetAppStorage(item.key, serialized);
+          if (authoritativeLocalValues.has(item.key) || IDB_MIRRORED_KEYS.includes(item.key)) {
+            authoritativeLocalValues.set(item.key, item.value);
+          }
           if (!ok && item.key === targetStorageKey) {
             localPersistOk = false;
           }

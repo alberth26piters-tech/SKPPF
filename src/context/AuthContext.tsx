@@ -13,6 +13,11 @@ import {
   MASTER_KAS_STORAGE_KEY,
   MASTER_KAS_WILAYAH_STORAGE_KEY,
 } from '../data/masterDataStorage';
+import {
+  safeLocalStorageGet,
+  safeLocalStorageRemove,
+  safeLocalStorageSet,
+} from '../services/appStorage';
 import { recordAuditLog, setAuditActorSession } from '../services/auditLogService';
 import { CLOUD_SYNC_EVENT_NAME, setFirestoreWriteAllowed } from '../services/firestoreSync';
 import {
@@ -63,7 +68,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 function loadStoredSession(): AuthSession | null {
   try {
-    const raw = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    const raw = safeLocalStorageGet(AUTH_SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
@@ -104,7 +109,7 @@ function loadStoredSession(): AuthSession | null {
 function persistSession(session: AuthSession | null): void {
   try {
     if (!session) {
-      localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      safeLocalStorageRemove(AUTH_SESSION_STORAGE_KEY);
     } else {
       // Strictly store non-sensitive session profile only (never store password)
       const safePayload: AuthSession = {
@@ -115,7 +120,7 @@ function persistSession(session: AuthSession | null): void {
         loggedInAt: session.loggedInAt,
         ...(session.accessConfig ? { accessConfig: session.accessConfig } : {}),
       };
-      localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(safePayload));
+      safeLocalStorageSet(AUTH_SESSION_STORAGE_KEY, JSON.stringify(safePayload));
     }
   } catch {
     // Ignore storage quota errors cleanly

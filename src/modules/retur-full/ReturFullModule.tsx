@@ -18,6 +18,7 @@ import { executeVerifiedModuleImport } from '../../data/importHistoryStorage';
 import { loadMasterDivisi } from '../../data/masterDataStorage';
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
+import { appStorageGetRaw, appStorageSetRaw } from '../../services/appStorage';
 import { recordAuditLog } from '../../services/auditLogService';
 import { notifySkppfStorageChange } from '../../services/firestoreSync';
 import { FakturPendingStatusRecord } from '../../types/fakturPending';
@@ -43,7 +44,7 @@ type CandidateFilterTab = 'all' | 'list_kredit' | 'faktur_pending' | 'penjualan'
 
 function loadReturFullList(): ReturFullRecord[] {
   try {
-    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const raw = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -131,10 +132,10 @@ function loadReturFullList(): ReturFullRecord[] {
 
 function saveReturFullList(items: ReturFullRecord[]): void {
   try {
-    localStorage.setItem(RETUR_FULL_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(RETUR_FULL_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(RETUR_FULL_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage serialization errors
   }
 }
 

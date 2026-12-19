@@ -33,6 +33,7 @@ import {
 import { loadPenjualanFromStorage } from '../../data/penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
+import { appStorageGetRaw } from '../../services/appStorage';
 import { buildFieldDiffSummary, recordAuditLog } from '../../services/auditLogService';
 import { AuditFieldDef } from '../../types/auditLog';
 import {
@@ -509,7 +510,7 @@ export function FakturPendingModule({ initialSearchQuery }: FakturPendingModuleP
 
   const companyName = useMemo(() => {
     try {
-      const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+      const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
       return saved && saved.trim() ? saved.trim() : DEFAULT_COMPANY_NAME;
     } catch {
       return DEFAULT_COMPANY_NAME;

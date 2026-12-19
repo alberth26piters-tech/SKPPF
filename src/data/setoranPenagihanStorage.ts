@@ -15,6 +15,7 @@ import { loadOpeningKreditItems } from './openingBalanceStorage';
 import { loadPenjualanFromStorage } from './penjualanStorage';
 import { loadSetoranPengantaranFromStorage } from './setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from './tandaTerimaStorage';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 import { resolveRecordCabang } from '../utils/branchAccess';
 import { RETUR_FULL_STORAGE_KEY } from '../utils/laporanLK';
@@ -23,7 +24,7 @@ import { buildGroupedPenagihanCreditCandidates } from '../utils/tandaTerimaRekap
 function loadReturFullFakturSet(): Set<string> {
   const set = new Set<string>();
   try {
-    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const raw = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (!raw) return set;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return set;
@@ -47,7 +48,7 @@ function loadReturFullFakturSet(): Set<string> {
 
 export function loadSetoranPenagihanFromStorage(): SetoranPenagihanItem[] {
   try {
-    const raw = localStorage.getItem(SETORAN_PENAGIHAN_STORAGE_KEY);
+    const raw = appStorageGetRaw(SETORAN_PENAGIHAN_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -58,10 +59,10 @@ export function loadSetoranPenagihanFromStorage(): SetoranPenagihanItem[] {
 
 export function saveSetoranPenagihanToStorage(items: SetoranPenagihanItem[]): void {
   try {
-    localStorage.setItem(SETORAN_PENAGIHAN_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(SETORAN_PENAGIHAN_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(SETORAN_PENAGIHAN_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 

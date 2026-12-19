@@ -1,4 +1,5 @@
 import { loadDeliveryFromStorage } from '../data/deliveryStorage';
+import { appStorageGetRaw } from '../services/appStorage';
 import { loadFakturPendingStatusMap } from '../data/fakturPendingStorage';
 import { loadPenjualanFromStorage } from '../data/penjualanStorage';
 import { loadSetoranPenagihanFromStorage } from '../data/setoranPenagihanStorage';
@@ -91,7 +92,7 @@ interface RawOpeningInvoiceRecord {
 
 function loadOpeningRecords(storageKey: string, idPrefix: string): RawOpeningInvoiceRecord[] {
   try {
-    const raw = localStorage.getItem(storageKey);
+    const raw = appStorageGetRaw(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -134,7 +135,7 @@ function loadReturFullFakturSet(): { byFaktur: Set<string>; byPenjualanId: Set<s
   const byPenjualanId = new Set<string>();
 
   try {
-    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const raw = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (!raw) return { byFaktur, byPenjualanId };
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return { byFaktur, byPenjualanId };

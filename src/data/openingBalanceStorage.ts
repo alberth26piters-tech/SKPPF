@@ -2,6 +2,7 @@ import {
   FAKTUR_PENDING_AWAL_STORAGE_KEY,
   LIST_KREDIT_AWAL_STORAGE_KEY,
 } from '../utils/laporanLK';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 export interface OpeningPendingItem {
@@ -46,7 +47,7 @@ export interface OpeningKreditItem {
 
 export function loadOpeningPendingItems(): OpeningPendingItem[] {
   try {
-    const raw = localStorage.getItem(FAKTUR_PENDING_AWAL_STORAGE_KEY);
+    const raw = appStorageGetRaw(FAKTUR_PENDING_AWAL_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -98,10 +99,10 @@ export function loadOpeningPendingItems(): OpeningPendingItem[] {
 
 export function saveOpeningPendingItems(items: OpeningPendingItem[]): void {
   try {
-    localStorage.setItem(FAKTUR_PENDING_AWAL_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(FAKTUR_PENDING_AWAL_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(FAKTUR_PENDING_AWAL_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
@@ -129,7 +130,7 @@ export function deleteOpeningPendingItem(id: string): OpeningPendingItem[] {
 
 export function loadOpeningKreditItems(): OpeningKreditItem[] {
   try {
-    const raw = localStorage.getItem(LIST_KREDIT_AWAL_STORAGE_KEY);
+    const raw = appStorageGetRaw(LIST_KREDIT_AWAL_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -178,10 +179,10 @@ export function loadOpeningKreditItems(): OpeningKreditItem[] {
 
 export function saveOpeningKreditItems(items: OpeningKreditItem[]): void {
   try {
-    localStorage.setItem(LIST_KREDIT_AWAL_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(LIST_KREDIT_AWAL_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(LIST_KREDIT_AWAL_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 

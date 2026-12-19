@@ -1,4 +1,5 @@
 import { FakturPendingRow } from '../types/fakturPending';
+import { appStorageGetRaw } from '../services/appStorage';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
 import { exportStyledExcel } from './excelStyled';
 import { formatDateDDMMYYYY, toCleanNumber } from './format';
@@ -53,7 +54,7 @@ export function exportFakturPendingToExcel(
 ): void {
   let companyName = DEFAULT_COMPANY_NAME;
   try {
-    const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+    const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
     if (saved && saved.trim()) companyName = saved.trim();
   } catch {
     // fallback default

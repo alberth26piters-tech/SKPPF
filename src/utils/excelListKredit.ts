@@ -1,4 +1,5 @@
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../types/penjualan';
+import { appStorageGetRaw } from '../services/appStorage';
 import { SetoranPengantaranItem } from '../types/setoranPengantaran';
 import { exportStyledExcel } from './excelStyled';
 import { formatDateDDMMYYYY, toCleanNumber } from './format';
@@ -17,7 +18,7 @@ export function exportListKreditToExcel(
 ): void {
   let companyName = DEFAULT_COMPANY_NAME;
   try {
-    const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+    const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
     if (saved && saved.trim()) companyName = saved.trim();
   } catch {
     // fallback default

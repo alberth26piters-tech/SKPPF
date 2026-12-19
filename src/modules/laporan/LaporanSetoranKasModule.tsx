@@ -9,6 +9,7 @@ import { loadMasterKas } from '../../data/masterDataStorage';
 import { loadSetoranPenagihanFromStorage } from '../../data/setoranPenagihanStorage';
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
+import { appStorageGetRaw } from '../../services/appStorage';
 import { PenerimaanLainnyaItem, PengeluaranItem } from '../../types/kasTransaksi';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
 import { SetoranPenagihanItem } from '../../types/setoranPenagihan';
@@ -46,7 +47,7 @@ export function LaporanSetoranKasModule() {
 
   const companyName = useMemo(() => {
     try {
-      const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+      const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
       return saved && saved.trim() ? saved.trim() : DEFAULT_COMPANY_NAME;
     } catch {
       return DEFAULT_COMPANY_NAME;

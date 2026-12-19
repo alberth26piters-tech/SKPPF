@@ -1,4 +1,5 @@
 import { loadDeliveryFromStorage } from '../data/deliveryStorage';
+import { appStorageGetRaw } from './appStorage';
 import { loadFakturPendingStatusMap } from '../data/fakturPendingStorage';
 import {
   loadOpeningKreditItems,
@@ -191,7 +192,7 @@ function isDateStrictlyAfter(dateStr: string | undefined, closingDate: string): 
 
 function loadRawReturFullList(): unknown[] {
   try {
-    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const raw = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -276,7 +277,7 @@ function filterEmbeddedDeliveryArrays(
 
 export function loadTutupBukuMetadata(): TutupBukuMetadata | null {
   try {
-    const raw = localStorage.getItem(TUTUP_BUKU_META_STORAGE_KEY);
+    const raw = appStorageGetRaw(TUTUP_BUKU_META_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;

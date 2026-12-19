@@ -4,6 +4,7 @@ import {
   PENGELUARAN_STORAGE_KEY,
   PengeluaranItem,
 } from '../types/kasTransaksi';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 function normalizePenerimaanRecord(raw: unknown, index: number): PenerimaanLainnyaItem | null {
@@ -61,7 +62,7 @@ function normalizePengeluaranRecord(raw: unknown, index: number): PengeluaranIte
 
 export function loadPenerimaanLainnyaFromStorage(): PenerimaanLainnyaItem[] {
   try {
-    const raw = localStorage.getItem(PENERIMAAN_LAINNYA_STORAGE_KEY);
+    const raw = appStorageGetRaw(PENERIMAAN_LAINNYA_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -75,16 +76,16 @@ export function loadPenerimaanLainnyaFromStorage(): PenerimaanLainnyaItem[] {
 
 export function savePenerimaanLainnyaToStorage(items: PenerimaanLainnyaItem[]): void {
   try {
-    localStorage.setItem(PENERIMAAN_LAINNYA_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(PENERIMAAN_LAINNYA_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(PENERIMAAN_LAINNYA_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }
 
 export function loadPengeluaranFromStorage(): PengeluaranItem[] {
   try {
-    const raw = localStorage.getItem(PENGELUARAN_STORAGE_KEY);
+    const raw = appStorageGetRaw(PENGELUARAN_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -98,9 +99,9 @@ export function loadPengeluaranFromStorage(): PengeluaranItem[] {
 
 export function savePengeluaranToStorage(items: PengeluaranItem[]): void {
   try {
-    localStorage.setItem(PENGELUARAN_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(PENGELUARAN_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(PENGELUARAN_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }

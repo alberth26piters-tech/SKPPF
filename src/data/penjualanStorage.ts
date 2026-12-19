@@ -1,4 +1,5 @@
 import { PenjualanItem, PENJUALAN_STORAGE_KEY } from '../types/penjualan';
+import { appStorageGetRaw, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 export { PENJUALAN_STORAGE_KEY };
@@ -96,9 +97,9 @@ export const INITIAL_PENJUALAN_DATA: PenjualanItem[] = [
 
 export function loadPenjualanFromStorage(): PenjualanItem[] {
   try {
-    const raw = localStorage.getItem(PENJUALAN_STORAGE_KEY);
+    const raw = appStorageGetRaw(PENJUALAN_STORAGE_KEY);
     if (raw === null) {
-      localStorage.setItem(PENJUALAN_STORAGE_KEY, JSON.stringify(INITIAL_PENJUALAN_DATA));
+      appStorageSetRaw(PENJUALAN_STORAGE_KEY, JSON.stringify(INITIAL_PENJUALAN_DATA));
       return INITIAL_PENJUALAN_DATA;
     }
     const parsed = JSON.parse(raw);
@@ -113,9 +114,9 @@ export function loadPenjualanFromStorage(): PenjualanItem[] {
 
 export function savePenjualanToStorage(items: PenjualanItem[]): void {
   try {
-    localStorage.setItem(PENJUALAN_STORAGE_KEY, JSON.stringify(items));
+    appStorageSetRaw(PENJUALAN_STORAGE_KEY, JSON.stringify(items));
     notifySkppfStorageChange(PENJUALAN_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors cleanly
+    // Ignore storage serialization errors cleanly
   }
 }

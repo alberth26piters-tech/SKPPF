@@ -32,6 +32,7 @@ import {
   normalizeRole,
 } from '../types/auth';
 import { formatDateDDMMYYYY, formatNominal } from '../utils/format';
+import { safeLocalStorageGet } from './appStorage';
 import {
   adjustCachedAuditLogStats,
   estimateUtf8ByteLength,
@@ -59,7 +60,7 @@ export function setAuditActorSession(session: AuthSession | null): void {
 function getAuditActor(): AuthSession | null {
   if (currentAuditActor) return currentAuditActor;
   try {
-    const raw = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    const raw = safeLocalStorageGet(AUTH_SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;

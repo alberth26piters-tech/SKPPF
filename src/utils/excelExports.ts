@@ -1,4 +1,5 @@
 import type * as XLSX from 'xlsx-js-style';
+import { appStorageGetRaw } from '../services/appStorage';
 import { AuditGapItem, OverdueDeliveryItem } from '../types/audit';
 import { DeliveryItem } from '../types/delivery';
 import { PenerimaanLainnyaItem, PengeluaranItem } from '../types/kasTransaksi';
@@ -47,7 +48,7 @@ export function applyExcelNumberFormatAndCols(
 
 function getCompanyName(): string {
   try {
-    const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+    const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
     if (saved && saved.trim()) return saved.trim();
   } catch {
     // fallback default

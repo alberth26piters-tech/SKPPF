@@ -19,6 +19,11 @@ import {
   LIST_KREDIT_AWAL_STORAGE_KEY,
   RETUR_FULL_STORAGE_KEY,
 } from '../types/storageKeys';
+import {
+  appStorageGetRaw,
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+} from './appStorage';
 
 export const FIREBASE_DAILY_OPS_STORAGE_KEY = 'skppf_firebase_daily_ops';
 export const FIREBASE_AUDIT_CACHE_STATS_KEY = 'skppf_audit_logs_cache_stats';
@@ -128,12 +133,12 @@ export function getDailyFirebaseOps(): DailyFirebaseOps {
   };
 
   try {
-    const raw = localStorage.getItem(FIREBASE_DAILY_OPS_STORAGE_KEY);
+    const raw = safeLocalStorageGet(FIREBASE_DAILY_OPS_STORAGE_KEY);
     if (!raw) return empty;
     const parsed = JSON.parse(raw) as Partial<DailyFirebaseOps>;
     if (!parsed || typeof parsed !== 'object' || parsed.date !== today) {
       // Tanggal berganti (lewat 00:00) -> reset otomatis
-      localStorage.setItem(FIREBASE_DAILY_OPS_STORAGE_KEY, JSON.stringify(empty));
+      safeLocalStorageSet(FIREBASE_DAILY_OPS_STORAGE_KEY, JSON.stringify(empty));
       return empty;
     }
     return {
@@ -162,7 +167,7 @@ function incrementDailyOp(field: 'reads' | 'writes' | 'deletes', count: number):
       [field]: current[field] + delta,
       updatedAt: new Date().toISOString(),
     };
-    localStorage.setItem(FIREBASE_DAILY_OPS_STORAGE_KEY, JSON.stringify(next));
+    safeLocalStorageSet(FIREBASE_DAILY_OPS_STORAGE_KEY, JSON.stringify(next));
     dispatchUsageUpdated();
   } catch {
     // Ignore storage quota errors cleanly
@@ -183,7 +188,7 @@ export function trackFirestoreDelete(count = 1): void {
 
 export function getCachedAuditLogStats(): AuditLogCacheStats {
   try {
-    const raw = localStorage.getItem(FIREBASE_AUDIT_CACHE_STATS_KEY);
+    const raw = safeLocalStorageGet(FIREBASE_AUDIT_CACHE_STATS_KEY);
     if (!raw) return { count: 0, rawBytes: 0, updatedAt: null };
     const parsed = JSON.parse(raw) as Partial<AuditLogCacheStats>;
     if (!parsed || typeof parsed !== 'object') {
@@ -206,7 +211,7 @@ export function updateCachedAuditLogStats(count: number, rawBytes: number): void
       rawBytes: Math.max(0, Math.round(rawBytes)),
       updatedAt: new Date().toISOString(),
     };
-    localStorage.setItem(FIREBASE_AUDIT_CACHE_STATS_KEY, JSON.stringify(next));
+    safeLocalStorageSet(FIREBASE_AUDIT_CACHE_STATS_KEY, JSON.stringify(next));
     dispatchUsageUpdated();
   } catch {
     // Ignore storage errors
@@ -220,7 +225,7 @@ export function adjustCachedAuditLogStats(deltaCount: number, deltaBytes: number
 
 function measureLocalStorageKey(key: string): { rowCount: number; rawBytes: number } {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = appStorageGetRaw(key);
     if (!raw) return { rowCount: 0, rawBytes: 0 };
     const rawBytes = estimateUtf8ByteLength(raw);
 

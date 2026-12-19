@@ -3,11 +3,12 @@ import {
   AuditNoteRecord,
   CUTOFF_AUDIT_DATE_STORAGE_KEY,
 } from '../types/audit';
+import { appStorageGetRaw, appStorageRemove, appStorageSetRaw } from '../services/appStorage';
 import { notifySkppfStorageChange } from '../services/firestoreSync';
 
 export function loadCutoffAuditDate(): string {
   try {
-    const raw = localStorage.getItem(CUTOFF_AUDIT_DATE_STORAGE_KEY);
+    const raw = appStorageGetRaw(CUTOFF_AUDIT_DATE_STORAGE_KEY);
     if (!raw) return '';
     const trimmed = raw.trim();
     return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : '';
@@ -20,19 +21,19 @@ export function saveCutoffAuditDate(isoDate: string): void {
   try {
     const trimmed = isoDate.trim();
     if (!trimmed) {
-      localStorage.removeItem(CUTOFF_AUDIT_DATE_STORAGE_KEY);
+      appStorageRemove(CUTOFF_AUDIT_DATE_STORAGE_KEY);
     } else {
-      localStorage.setItem(CUTOFF_AUDIT_DATE_STORAGE_KEY, trimmed);
+      appStorageSetRaw(CUTOFF_AUDIT_DATE_STORAGE_KEY, trimmed);
     }
     notifySkppfStorageChange(CUTOFF_AUDIT_DATE_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors gracefully
+    // Ignore storage errors gracefully
   }
 }
 
 export function loadAuditNotesMap(): Record<string, AuditNoteRecord> {
   try {
-    const raw = localStorage.getItem(AUDIT_NOMOR_NOTES_STORAGE_KEY);
+    const raw = appStorageGetRaw(AUDIT_NOMOR_NOTES_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -46,10 +47,10 @@ export function loadAuditNotesMap(): Record<string, AuditNoteRecord> {
 
 export function saveAuditNotesMap(map: Record<string, AuditNoteRecord>): void {
   try {
-    localStorage.setItem(AUDIT_NOMOR_NOTES_STORAGE_KEY, JSON.stringify(map));
+    appStorageSetRaw(AUDIT_NOMOR_NOTES_STORAGE_KEY, JSON.stringify(map));
     notifySkppfStorageChange(AUDIT_NOMOR_NOTES_STORAGE_KEY);
   } catch {
-    // Ignore storage quota errors gracefully
+    // Ignore storage errors gracefully
   }
 }
 

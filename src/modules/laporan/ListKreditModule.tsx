@@ -29,6 +29,7 @@ import {
 import { loadSetoranPengantaranFromStorage } from '../../data/setoranPengantaranStorage';
 import { loadTandaTerimaFromStorage } from '../../data/tandaTerimaStorage';
 import { useBackgroundSync } from '../../hooks/useBackgroundSync';
+import { appStorageGetRaw } from '../../services/appStorage';
 import { recordAuditLog } from '../../services/auditLogService';
 import { DeliveryItem } from '../../types/delivery';
 import { COMPANY_NAME_STORAGE_KEY, DEFAULT_COMPANY_NAME } from '../../types/penjualan';
@@ -57,7 +58,7 @@ type ListKreditStatusFilter = 'aktif' | 'retur_full' | 'semua';
 function loadReturFullDateByFaktur(): Map<string, string> {
   const map = new Map<string, string>();
   try {
-    const raw = localStorage.getItem(RETUR_FULL_STORAGE_KEY);
+    const raw = appStorageGetRaw(RETUR_FULL_STORAGE_KEY);
     if (!raw) return map;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return map;
@@ -684,7 +685,7 @@ export function ListKreditModule() {
 
   const companyName = useMemo(() => {
     try {
-      const saved = localStorage.getItem(COMPANY_NAME_STORAGE_KEY);
+      const saved = appStorageGetRaw(COMPANY_NAME_STORAGE_KEY);
       return saved && saved.trim() ? saved.trim() : DEFAULT_COMPANY_NAME;
     } catch {
       return DEFAULT_COMPANY_NAME;
